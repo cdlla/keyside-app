@@ -1,0 +1,25 @@
+[package]
+name = "pikvm-viewer"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
+adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
+gst = { package = "gstreamer", version = "0.25" }
+gst-app = { package = "gstreamer-app", version = "0.25" }
+gst-video = { package = "gstreamer-video", version = "0.25" }
+bytes = "1"
+anyhow = "1"
+tracing = "0.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gst-plugin-gtk4 = { version = "0.15", features = ["wayland", "dmabuf", "gtk_v4_14"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+gst-plugin-gtk4 = { version = "0.15", features = ["gtk_v4_14"] }
+
+[dev-dependencies]
+fake-kvmd = { path = "../fake-kvmd" }
