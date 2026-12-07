@@ -204,6 +204,10 @@ impl Viewer {
             }
         };
         let Some(pipeline) = &self.pipeline else { return };
+        // Release whatever is still held on the old connection before it goes away, then forget it.
+        for ev in self.tracker.borrow_mut().release_all() {
+            self.send(ev);
+        }
         self.stop_session();
         *self.hid.borrow_mut() = None;
         self.tracker.borrow_mut().clear();

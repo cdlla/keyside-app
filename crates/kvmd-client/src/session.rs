@@ -18,6 +18,9 @@ use crate::proto::kvmd::{HidState, KvmdEvent};
 use crate::timing::Timing;
 use crate::tls::{Endpoint, Fingerprint};
 
+/// How long shutdown waits for queued input to be flushed to the server.
+const SHUTDOWN_FLUSH: Duration = Duration::from_millis(500);
+
 const NO_H264: &str = "This PiKVM offers no H.264 stream. Direct H.264 needs a recent kvmd with H.264 enabled.";
 
 /// Back-off before reconnect `attempt` (1-based): unit × 1, 2, 4, 8, 15, then 15 repeating.
@@ -88,8 +91,11 @@ impl SessionHandle {
         let _ = self.reconnect.send(());
     }
 
-    /// Stops the session and emits `Status(Closed)`.
+    /// Stops the session and emits `Status(Closed)`. Input already queued (key and button releases) is flushed
+    /// to the server first, bounded by `SHUTDOWN_FLUSH`.
     pub async fn shutdown(self) {
+        // Closing the input channel lets `run_input` flush what is queued and send a Close frame.
+        drop(self.input);
         let _ = self.shutdown.send(());
         let _ = self.task.await;
         (self.on_event)(SessionEvent::Status(SessionStatus::Closed));
@@ -234,6 +240,7 @@ impl Supervisor {
                 _ = self.reconnect.recv() => {}
                 _ = &mut self.shutdown => return,
             }
+            self.status(SessionStatus::Connecting);
         }
     }
 
@@ -257,7 +264,10 @@ impl Supervisor {
             tokio::select! {
                 r = &mut input => break r.map_or_else(End::Failed, |()| End::Shutdown),
                 r = &mut media => break r.map_or_else(End::Failed, |()| End::Shutdown),
-                _ = &mut self.shutdown => break End::Shutdown,
+                _ = &mut self.shutdown => {
+                    let _ = tokio::time::timeout(SHUTDOWN_FLUSH, &mut input).await;
+                    break End::Shutdown;
+                }
                 Some(()) = self.reconnect.recv() => break End::ReconnectNow,
                 Some(()) = self.frames.recv() => {
                     live_since.get_or_insert_with(Instant::now);

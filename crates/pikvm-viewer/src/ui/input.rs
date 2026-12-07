@@ -137,7 +137,8 @@ fn attach_mouse(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<RefCel
             }
         });
     }
-    // A cancelled or stopped press never gets `released`.
+    // A cancelled or unpaired press never gets `released`. `stopped` is deliberately not used: it fires when the
+    // multi-click window ends, while the button may still be held (drags, selections, window moves).
     let release_held = {
         let (viewer, tracker) = (viewer.clone(), tracker.clone());
         move || {
@@ -150,7 +151,7 @@ fn attach_mouse(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<RefCel
     };
     let on_cancel = release_held.clone();
     click.connect_cancel(move |_, _| on_cancel());
-    click.connect_stopped(move |_| release_held());
+    click.connect_unpaired_release(move |_, _, _, _, _| release_held());
     picture.add_controller(click);
 }
 

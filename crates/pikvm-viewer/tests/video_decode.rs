@@ -31,9 +31,11 @@ fn none_when_nothing_available() {
 }
 
 /// Pushes the clips through the decoder into an appsink; returns (frame count, distinct sizes).
-fn decode(decoder: &str, clips: &[&str]) -> (usize, Vec<(i32, i32)>) {
+type Sizes = Vec<(i32, i32)>;
+
+fn decode(decoder: &str, clips: &[&str]) -> (usize, Sizes) {
     let sink = gst_app::AppSink::builder().caps(&gst::Caps::builder("video/x-raw").build()).sync(false).build();
-    let state: Arc<Mutex<(usize, Vec<(i32, i32)>)>> = Arc::default();
+    let state: Arc<Mutex<(usize, Sizes)>> = Arc::default();
     let st = state.clone();
     sink.set_callbacks(
         gst_app::AppSinkCallbacks::builder()
@@ -54,10 +56,13 @@ fn decode(decoder: &str, clips: &[&str]) -> (usize, Vec<(i32, i32)>) {
     assert_eq!(p.decoder_name(), decoder);
     let pusher = p.frame_pusher();
     p.play().unwrap();
+    // Explicit 30 fps timestamps: the live appsrc would otherwise stamp the burst with arrival times.
+    let mut n = 0u64;
     for clip in clips {
         let data = std::fs::read(fake_kvmd::testdata(clip)).unwrap();
         for au in split_access_units(&data) {
-            pusher.push(au.key, au.data);
+            pusher.push_at(au.key, au.data, Duration::from_millis(n * 33));
+            n += 1;
         }
     }
     p.end_of_stream();

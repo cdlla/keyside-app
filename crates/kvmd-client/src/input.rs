@@ -30,6 +30,8 @@ pub async fn run_input(
     on_event: &mut (dyn FnMut(KvmdEvent) + Send),
 ) -> Result<(), Error> {
     let mut ws = connect_ws(ep, pin, "/api/ws", token).await?;
+    // Input queued while connecting is stale: discard it, never replay it.
+    while events.try_recv().is_ok() {}
     let mut ping = interval(timing.ping_every);
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut flush = interval(timing.move_flush_every);

@@ -17,7 +17,8 @@ pub use server::{FakeAuth, FakeKvmd, FakeOptions};
 /// independently of `kvmd-client`.
 pub fn describe_input(msg: &[u8]) -> String {
     let name = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
-    let pairs = |b: &[u8]| b.chunks_exact(2).map(|p| format!("{} {}", p[0] as i8, p[1] as i8)).collect::<Vec<_>>();
+    let pairs =
+        |b: &[u8]| b.as_chunks::<2>().0.iter().map(|p| format!("{} {}", p[0] as i8, p[1] as i8)).collect::<Vec<_>>();
     match msg {
         [1, flags, rest @ ..] => format!("key {} {}", name(rest), if flags & 1 == 1 { "down" } else { "up" }),
         [2, flags, rest @ ..] => format!("button {} {}", name(rest), if flags & 1 == 1 { "down" } else { "up" }),

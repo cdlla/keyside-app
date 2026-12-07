@@ -100,3 +100,17 @@ async fn cert_dir_reuses_certificate() {
     assert_eq!(fetch_fingerprint(&ep).await.unwrap(), p2);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn connect_ws_media_rejects_other_pin_before_login() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let wrong = Fingerprint([0; 32]);
+    match kvmd_client::ws::connect_ws(&ep, &wrong, "/api/media/ws", None).await {
+        Err(Error::CertificateChanged { expected, got }) => {
+            assert_eq!(expected, wrong);
+            assert_eq!(got, pin);
+        }
+        other => panic!("{:?}", other.map(|_| "connected")),
+    }
+    assert_eq!(f.login_attempts(), 0);
+}

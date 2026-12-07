@@ -193,7 +193,50 @@ async fn reconnect_now_skips_backoff() {
     let h = spawn_session(&Handle::current(), config, Box::new(NullSink), rec.callback());
     rec.wait_for(|e| matches!(e, SessionEvent::Status(SessionStatus::Reconnecting { attempt: 1, .. })), secs(3)).await;
     h.reconnect_now();
+    // The stale "Reconnecting in N s" must be replaced by Connecting as soon as the sleep ends.
+    let connecting = |e: &SessionEvent| *e == SessionEvent::Status(SessionStatus::Connecting);
+    rec.wait_for_count(connecting, 2, secs(1)).await;
     rec.wait_for(|e| matches!(e, SessionEvent::Status(SessionStatus::Reconnecting { attempt: 2, .. })), secs(1)).await;
+    let seen = rec.0.lock().unwrap();
+    let pos = |pred: &dyn Fn(&SessionEvent) -> bool, nth: usize| {
+        seen.iter().enumerate().filter(|(_, e)| pred(e)).nth(nth).map(|(i, _)| i)
+    };
+    let first = pos(&|e| matches!(e, SessionEvent::Status(SessionStatus::Reconnecting { attempt: 1, .. })), 0).unwrap();
+    let second =
+        pos(&|e| matches!(e, SessionEvent::Status(SessionStatus::Reconnecting { attempt: 2, .. })), 0).unwrap();
+    let mid = pos(&connecting, 1).unwrap();
+    assert!(first < mid && mid < second, "order: {seen:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discards_input_queued_during_handshake() {
+    let (f, ep, pin) = common::start(FakeOptions { ws_delay: ms(400), ..Default::default() }).await;
+    let rec = Recorder::new();
+    let h = spawn_session(&Handle::current(), cfg(&ep, &pin, admin()), Box::new(NullSink), rec.callback());
+    rec.wait_for(|e| *e == SessionEvent::LoginSucceeded, secs(5)).await;
+    // Logged in, but the /api/ws upgrade is still pending.
+    for code in ["KeyA", "KeyB"] {
+        h.send(InputEvent::Key { code, pressed: true });
+    }
+    rec.wait_for(live, secs(5)).await;
+    tokio::time::sleep(ms(800)).await;
+    assert!(f.input_messages().is_empty(), "replayed: {:?}", f.input_messages());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_flushes_queued_releases() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let rec = Recorder::new();
+    let h = spawn_session(&Handle::current(), cfg(&ep, &pin, admin()), Box::new(NullSink), rec.callback());
+    rec.wait_for(live, secs(5)).await;
+    // Wait for the input websocket to be connected, then queue a release and shut down at once.
+    common::wait_until(|| f.stream_clients() == 1, secs(2)).await;
+    tokio::time::sleep(ms(50)).await;
+    h.send(InputEvent::Key { code: "KeyA", pressed: false });
+    h.shutdown().await;
+    common::wait_until(|| !f.input_messages().is_empty(), secs(2)).await;
+    let seen: Vec<String> = f.input_messages().iter().map(|m| fake_kvmd::describe_input(m)).collect();
+    assert_eq!(seen, vec!["key KeyA up".to_string()]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

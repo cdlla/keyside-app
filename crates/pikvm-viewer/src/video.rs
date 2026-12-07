@@ -1,5 +1,7 @@
 //! GStreamer H.264 pipeline: appsrc -> h264parse -> decoder -> sink.
 
+use std::time::Duration;
+
 use anyhow::{Context, Result, anyhow};
 use gst::prelude::*;
 use gtk::gdk;
@@ -61,7 +63,19 @@ pub struct FramePusher {
 
 impl FramePusher {
     pub fn push(&self, key: bool, data: bytes::Bytes) {
+        self.push_buffer(key, data, None);
+    }
+
+    /// Like `push`, with an explicit presentation time (the appsrc only stamps buffers that have none).
+    pub fn push_at(&self, key: bool, data: bytes::Bytes, pts: Duration) {
+        self.push_buffer(key, data, Some(gst::ClockTime::from_nseconds(pts.as_nanos() as u64)));
+    }
+
+    fn push_buffer(&self, key: bool, data: bytes::Bytes, pts: Option<gst::ClockTime>) {
         let mut buffer = gst::Buffer::from_slice(data);
+        if let Some(pts) = pts {
+            buffer.get_mut().expect("fresh buffer is writable").set_pts(pts);
+        }
         if !key {
             buffer.get_mut().expect("fresh buffer is writable").set_flags(gst::BufferFlags::DELTA_UNIT);
         }

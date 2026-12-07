@@ -25,6 +25,8 @@ async fn spawn_input(
         let mut on_event = |e| sink.lock().unwrap().push(e);
         run_input(&ep, &pin, Some(&t), common::fast(), &mut rx, &mut on_event).await
     });
+    // Input queued before the connection is up is discarded, so wait for the first server event.
+    wait_until(|| !seen.lock().unwrap().is_empty(), secs(2)).await;
     (tx, seen, task)
 }
 
@@ -100,7 +102,7 @@ async fn reports_hid_and_streamer_state() {
     wait_until(|| has_hid_absolute(&seen, false), secs(2)).await;
     f.set_source_online(false);
     wait_until(
-        || seen.lock().unwrap().iter().any(|e| *e == KvmdEvent::Streamer(StreamerPatch { source_online: Some(false) })),
+        || seen.lock().unwrap().contains(&KvmdEvent::Streamer(StreamerPatch { source_online: Some(false) })),
         secs(2),
     )
     .await;

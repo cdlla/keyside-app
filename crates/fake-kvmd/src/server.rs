@@ -51,6 +51,8 @@ pub struct FakeOptions {
     pub mouse_absolute: bool,
     /// Whether the video source is online. Default true.
     pub source_online: bool,
+    /// Delay before the `/api/ws` upgrade is answered (a slow handshake). Default zero.
+    pub ws_delay: std::time::Duration,
 }
 
 impl Default for FakeOptions {
@@ -65,6 +67,7 @@ impl Default for FakeOptions {
             start_with_delta: false,
             mouse_absolute: true,
             source_online: true,
+            ws_delay: std::time::Duration::ZERO,
         }
     }
 }
@@ -86,6 +89,7 @@ struct Shared {
     input_msgs: Mutex<Vec<Vec<u8>>>,
     mouse_absolute: AtomicBool,
     source_online: AtomicBool,
+    ws_delay: std::time::Duration,
     state_tx: tokio::sync::broadcast::Sender<String>,
 }
 
@@ -180,6 +184,7 @@ async fn ws_events(
     if sh.auth.is_some() && !sh.cookie_valid(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    tokio::time::sleep(sh.ws_delay).await;
     let query = query.unwrap_or_default();
     let guard = if wants_stream(&query) {
         sh.stream_clients.fetch_add(1, Ordering::SeqCst);
@@ -370,6 +375,7 @@ impl FakeKvmd {
             input_msgs: Mutex::new(Vec::new()),
             mouse_absolute: AtomicBool::new(opts.mouse_absolute),
             source_online: AtomicBool::new(opts.source_online),
+            ws_delay: opts.ws_delay,
             state_tx: tokio::sync::broadcast::channel(16).0,
         });
         let app = Router::new()

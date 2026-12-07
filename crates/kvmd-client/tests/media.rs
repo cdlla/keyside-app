@@ -92,7 +92,11 @@ async fn requests_keyframe_on_demand() {
     let n = frames.lock().unwrap().len();
     ctl.send(MediaCtl::RequestKeyframe).unwrap();
     wait_until(|| f.keyframe_requests() == 1, secs(1)).await;
-    wait_until(|| frames.lock().unwrap()[n..].iter().take(3).any(|(k, _)| *k), secs(1)).await;
+    // The fake restarts at AU 0 when asked. The natural wrap-around is 2 s away, so AU 0 turning up within a
+    // second can only be the answer to the request.
+    let clip = fake_kvmd::annexb::split_access_units(&std::fs::read(fake_kvmd::testdata("clip-240p.h264")).unwrap());
+    let au0 = (true, clip[0].data.clone());
+    wait_until(|| frames.lock().unwrap()[n..].contains(&au0), secs(1)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

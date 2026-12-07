@@ -12,11 +12,22 @@ use crate::tls::{EXCHANGE_TIMEOUT, Endpoint, Fingerprint, connect_pinned};
 /// Responses larger than this are refused.
 const MAX_BODY: usize = 64 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HttpReply {
     pub status: u16,
     pub set_cookies: Vec<String>,
     pub body: Vec<u8>,
+}
+
+/// `Set-Cookie` carries the auth token and the body may echo credentials, so neither is printed.
+impl std::fmt::Debug for HttpReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpReply")
+            .field("status", &self.status)
+            .field("set_cookies", &format_args!("[{} redacted]", self.set_cookies.len()))
+            .field("body_len", &self.body.len())
+            .finish()
+    }
 }
 
 fn proto(e: impl std::fmt::Display) -> Error {
@@ -71,4 +82,22 @@ pub async fn https_request(
         Ok(HttpReply { status, set_cookies, body: out })
     };
     timeout(EXCHANGE_TIMEOUT, exchange).await.map_err(|_| Error::Unreachable("timed out".into()))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_cookies_and_body() {
+        let reply = HttpReply {
+            status: 200,
+            set_cookies: vec!["auth_token=SECRETTOKEN123; Path=/".into()],
+            body: b"SECRETBODY".to_vec(),
+        };
+        let text = format!("{reply:?}");
+        assert!(!text.contains("SECRETTOKEN123"), "{text}");
+        assert!(!text.contains("SECRETBODY"), "{text}");
+        assert!(text.contains("[1 redacted]") && text.contains("200"), "{text}");
+    }
 }
