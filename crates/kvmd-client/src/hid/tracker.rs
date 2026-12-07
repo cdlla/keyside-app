@@ -46,6 +46,15 @@ impl PressedTracker {
         }
     }
 
+    /// Releases every held button (reverse press order), leaving keys untouched.
+    pub fn release_buttons(&mut self) -> Vec<InputEvent> {
+        self.buttons
+            .drain(..)
+            .rev()
+            .map(|button| InputEvent::Button { button, pressed: false })
+            .collect()
+    }
+
     /// Releases everything still held: keys in reverse press order, then buttons in reverse press order.
     pub fn release_all(&mut self) -> Vec<InputEvent> {
         let mut out: Vec<InputEvent> = self
@@ -76,6 +85,21 @@ mod tests {
         assert_eq!(t.key("KeyA", true), None);
         assert_eq!(t.key("KeyA", false), Some(InputEvent::Key { code: "KeyA", pressed: false }));
         assert_eq!(t.key("KeyA", false), None);
+    }
+    #[test] fn release_buttons_leaves_keys() {
+        let mut t = PressedTracker::new();
+        t.key("KeyA", true);
+        t.button(MouseButton::Left, true);
+        t.button(MouseButton::Right, true);
+        assert_eq!(
+            t.release_buttons(),
+            vec![
+                InputEvent::Button { button: MouseButton::Right, pressed: false },
+                InputEvent::Button { button: MouseButton::Left, pressed: false },
+            ]
+        );
+        assert!(t.release_buttons().is_empty());
+        assert_eq!(t.release_all(), vec![InputEvent::Key { code: "KeyA", pressed: false }]);
     }
     #[test] fn release_all_reverse_order_keys_then_buttons() {
         let mut t = PressedTracker::new();

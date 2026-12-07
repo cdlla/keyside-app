@@ -49,7 +49,9 @@ fn attach_keyboard(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<Ref
     let handle = {
         let (viewer, window, tracker) = (viewer.clone(), win.window().clone(), tracker.clone());
         move |keycode: u32, pressed: bool| -> glib::Propagation {
-            if window.visible_dialog().is_some() {
+            // Releases are always forwarded so a key held when a dialog opens cannot stick.
+            let dialog = window.visible_dialog().is_some();
+            if dialog && pressed {
                 return glib::Propagation::Proceed;
             }
             let Some(code) = keycode.checked_sub(8).and_then(|c| u16::try_from(c).ok()).and_then(code_for_evdev)
@@ -59,7 +61,7 @@ fn attach_keyboard(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<Ref
             if let Some(ev) = tracker.borrow_mut().key(code, pressed) {
                 viewer.send(ev);
             }
-            glib::Propagation::Stop
+            if dialog { glib::Propagation::Proceed } else { glib::Propagation::Stop }
         }
     };
     let on_press = handle.clone();
@@ -130,6 +132,18 @@ fn attach_mouse(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<RefCel
             }
             let Some(button) = MouseButton::from_gdk_button(g.current_button()) else { return };
             if let Some(ev) = tracker.borrow_mut().button(button, false) {
+                viewer.send(ev);
+            }
+        });
+    }
+    {
+        // A cancelled press never gets `released`; current_button() is unreliable here.
+        let (viewer, tracker) = (viewer.clone(), tracker.clone());
+        click.connect_cancel(move |g, _| {
+            if is_touch(g) {
+                return;
+            }
+            for ev in tracker.borrow_mut().release_buttons() {
                 viewer.send(ev);
             }
         });

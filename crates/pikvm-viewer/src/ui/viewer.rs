@@ -203,6 +203,8 @@ impl Viewer {
         };
         let Some(pipeline) = &self.pipeline else { return };
         self.stop_session();
+        *self.hid.borrow_mut() = None;
+        self.win.set_relative_mouse_banner(false);
         let generation = self.generation.get();
         *self.creds.borrow_mut() = Some(creds.clone());
         let cfg = SessionConfig { endpoint: profile.endpoint(), pin, credentials: creds, timing: Timing::default() };
