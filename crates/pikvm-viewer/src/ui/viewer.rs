@@ -144,6 +144,7 @@ impl Viewer {
             glib::Propagation::Proceed
         });
 
+        crate::ui::input::attach(&viewer, &viewer.win);
         viewer.win.window().present();
         viewer
     }
@@ -161,7 +162,10 @@ impl Viewer {
                     glib::spawn_future_local(async move { this.login_refused().await });
                 }
             }
-            UiMsg::Session(_, SessionEvent::Hid(hid)) => *self.hid.borrow_mut() = Some(hid),
+            UiMsg::Session(_, SessionEvent::Hid(hid)) => {
+                self.win.set_relative_mouse_banner(!hid.mouse_absolute);
+                *self.hid.borrow_mut() = Some(hid);
+            }
             UiMsg::Session(_, SessionEvent::LoginSucceeded) => self.login_succeeded(),
             UiMsg::PipelineError(text) => {
                 error!("pipeline error: {text}");

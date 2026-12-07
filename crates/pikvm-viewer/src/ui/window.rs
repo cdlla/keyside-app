@@ -5,6 +5,9 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::{gdk, gio};
 
+/// Spec section 6 copy.
+const RELATIVE_MOUSE_BANNER: &str = "The PiKVM mouse is in relative mode. Switch it to absolute mode in the PiKVM web UI (System menu) to control the pointer.";
+
 const CSS: &str = ".video-area { background: black; }\n\
     .status-card { background: rgba(0, 0, 0, 0.75); color: white; border-radius: 12px; padding: 16px 24px; }";
 
@@ -13,6 +16,7 @@ pub struct ViewerWindow {
     toolbar: adw::ToolbarView,
     picture: gtk::Picture,
     card: gtk::Label,
+    banner: adw::Banner,
     float_button: gtk::MenuButton,
     fullscreen_action: gio::SimpleAction,
 }
@@ -81,7 +85,10 @@ impl ViewerWindow {
         header.pack_end(&header_menu);
 
         let toolbar = adw::ToolbarView::new();
+        let banner = adw::Banner::new(RELATIVE_MOUSE_BANNER);
+        banner.set_revealed(false);
         toolbar.add_top_bar(&header);
+        toolbar.add_top_bar(&banner);
         toolbar.set_content(Some(&overlay));
 
         let window = adw::ApplicationWindow::builder()
@@ -102,7 +109,7 @@ impl ViewerWindow {
         }
         window.add_action(&fullscreen_action);
 
-        Rc::new(ViewerWindow { window, toolbar, picture, card, float_button, fullscreen_action })
+        Rc::new(ViewerWindow { window, toolbar, picture, card, banner, float_button, fullscreen_action })
     }
 
     /// Shows the status card with `text`, or hides it for `None`.
@@ -114,6 +121,11 @@ impl ViewerWindow {
             }
             None => self.card.set_visible(false),
         }
+    }
+
+    /// Shows or hides the relative-mouse banner.
+    pub fn set_relative_mouse_banner(&self, on: bool) {
+        self.banner.set_revealed(on);
     }
 
     pub fn picture(&self) -> &gtk::Picture {
