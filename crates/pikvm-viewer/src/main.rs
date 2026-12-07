@@ -7,11 +7,11 @@ use std::time::Duration;
 
 use adw::prelude::*;
 use gtk::gio;
-use kvmd_client::auth::{Credentials, Password};
+use kvmd_client::auth::Password;
 use pikvm_viewer::cli::{Command, parse_args, unknown_profile_message};
-use pikvm_viewer::profiles::{Profile, ProfileStore};
+use pikvm_viewer::profiles::ProfileStore;
 use pikvm_viewer::runtime::start_runtime;
-use pikvm_viewer::secrets::{KeyringStore, SecretStore};
+use pikvm_viewer::secrets::{KeyringStore, MemoryStore, SecretStore};
 use pikvm_viewer::ui::viewer::Viewer;
 use pikvm_viewer::video;
 
@@ -77,27 +77,33 @@ fn main() -> ExitCode {
     let secrets: Arc<dyn SecretStore> = match KeyringStore::new() {
         Ok(k) => Arc::new(k),
         Err(e) => {
-            eprintln!("{e:#}");
-            return ExitCode::FAILURE;
+            tracing::warn!("{e:#}; passwords will not be remembered");
+            Arc::new(MemoryStore::default())
         }
     };
-    let stdin_password = if password_stdin { read_stdin_password() } else { None };
+    let stdin_password = if password_stdin { read_stdin_password().map(Password::new) } else { None };
 
     let rt = start_runtime();
     let app = adw::Application::builder().application_id(APP_ID).flags(gio::ApplicationFlags::NON_UNIQUE).build();
+    let holder: Rc<RefCell<Option<Rc<Viewer>>>> = Rc::default();
+    // Quit closes the window, which runs the same shutdown as the window's close button.
     let quit = gio::SimpleAction::new("quit", None);
     {
         let app = app.clone();
-        quit.connect_activate(move |_, _| app.quit());
+        let holder = holder.clone();
+        quit.connect_activate(move |_, _| match holder.borrow().as_ref() {
+            Some(v) => v.window().window().close(),
+            None => app.quit(),
+        });
     }
     app.add_action(&quit);
 
-    let holder: Rc<RefCell<Option<Rc<Viewer>>>> = Rc::default();
     let handle = rt.handle().clone();
     app.connect_activate(move |app| {
         let viewer = Viewer::new(app, profile.clone(), ProfileStore::new(store_path.clone()), secrets.clone(), handle.clone());
-        connect_with_password(&viewer, &profile, &*secrets, stdin_password.clone());
-        *holder.borrow_mut() = Some(viewer);
+        *holder.borrow_mut() = Some(viewer.clone());
+        let stdin = stdin_password.clone();
+        gtk::glib::spawn_future_local(async move { viewer.start(stdin).await });
     });
     let code = app.run_with_args(&[argv0]);
     rt.shutdown_timeout(Duration::from_secs(2));
@@ -109,12 +115,4 @@ fn read_stdin_password() -> Option<String> {
     std::io::stdin().read_to_string(&mut text).ok()?;
     let text = text.trim_end_matches(['\r', '\n']).to_owned();
     (!text.is_empty()).then_some(text)
-}
-
-fn connect_with_password(viewer: &Rc<Viewer>, profile: &Profile, secrets: &dyn SecretStore, stdin: Option<String>) {
-    let password = stdin.or_else(|| secrets.get(&profile.keyring_account()).ok().flatten());
-    match password {
-        Some(p) => viewer.connect(Credentials { user: profile.user.clone(), password: Password::new(p), totp: None }),
-        None => viewer.show_status(Some("No saved password for this profile.")),
-    }
 }

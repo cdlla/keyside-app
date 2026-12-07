@@ -7,10 +7,10 @@ use std::sync::Arc;
 use adw::prelude::*;
 use gtk::gdk;
 use gtk::glib;
-use kvmd_client::auth::Credentials;
+use kvmd_client::auth::{Credentials, Password};
 use kvmd_client::hid::event::InputEvent;
 use kvmd_client::proto::kvmd::HidState;
-use kvmd_client::session::{SessionConfig, SessionEvent, SessionHandle, spawn_session};
+use kvmd_client::session::{SessionConfig, SessionEvent, SessionHandle, SessionStatus, spawn_session};
 use kvmd_client::timing::Timing;
 use tracing::{error, info};
 
@@ -22,21 +22,32 @@ use crate::video::{SinkMode, VideoPipeline};
 
 /// Messages delivered to the GTK main thread.
 enum UiMsg {
-    Session(SessionEvent),
+    /// An event from the session of the given generation.
+    Session(u64, SessionEvent),
     PipelineError(String),
 }
 
+/// What to do once the session reports `LoginSucceeded` (set by the login dialog).
+pub(crate) struct PendingLogin {
+    pub user: String,
+    pub password: Password,
+    pub totp_used: bool,
+    pub remember: bool,
+}
+
 pub struct Viewer {
-    profile: Profile,
-    // Used by the login and certificate dialogs (next task).
-    #[allow(dead_code)]
-    store: ProfileStore,
-    #[allow(dead_code)]
-    secrets: Arc<dyn SecretStore>,
-    rt: tokio::runtime::Handle,
-    win: Rc<ViewerWindow>,
+    pub(crate) profile: RefCell<Profile>,
+    pub(crate) store: ProfileStore,
+    pub(crate) secrets: Arc<dyn SecretStore>,
+    pub(crate) rt: tokio::runtime::Handle,
+    pub(crate) win: Rc<ViewerWindow>,
     pipeline: Option<VideoPipeline>,
     session: RefCell<Option<SessionHandle>>,
+    /// Incremented whenever a session is started or stopped; events of older sessions are ignored.
+    generation: Cell<u64>,
+    /// The credentials of the latest connect, reused when the certificate is re-trusted.
+    pub(crate) creds: RefCell<Option<Credentials>>,
+    pub(crate) pending: RefCell<Option<PendingLogin>>,
     hid: RefCell<Option<HidState>>,
     tx: async_channel::Sender<UiMsg>,
 }
@@ -59,7 +70,7 @@ impl Viewer {
                 (None, gdk::Paintable::new_empty(0, 0), Some(format!("Video is unavailable: {e}")))
             }
         };
-        let win = ViewerWindow::new(app, &profile.name, &paintable);
+        let win = ViewerWindow::new(app, &profile.name.clone(), &paintable);
         let (tx, rx) = async_channel::unbounded::<UiMsg>();
 
         let last_size = Cell::new((0, 0));
@@ -81,13 +92,16 @@ impl Viewer {
         }
 
         let viewer = Rc::new(Viewer {
-            profile,
+            profile: RefCell::new(profile),
             store,
             secrets,
             rt,
             win,
             pipeline,
             session: RefCell::new(None),
+            generation: Cell::new(0),
+            creds: RefCell::new(None),
+            pending: RefCell::new(None),
             hid: RefCell::new(None),
             tx,
         });
@@ -113,6 +127,15 @@ impl Viewer {
         });
         viewer.win.window().add_action(&reconnect);
 
+        let trust = gtk::gio::SimpleAction::new("trust-certificate", None);
+        let weak = Rc::downgrade(&viewer);
+        trust.connect_activate(move |_, _| {
+            if let Some(v) = weak.upgrade() {
+                glib::spawn_future_local(async move { v.trust_new_certificate().await });
+            }
+        });
+        viewer.win.window().add_action(&trust);
+
         let weak = Rc::downgrade(&viewer);
         viewer.win.window().connect_close_request(move |_| {
             if let Some(v) = weak.upgrade() {
@@ -125,14 +148,21 @@ impl Viewer {
         viewer
     }
 
-    fn handle(&self, msg: UiMsg) {
+    fn handle(self: &Rc<Self>, msg: UiMsg) {
         match msg {
-            UiMsg::Session(SessionEvent::Status(status)) => {
+            UiMsg::Session(generation, _) if generation != self.generation.get() => {}
+            UiMsg::Session(_, SessionEvent::Status(status)) => {
                 info!("status {status:?}");
-                self.win.show_status(status_text(&status, &self.profile.name).as_deref());
+                let name = self.profile.borrow().name.clone();
+                self.win.show_status(status_text(&status, &name).as_deref());
+                if status == SessionStatus::LoginRefused {
+                    self.stop_session();
+                    let this = self.clone();
+                    glib::spawn_future_local(async move { this.login_refused().await });
+                }
             }
-            UiMsg::Session(SessionEvent::Hid(hid)) => *self.hid.borrow_mut() = Some(hid),
-            UiMsg::Session(SessionEvent::LoginSucceeded) => {}
+            UiMsg::Session(_, SessionEvent::Hid(hid)) => *self.hid.borrow_mut() = Some(hid),
+            UiMsg::Session(_, SessionEvent::LoginSucceeded) => self.login_succeeded(),
             UiMsg::PipelineError(text) => {
                 error!("pipeline error: {text}");
                 if let Some(s) = self.session.borrow().as_ref() {
@@ -151,34 +181,44 @@ impl Viewer {
         &self.win
     }
 
-    /// Starts a session with `creds`, using the profile's pinned certificate.
+    /// Starts a session with `creds`, using the profile's pinned certificate. Any previous session is
+    /// shut down first and its late events are ignored.
     pub fn connect(self: &Rc<Self>, creds: Credentials) {
-        let pin = match (self.profile.pin(), &self.profile.fingerprint) {
+        let profile = self.profile.borrow().clone();
+        let pin = match (profile.pin(), &profile.fingerprint) {
             (Some(pin), _) => pin,
             (None, Some(_)) => {
                 self.win.show_status(Some("The stored certificate fingerprint for this profile is invalid."));
                 return;
             }
             (None, None) => {
-                self.win.show_status(Some("This profile has no pinned certificate yet."));
+                self.win.show_status(Some("No certificate is pinned for this profile."));
                 return;
             }
         };
         let Some(pipeline) = &self.pipeline else { return };
-        if let Some(old) = self.session.borrow_mut().take() {
-            self.rt.spawn(old.shutdown());
-        }
-        let cfg = SessionConfig { endpoint: self.profile.endpoint(), pin, credentials: creds, timing: Timing::default() };
+        self.stop_session();
+        let generation = self.generation.get();
+        *self.creds.borrow_mut() = Some(creds.clone());
+        let cfg = SessionConfig { endpoint: profile.endpoint(), pin, credentials: creds, timing: Timing::default() };
         let tx = self.tx.clone();
         let handle = spawn_session(
             &self.rt,
             cfg,
             Box::new(pipeline.frame_pusher()),
             Box::new(move |ev| {
-                let _ = tx.send_blocking(UiMsg::Session(ev));
+                let _ = tx.send_blocking(UiMsg::Session(generation, ev));
             }),
         );
         *self.session.borrow_mut() = Some(handle);
+    }
+
+    /// Shuts the current session down and invalidates its pending events.
+    pub(crate) fn stop_session(&self) {
+        self.generation.set(self.generation.get() + 1);
+        if let Some(old) = self.session.borrow_mut().take() {
+            self.rt.spawn(old.shutdown());
+        }
     }
 
     pub fn send(&self, ev: InputEvent) {
@@ -198,13 +238,11 @@ impl Viewer {
     }
 
     pub fn profile(&self) -> Profile {
-        self.profile.clone()
+        self.profile.borrow().clone()
     }
 
     fn shutdown(&self) {
-        if let Some(s) = self.session.borrow_mut().take() {
-            self.rt.spawn(s.shutdown());
-        }
+        self.stop_session();
         if let Some(p) = &self.pipeline {
             p.stop();
         }

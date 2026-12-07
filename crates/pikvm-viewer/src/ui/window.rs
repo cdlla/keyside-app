@@ -41,6 +41,7 @@ impl ViewerWindow {
         let menu = gio::Menu::new();
         menu.append(Some("Full screen"), Some("win.fullscreen"));
         menu.append(Some("Reconnect"), Some("win.reconnect"));
+        menu.append(Some("Trust new certificate…"), Some("win.trust-certificate"));
         menu.append(Some("Quit"), Some("app.quit"));
 
         let picture = gtk::Picture::for_paintable(paintable);
