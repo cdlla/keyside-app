@@ -34,7 +34,7 @@ fn move_event(picture: &gtk::Picture, x: f64, y: f64) -> Option<InputEvent> {
 }
 
 pub fn attach(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>) {
-    let tracker = Rc::new(RefCell::new(PressedTracker::new()));
+    let tracker = viewer.tracker.clone();
     attach_keyboard(viewer, win, &tracker);
     attach_focus(viewer, win, &tracker);
     attach_mouse(viewer, win, &tracker);
@@ -109,8 +109,10 @@ fn attach_mouse(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<RefCel
     let is_touch = |g: &gtk::GestureClick| {
         g.current_event_device().is_some_and(|d| d.source() == gdk::InputSource::Touchscreen)
     };
+    // Buttons pressed by this gesture, so cancel/stopped never touch a touch drag's Left.
+    let held: Rc<RefCell<Vec<MouseButton>>> = Rc::default();
     {
-        let (viewer, picture, tracker) = (viewer.clone(), picture.clone(), tracker.clone());
+        let (viewer, picture, tracker, held) = (viewer.clone(), picture.clone(), tracker.clone(), held.clone());
         click.connect_pressed(move |g, _, x, y| {
             if is_touch(g) || !pointer_enabled(&viewer) {
                 return;
@@ -121,33 +123,36 @@ fn attach_mouse(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<RefCel
             }
             if let Some(ev) = tracker.borrow_mut().button(button, true) {
                 viewer.send(ev);
+                held.borrow_mut().push(button);
             }
         });
     }
     {
-        let (viewer, tracker) = (viewer.clone(), tracker.clone());
+        let (viewer, tracker, held) = (viewer.clone(), tracker.clone(), held.clone());
         click.connect_released(move |g, _, _, _| {
-            if is_touch(g) {
-                return;
-            }
             let Some(button) = MouseButton::from_gdk_button(g.current_button()) else { return };
+            let mut held = held.borrow_mut();
+            let Some(i) = held.iter().position(|b| *b == button) else { return };
+            held.remove(i);
             if let Some(ev) = tracker.borrow_mut().button(button, false) {
                 viewer.send(ev);
             }
         });
     }
-    {
-        // A cancelled press never gets `released`; current_button() is unreliable here.
+    // A cancelled or stopped press never gets `released`.
+    let release_held = {
         let (viewer, tracker) = (viewer.clone(), tracker.clone());
-        click.connect_cancel(move |g, _| {
-            if is_touch(g) {
-                return;
+        move || {
+            for button in held.borrow_mut().drain(..).rev() {
+                if let Some(ev) = tracker.borrow_mut().button(button, false) {
+                    viewer.send(ev);
+                }
             }
-            for ev in tracker.borrow_mut().release_buttons() {
-                viewer.send(ev);
-            }
-        });
-    }
+        }
+    };
+    let on_cancel = release_held.clone();
+    click.connect_cancel(move |_, _| on_cancel());
+    click.connect_stopped(move |_| release_held());
     picture.add_controller(click);
 }
 

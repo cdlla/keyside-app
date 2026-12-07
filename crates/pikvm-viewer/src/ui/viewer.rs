@@ -9,6 +9,7 @@ use gtk::gdk;
 use gtk::glib;
 use kvmd_client::auth::{Credentials, Password};
 use kvmd_client::hid::event::InputEvent;
+use kvmd_client::hid::tracker::PressedTracker;
 use kvmd_client::proto::kvmd::HidState;
 use kvmd_client::session::{SessionConfig, SessionEvent, SessionHandle, SessionStatus, spawn_session};
 use kvmd_client::timing::Timing;
@@ -49,6 +50,8 @@ pub struct Viewer {
     pub(crate) creds: RefCell<Option<Credentials>>,
     pub(crate) pending: RefCell<Option<PendingLogin>>,
     hid: RefCell<Option<HidState>>,
+    /// Held keys and buttons; shared with the input controllers.
+    pub(crate) tracker: Rc<RefCell<PressedTracker>>,
     tx: async_channel::Sender<UiMsg>,
 }
 
@@ -103,6 +106,7 @@ impl Viewer {
             creds: RefCell::new(None),
             pending: RefCell::new(None),
             hid: RefCell::new(None),
+            tracker: Rc::new(RefCell::new(PressedTracker::new())),
             tx,
         });
 
@@ -204,6 +208,7 @@ impl Viewer {
         let Some(pipeline) = &self.pipeline else { return };
         self.stop_session();
         *self.hid.borrow_mut() = None;
+        self.tracker.borrow_mut().clear();
         self.win.set_relative_mouse_banner(false);
         let generation = self.generation.get();
         *self.creds.borrow_mut() = Some(creds.clone());

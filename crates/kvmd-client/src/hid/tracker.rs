@@ -46,6 +46,12 @@ impl PressedTracker {
         }
     }
 
+    /// Forgets everything held without producing events (a new session starts clean).
+    pub fn clear(&mut self) {
+        self.keys.clear();
+        self.buttons.clear();
+    }
+
     /// Releases every held button (reverse press order), leaving keys untouched.
     pub fn release_buttons(&mut self) -> Vec<InputEvent> {
         self.buttons
@@ -85,6 +91,14 @@ mod tests {
         assert_eq!(t.key("KeyA", true), None);
         assert_eq!(t.key("KeyA", false), Some(InputEvent::Key { code: "KeyA", pressed: false }));
         assert_eq!(t.key("KeyA", false), None);
+    }
+    #[test] fn clear_forgets_without_events() {
+        let mut t = PressedTracker::new();
+        assert!(t.key("KeyA", true).is_some());
+        t.button(MouseButton::Left, true);
+        t.clear();
+        assert!(t.key("KeyA", true).is_some());
+        assert!(t.button(MouseButton::Left, true).is_some());
     }
     #[test] fn release_buttons_leaves_keys() {
         let mut t = PressedTracker::new();
