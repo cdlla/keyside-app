@@ -1,0 +1,90 @@
+//! Tracks held keys and buttons so duplicates are dropped and everything can be released.
+
+use crate::hid::event::{InputEvent, MouseButton};
+
+/// Remembers which keys and buttons are held, in press order.
+#[derive(Debug, Default)]
+pub struct PressedTracker {
+    keys: Vec<&'static str>,
+    buttons: Vec<MouseButton>,
+}
+
+impl PressedTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the event to send, or `None` for auto-repeat presses and unmatched releases.
+    pub fn key(&mut self, code: &'static str, pressed: bool) -> Option<InputEvent> {
+        let held = self.keys.iter().position(|k| *k == code);
+        match (pressed, held) {
+            (true, None) => {
+                self.keys.push(code);
+                Some(InputEvent::Key { code, pressed })
+            }
+            (false, Some(i)) => {
+                self.keys.remove(i);
+                Some(InputEvent::Key { code, pressed })
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the event to send, or `None` for auto-repeat presses and unmatched releases.
+    pub fn button(&mut self, b: MouseButton, pressed: bool) -> Option<InputEvent> {
+        let held = self.buttons.iter().position(|x| *x == b);
+        match (pressed, held) {
+            (true, None) => {
+                self.buttons.push(b);
+                Some(InputEvent::Button { button: b, pressed })
+            }
+            (false, Some(i)) => {
+                self.buttons.remove(i);
+                Some(InputEvent::Button { button: b, pressed })
+            }
+            _ => None,
+        }
+    }
+
+    /// Releases everything still held: keys in reverse press order, then buttons in reverse press order.
+    pub fn release_all(&mut self) -> Vec<InputEvent> {
+        let mut out: Vec<InputEvent> = self
+            .keys
+            .drain(..)
+            .rev()
+            .map(|code| InputEvent::Key { code, pressed: false })
+            .collect();
+        out.extend(
+            self.buttons
+                .drain(..)
+                .rev()
+                .map(|button| InputEvent::Button { button, pressed: false }),
+        );
+        out
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hid::event::{InputEvent, MouseButton};
+
+    #[test] fn drops_autorepeat_and_unmatched_releases() {
+        let mut t = PressedTracker::new();
+        assert_eq!(t.key("KeyA", true), Some(InputEvent::Key { code: "KeyA", pressed: true }));
+        assert_eq!(t.key("KeyA", true), None);
+        assert_eq!(t.key("KeyA", false), Some(InputEvent::Key { code: "KeyA", pressed: false }));
+        assert_eq!(t.key("KeyA", false), None);
+    }
+    #[test] fn release_all_reverse_order_keys_then_buttons() {
+        let mut t = PressedTracker::new();
+        t.key("ShiftLeft", true); t.key("KeyA", true); t.button(MouseButton::Left, true);
+        assert_eq!(t.release_all(), vec![
+            InputEvent::Key { code: "KeyA", pressed: false },
+            InputEvent::Key { code: "ShiftLeft", pressed: false },
+            InputEvent::Button { button: MouseButton::Left, pressed: false },
+        ]);
+        assert_eq!(t.release_all(), vec![]);
+    }
+}
