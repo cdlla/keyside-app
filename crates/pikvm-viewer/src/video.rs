@@ -65,8 +65,9 @@ impl FramePusher {
         if !key {
             buffer.get_mut().expect("fresh buffer is writable").set_flags(gst::BufferFlags::DELTA_UNIT);
         }
-        if let Err(e) = self.appsrc.push_buffer(buffer) {
-            debug!("push_buffer failed: {e:?}");
+        match self.appsrc.push_buffer(buffer) {
+            Ok(_) | Err(gst::FlowError::Flushing) => {}
+            Err(e) => warn!("push_buffer failed: {e:?}"),
         }
     }
 }
@@ -87,10 +88,15 @@ impl VideoPipeline {
             (_, false) => SinkMode::Cpu,
         };
         let sink: gst::Element = match mode {
-            SinkMode::Gl => gst::ElementFactory::make("glsinkbin").property("sink", &gtk_sink).build()?,
+            SinkMode::Gl => {
+                let bin = gst::ElementFactory::make("glsinkbin").property("sink", &gtk_sink).build()?;
+                bin.set_property("sync", false);
+                bin
+            }
             SinkMode::Cpu => {
                 let bin = gst::Bin::new();
                 let convert = gst::ElementFactory::make("videoconvert").build()?;
+                gtk_sink.set_property("sync", false);
                 bin.add_many([&convert, &gtk_sink])?;
                 convert.link(&gtk_sink)?;
                 let pad = convert.static_pad("sink").ok_or_else(|| anyhow!("videoconvert has no sink pad"))?;
@@ -98,7 +104,6 @@ impl VideoPipeline {
                 bin.upcast()
             }
         };
-        sink.set_property("sync", false);
         let mut p = Self::build(decoder_override, sink)?;
         p.sink_mode = Some(mode);
         Ok((p, paintable))
