@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use adw::prelude::*;
 use kvmd_client::auth::{Credentials, Password};
 use kvmd_client::tls::{Fingerprint, fetch_fingerprint};
 use tracing::warn;
@@ -19,22 +20,28 @@ impl Viewer {
                 self.show_status(Some("The stored certificate fingerprint for this profile is invalid."));
                 return;
             }
-            (None, None) => {
-                if !self.pin_new_certificate(None).await {
+            (None, None) => match self.pin_new_certificate(None).await {
+                PinOutcome::Trusted => {}
+                PinOutcome::Cancelled => {
+                    self.show_status(Some("Disconnected"));
                     return;
                 }
-            }
+                PinOutcome::Unreachable(text) => {
+                    self.show_status(Some(&text));
+                    return;
+                }
+            },
         }
 
         let profile = self.profile();
         if let Some(password) = stdin_password {
-            self.connect(Credentials { user: profile.user, password, totp: None });
+            self.connect(Credentials { user: profile.user, password, totp: None }, None);
             return;
         }
         if !profile.uses_2fa {
             match self.secrets.get(&profile.keyring_account()) {
                 Ok(Some(password)) => {
-                    self.connect(Credentials { user: profile.user, password: Password::new(password), totp: None });
+                    self.connect(Credentials { user: profile.user, password: Password::new(password), totp: None }, None);
                     return;
                 }
                 Ok(None) => {}
@@ -55,25 +62,17 @@ impl Viewer {
         }
     }
 
-    /// Fetches the presented fingerprint and asks the user. True when trusted and saved.
-    async fn pin_new_certificate(self: &Rc<Self>, previous: Option<&Fingerprint>) -> bool {
+    /// Fetches the presented fingerprint and asks the user. Saves the pin when trusted. Touches no overlay.
+    async fn pin_new_certificate(self: &Rc<Self>, previous: Option<&Fingerprint>) -> PinOutcome {
         let profile = self.profile();
         let ep = profile.endpoint();
-        let fetched = self.rt.spawn(async move { fetch_fingerprint(&ep).await }).await;
-        let presented = match fetched {
+        let presented = match self.rt.spawn(async move { fetch_fingerprint(&ep).await }).await {
             Ok(Ok(fp)) => fp,
-            Ok(Err(e)) => {
-                self.show_status(Some(&format!("Cannot reach {}:{}: {e}", profile.host, profile.port)));
-                return false;
-            }
-            Err(e) => {
-                self.show_status(Some(&format!("Cannot reach {}:{}: {e}", profile.host, profile.port)));
-                return false;
-            }
+            Ok(Err(e)) => return PinOutcome::Unreachable(format!("Cannot reach {}:{}: {e}", profile.host, profile.port)),
+            Err(e) => return PinOutcome::Unreachable(format!("Cannot reach {}:{}: {e}", profile.host, profile.port)),
         };
         if !confirm_certificate(self.window().window(), &profile.host, profile.port, &presented, previous).await {
-            self.show_status(Some("Disconnected"));
-            return false;
+            return PinOutcome::Cancelled;
         }
         let mut updated = self.profile();
         updated.fingerprint = Some(presented.to_hex());
@@ -81,7 +80,7 @@ impl Viewer {
             warn!("saving the pinned certificate: {e:#}");
         }
         *self.profile.borrow_mut() = updated;
-        true
+        PinOutcome::Trusted
     }
 
     async fn prompt_login_and_connect(self: &Rc<Self>, user: &str, password: Option<&str>, error: Option<&str>) {
@@ -90,13 +89,13 @@ impl Viewer {
             self.show_status(Some("Disconnected"));
             return;
         };
-        *self.pending.borrow_mut() = Some(PendingLogin {
+        let pending = PendingLogin {
             user: input.user.clone(),
             password: input.password.clone(),
             totp_used: input.totp.is_some(),
             remember: input.remember,
-        });
-        self.connect(Credentials { user: input.user, password: input.password, totp: input.totp });
+        };
+        self.connect(Credentials { user: input.user, password: input.password, totp: input.totp }, Some(pending));
     }
 
     /// The session was refused: ask again, starting from what was typed last.
@@ -135,16 +134,34 @@ impl Viewer {
         }
     }
 
-    /// Menu → Trust new certificate…
+    /// Menu → Trust new certificate…  Leaves the overlay alone: a live session keeps working until trusted.
     pub(crate) async fn trust_new_certificate(self: &Rc<Self>) {
         let previous = self.profile().pin();
-        if !self.pin_new_certificate(previous.as_ref()).await {
-            return;
-        }
-        let creds = self.creds.borrow().clone();
-        match creds {
-            Some(c) => self.connect(c),
-            None => self.start(None).await,
+        match self.pin_new_certificate(previous.as_ref()).await {
+            PinOutcome::Cancelled => {}
+            PinOutcome::Unreachable(text) => {
+                let dialog = adw::AlertDialog::new(Some("Cannot check the certificate"), Some(&text));
+                dialog.add_response("ok", "OK");
+                dialog.choose_future(Some(self.window().window())).await;
+            }
+            PinOutcome::Trusted => {
+                let profile = self.profile();
+                let creds = self.creds.borrow().clone();
+                match creds {
+                    // A 2FA code is single use: ask again, with the password prefilled.
+                    Some(c) if !profile.uses_2fa => self.connect(c, None),
+                    Some(c) => {
+                        self.prompt_login_and_connect(&c.user, Some(c.password.expose()), None).await;
+                    }
+                    None => self.start(None).await,
+                }
+            }
         }
     }
+}
+
+enum PinOutcome {
+    Trusted,
+    Cancelled,
+    Unreachable(String),
 }

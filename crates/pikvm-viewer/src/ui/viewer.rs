@@ -70,7 +70,7 @@ impl Viewer {
                 (None, gdk::Paintable::new_empty(0, 0), Some(format!("Video is unavailable: {e}")))
             }
         };
-        let win = ViewerWindow::new(app, &profile.name.clone(), &paintable);
+        let win = ViewerWindow::new(app, &profile.name, &paintable);
         let (tx, rx) = async_channel::unbounded::<UiMsg>();
 
         let last_size = Cell::new((0, 0));
@@ -183,7 +183,8 @@ impl Viewer {
 
     /// Starts a session with `creds`, using the profile's pinned certificate. Any previous session is
     /// shut down first and its late events are ignored.
-    pub fn connect(self: &Rc<Self>, creds: Credentials) {
+    pub(crate) fn connect(self: &Rc<Self>, creds: Credentials, pending: Option<PendingLogin>) {
+        *self.pending.borrow_mut() = pending;
         let profile = self.profile.borrow().clone();
         let pin = match (profile.pin(), &profile.fingerprint) {
             (Some(pin), _) => pin,
