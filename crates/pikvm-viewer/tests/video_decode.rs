@@ -1,8 +1,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gst::prelude::*;
 use fake_kvmd::annexb::split_access_units;
+use gst::prelude::*;
 use pikvm_viewer::video::*;
 
 fn avail<'a>(names: &'a [&'a str]) -> impl Fn(&str) -> bool + 'a {
@@ -19,10 +19,7 @@ fn falls_back_to_software() {
 }
 #[test]
 fn honours_available_override() {
-    assert_eq!(
-        pick_decoder(Some("openh264dec"), avail(&["vah264dec", "openh264dec"])).as_deref(),
-        Some("openh264dec")
-    );
+    assert_eq!(pick_decoder(Some("openh264dec"), avail(&["vah264dec", "openh264dec"])).as_deref(), Some("openh264dec"));
 }
 #[test]
 fn ignores_unavailable_override() {
@@ -35,10 +32,7 @@ fn none_when_nothing_available() {
 
 /// Pushes the clips through the decoder into an appsink; returns (frame count, distinct sizes).
 fn decode(decoder: &str, clips: &[&str]) -> (usize, Vec<(i32, i32)>) {
-    let sink = gst_app::AppSink::builder()
-        .caps(&gst::Caps::builder("video/x-raw").build())
-        .sync(false)
-        .build();
+    let sink = gst_app::AppSink::builder().caps(&gst::Caps::builder("video/x-raw").build()).sync(false).build();
     let state: Arc<Mutex<(usize, Vec<(i32, i32)>)>> = Arc::default();
     let st = state.clone();
     sink.set_callbacks(
@@ -69,10 +63,7 @@ fn decode(decoder: &str, clips: &[&str]) -> (usize, Vec<(i32, i32)>) {
     p.end_of_stream();
     let msg = p
         .bus()
-        .timed_pop_filtered(
-            gst::ClockTime::from_seconds(10),
-            &[gst::MessageType::Eos, gst::MessageType::Error],
-        )
+        .timed_pop_filtered(gst::ClockTime::from_seconds(10), &[gst::MessageType::Eos, gst::MessageType::Error])
         .unwrap_or_else(|| panic!("timeout waiting for EOS with {decoder}"));
     if let gst::MessageView::Error(e) = msg.view() {
         panic!("decoder {decoder} error: {} ({:?})", e.error(), e.debug());
@@ -94,10 +85,6 @@ fn decodes_test_clip_headless() {
 fn decoders_survive_resolution_change() {
     init().unwrap();
     for d in DECODER_PREFERENCE.iter().filter(|d| gst::ElementFactory::find(d).is_some()) {
-        assert_eq!(
-            decode(d, &["clip-240p.h264", "clip-360p.h264"]),
-            (90, vec![(320, 240), (480, 360)]),
-            "decoder {d}"
-        );
+        assert_eq!(decode(d, &["clip-240p.h264", "clip-360p.h264"]), (90, vec![(320, 240), (480, 360)]), "decoder {d}");
     }
 }

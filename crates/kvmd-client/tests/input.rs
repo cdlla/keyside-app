@@ -29,7 +29,10 @@ async fn spawn_input(
 }
 
 fn has_hid_absolute(seen: &Seen, want: bool) -> bool {
-    seen.lock().unwrap().iter().any(|e| matches!(e, KvmdEvent::Hid(HidPatch { mouse_absolute: Some(a), .. }) if *a == want))
+    seen.lock()
+        .unwrap()
+        .iter()
+        .any(|e| matches!(e, KvmdEvent::Hid(HidPatch { mouse_absolute: Some(a), .. }) if *a == want))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -97,9 +100,7 @@ async fn reports_hid_and_streamer_state() {
     wait_until(|| has_hid_absolute(&seen, false), secs(2)).await;
     f.set_source_online(false);
     wait_until(
-        || {
-            seen.lock().unwrap().iter().any(|e| *e == KvmdEvent::Streamer(StreamerPatch { source_online: Some(false) }))
-        },
+        || seen.lock().unwrap().iter().any(|e| *e == KvmdEvent::Streamer(StreamerPatch { source_online: Some(false) })),
         secs(2),
     )
     .await;

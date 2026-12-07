@@ -120,7 +120,14 @@ mod tests {
     use super::*;
 
     fn p(name: &str) -> Profile {
-        Profile { name: name.into(), host: "kvm.example".into(), port: 443, user: "admin".into(), fingerprint: None, uses_2fa: false }
+        Profile {
+            name: name.into(),
+            host: "kvm.example".into(),
+            port: 443,
+            user: "admin".into(),
+            fingerprint: None,
+            uses_2fa: false,
+        }
     }
 
     #[test]

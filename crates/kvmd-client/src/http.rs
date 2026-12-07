@@ -70,7 +70,5 @@ pub async fn https_request(
         }
         Ok(HttpReply { status, set_cookies, body: out })
     };
-    timeout(EXCHANGE_TIMEOUT, exchange)
-        .await
-        .map_err(|_| Error::Unreachable("timed out".into()))?
+    timeout(EXCHANGE_TIMEOUT, exchange).await.map_err(|_| Error::Unreachable("timed out".into()))?
 }

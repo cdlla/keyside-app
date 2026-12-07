@@ -89,11 +89,26 @@ mod tests {
 
     #[test]
     fn parses_commands() {
-        assert_eq!(parse_args(args(&["--profile", "work"])), Ok(Command::Open { name: "work".into(), password_stdin: false }));
+        assert_eq!(
+            parse_args(args(&["--profile", "work"])),
+            Ok(Command::Open { name: "work".into(), password_stdin: false })
+        );
         assert_eq!(parse_args(args(&["--list"])), Ok(Command::List));
         let fp = "AB:".repeat(31) + "AB";
         assert_eq!(
-            parse_args(args(&["--add", "work", "--host", "kvm.example", "--user", "admin", "--port", "8443", "--fingerprint", &fp, "--password-stdin"])),
+            parse_args(args(&[
+                "--add",
+                "work",
+                "--host",
+                "kvm.example",
+                "--user",
+                "admin",
+                "--port",
+                "8443",
+                "--fingerprint",
+                &fp,
+                "--password-stdin"
+            ])),
             Ok(Command::Add {
                 profile: Profile {
                     name: "work".into(),
@@ -118,7 +133,14 @@ mod tests {
 
     #[test]
     fn unknown_profile_copy() {
-        let known = [Profile { name: "a".into(), host: "kvm.example".into(), port: 443, user: "u".into(), fingerprint: None, uses_2fa: false }];
+        let known = [Profile {
+            name: "a".into(),
+            host: "kvm.example".into(),
+            port: 443,
+            user: "u".into(),
+            fingerprint: None,
+            uses_2fa: false,
+        }];
         assert_eq!(unknown_profile_message("x", &known), "No profile named 'x'. Known profiles: a");
         assert_eq!(unknown_profile_message("x", &[]), "No profile named 'x'. Known profiles: (none)");
     }

@@ -79,8 +79,7 @@ impl Endpoint {
         if let Ok(ip) = bare.parse::<IpAddr>() {
             return Ok(ServerName::IpAddress(ip.into()));
         }
-        ServerName::try_from(self.host.clone())
-            .map_err(|e| Error::Unreachable(format!("invalid host name: {e}")))
+        ServerName::try_from(self.host.clone()).map_err(|e| Error::Unreachable(format!("invalid host name: {e}")))
     }
 }
 
@@ -140,11 +139,7 @@ async fn handshake(
     let res = async {
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let verifier = PinnedVerifier {
-            pin,
-            seen: seen.clone(),
-            algs: provider.signature_verification_algorithms,
-        };
+        let verifier = PinnedVerifier { pin, seen: seen.clone(), algs: provider.signature_verification_algorithms };
         let mut cfg = ClientConfig::builder_with_provider(provider as Arc<CryptoProvider>)
             .with_safe_default_protocol_versions()
             .map_err(|e| Error::Protocol(e.to_string()))?
@@ -157,14 +152,9 @@ async fn handshake(
             let tcp = TcpStream::connect((ep.host.trim_start_matches('[').trim_end_matches(']'), ep.port))
                 .await
                 .map_err(|e| Error::Unreachable(e.to_string()))?;
-            TlsConnector::from(Arc::new(cfg))
-                .connect(name, tcp)
-                .await
-                .map_err(|e| Error::Unreachable(e.to_string()))
+            TlsConnector::from(Arc::new(cfg)).connect(name, tcp).await.map_err(|e| Error::Unreachable(e.to_string()))
         };
-        timeout(EXCHANGE_TIMEOUT, exchange)
-            .await
-            .map_err(|_| Error::Unreachable("timed out".into()))?
+        timeout(EXCHANGE_TIMEOUT, exchange).await.map_err(|_| Error::Unreachable("timed out".into()))?
     }
     .await;
     res.map_err(|e| (e, *seen.lock().unwrap()))

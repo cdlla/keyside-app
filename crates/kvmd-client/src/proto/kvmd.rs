@@ -46,10 +46,18 @@ pub struct HidState {
 impl HidState {
     /// Applies a partial update, leaving absent fields unchanged.
     pub fn apply(&mut self, p: &HidPatch) {
-        if let Some(v) = p.online { self.online = v; }
-        if let Some(v) = p.keyboard_online { self.keyboard_online = v; }
-        if let Some(v) = p.mouse_online { self.mouse_online = v; }
-        if let Some(v) = p.mouse_absolute { self.mouse_absolute = v; }
+        if let Some(v) = p.online {
+            self.online = v;
+        }
+        if let Some(v) = p.keyboard_online {
+            self.keyboard_online = v;
+        }
+        if let Some(v) = p.mouse_online {
+            self.mouse_online = v;
+        }
+        if let Some(v) = p.mouse_absolute {
+            self.mouse_absolute = v;
+        }
     }
 }
 
@@ -73,9 +81,7 @@ pub fn parse_kvmd_text(text: &str) -> Result<KvmdEvent, ProtoError> {
             mouse_online: opt_bool(event, "/mouse/online"),
             mouse_absolute: opt_bool(event, "/mouse/absolute"),
         }),
-        "streamer" => KvmdEvent::Streamer(StreamerPatch {
-            source_online: opt_bool(event, "/streamer/source/online"),
-        }),
+        "streamer" => KvmdEvent::Streamer(StreamerPatch { source_online: opt_bool(event, "/streamer/source/online") }),
         "pong" => KvmdEvent::Pong,
         _ => KvmdEvent::Unknown,
     })
@@ -109,14 +115,24 @@ mod tests {
 
     #[test]
     fn parses_state_events() {
-        assert_eq!(parse_kvmd_text(r#"{"event_type":"loop","event":{"version":{"major":4,"minor":242}}}"#).unwrap(), KvmdEvent::Loop { major: 4, minor: 242 });
-        assert_eq!(parse_kvmd_text(r#"{"event_type":"hid","event":{"mouse":{"absolute":false}}}"#).unwrap(),
-                   KvmdEvent::Hid(HidPatch { mouse_absolute: Some(false), ..Default::default() }));
+        assert_eq!(
+            parse_kvmd_text(r#"{"event_type":"loop","event":{"version":{"major":4,"minor":242}}}"#).unwrap(),
+            KvmdEvent::Loop { major: 4, minor: 242 }
+        );
+        assert_eq!(
+            parse_kvmd_text(r#"{"event_type":"hid","event":{"mouse":{"absolute":false}}}"#).unwrap(),
+            KvmdEvent::Hid(HidPatch { mouse_absolute: Some(false), ..Default::default() })
+        );
         assert_eq!(parse_kvmd_text(r#"{"event_type":"hid","event":{"online":true,"busy":false,"keyboard":{"online":true,"leds":{"caps":false}},"mouse":{"online":true,"absolute":true}}}"#).unwrap(),
                    KvmdEvent::Hid(HidPatch { online: Some(true), keyboard_online: Some(true), mouse_online: Some(true), mouse_absolute: Some(true) }));
-        assert_eq!(parse_kvmd_text(r#"{"event_type":"streamer","event":{"streamer":{"source":{"online":false}}}}"#).unwrap(),
-                   KvmdEvent::Streamer(StreamerPatch { source_online: Some(false) }));
-        assert_eq!(parse_kvmd_text(r#"{"event_type":"streamer","event":{"streamer":null}}"#).unwrap(), KvmdEvent::Streamer(StreamerPatch::default()));
+        assert_eq!(
+            parse_kvmd_text(r#"{"event_type":"streamer","event":{"streamer":{"source":{"online":false}}}}"#).unwrap(),
+            KvmdEvent::Streamer(StreamerPatch { source_online: Some(false) })
+        );
+        assert_eq!(
+            parse_kvmd_text(r#"{"event_type":"streamer","event":{"streamer":null}}"#).unwrap(),
+            KvmdEvent::Streamer(StreamerPatch::default())
+        );
         assert_eq!(parse_kvmd_text(r#"{"event_type":"pong","event":{}}"#).unwrap(), KvmdEvent::Pong);
         assert_eq!(parse_kvmd_text(r#"{"event_type":"atx","event":{}}"#).unwrap(), KvmdEvent::Unknown);
         assert_eq!(parse_kvmd_binary(&[255]), KvmdEvent::Pong);
@@ -125,7 +141,12 @@ mod tests {
     #[test]
     fn hid_state_merges_partial_updates() {
         let mut s = HidState::default();
-        s.apply(&HidPatch { online: Some(true), keyboard_online: Some(true), mouse_online: Some(true), mouse_absolute: Some(true) });
+        s.apply(&HidPatch {
+            online: Some(true),
+            keyboard_online: Some(true),
+            mouse_online: Some(true),
+            mouse_absolute: Some(true),
+        });
         s.apply(&HidPatch { mouse_absolute: Some(false), ..Default::default() });
         assert_eq!(s, HidState { online: true, keyboard_online: true, mouse_online: true, mouse_absolute: false });
     }

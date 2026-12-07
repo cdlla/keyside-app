@@ -66,25 +66,48 @@ pub fn parse_media_binary(data: Bytes) -> MediaMsg {
 mod tests {
     use super::*;
 
-    #[test] fn media_event_with_h264() {
-        let m = parse_media_text(r#"{"event_type":"media","event":{"video":{"h264":{"profile_level_id":"42E01F"},"jpeg":{}}}}"#).unwrap();
+    #[test]
+    fn media_event_with_h264() {
+        let m = parse_media_text(
+            r#"{"event_type":"media","event":{"video":{"h264":{"profile_level_id":"42E01F"},"jpeg":{}}}}"#,
+        )
+        .unwrap();
         assert_eq!(m, MediaMsg::Media { h264: Some(H264Info { profile_level_id: "42E01F".into() }) });
     }
-    #[test] fn media_event_without_h264() {
-        assert_eq!(parse_media_text(r#"{"event_type":"media","event":{"video":{"jpeg":{}}}}"#).unwrap(), MediaMsg::Media { h264: None });
+    #[test]
+    fn media_event_without_h264() {
+        assert_eq!(
+            parse_media_text(r#"{"event_type":"media","event":{"video":{"jpeg":{}}}}"#).unwrap(),
+            MediaMsg::Media { h264: None }
+        );
     }
-    #[test] fn other_event_is_unknown() { assert_eq!(parse_media_text(r#"{"event_type":"x","event":{}}"#).unwrap(), MediaMsg::Unknown); }
-    #[test] fn bad_json_is_error() { assert!(matches!(parse_media_text("nope"), Err(ProtoError::Json(_)))); }
-    #[test] fn missing_event_type_is_shape_error() { assert!(matches!(parse_media_text(r#"{"event":{}}"#), Err(ProtoError::Shape(_)))); }
-    #[test] fn binary_messages() {
+    #[test]
+    fn other_event_is_unknown() {
+        assert_eq!(parse_media_text(r#"{"event_type":"x","event":{}}"#).unwrap(), MediaMsg::Unknown);
+    }
+    #[test]
+    fn bad_json_is_error() {
+        assert!(matches!(parse_media_text("nope"), Err(ProtoError::Json(_))));
+    }
+    #[test]
+    fn missing_event_type_is_shape_error() {
+        assert!(matches!(parse_media_text(r#"{"event":{}}"#), Err(ProtoError::Shape(_))));
+    }
+    #[test]
+    fn binary_messages() {
         use bytes::Bytes;
         assert_eq!(parse_media_binary(Bytes::from_static(&[255])), MediaMsg::Pong);
-        assert_eq!(parse_media_binary(Bytes::from_static(&[1, 1, 0, 0, 0, 1, 9, 0xF0])),
-                   MediaMsg::Frame { key: true, data: Bytes::from_static(&[0, 0, 0, 1, 9, 0xF0]) });
+        assert_eq!(
+            parse_media_binary(Bytes::from_static(&[1, 1, 0, 0, 0, 1, 9, 0xF0])),
+            MediaMsg::Frame { key: true, data: Bytes::from_static(&[0, 0, 0, 1, 9, 0xF0]) }
+        );
         assert!(matches!(parse_media_binary(Bytes::from_static(&[1, 0, 7])), MediaMsg::Frame { key: false, .. }));
-        for raw in [&[][..], &[1][..], &[7, 0][..]] { assert_eq!(parse_media_binary(Bytes::copy_from_slice(raw)), MediaMsg::Unknown); }
+        for raw in [&[][..], &[1][..], &[7, 0][..]] {
+            assert_eq!(parse_media_binary(Bytes::copy_from_slice(raw)), MediaMsg::Unknown);
+        }
     }
-    #[test] fn start_message_is_exact() {
+    #[test]
+    fn start_message_is_exact() {
         let v: serde_json::Value = serde_json::from_str(START_H264).unwrap();
         assert_eq!(v, serde_json::json!({"event_type":"start","event":{"type":"video","format":"h264"}}));
     }

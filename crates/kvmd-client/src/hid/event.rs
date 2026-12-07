@@ -85,11 +85,17 @@ mod tests {
     fn encodes_like_the_web_ui() {
         assert_eq!(encode(&Key { code: "KeyA", pressed: true }), [&[1u8, 1][..], &b"KeyA"[..]].concat());
         assert_eq!(encode(&Key { code: "KeyA", pressed: false }), [&[1u8, 0][..], &b"KeyA"[..]].concat());
-        assert_eq!(encode(&Button { button: MouseButton::Left, pressed: true }), [&[2u8, 1][..], &b"left"[..]].concat());
+        assert_eq!(
+            encode(&Button { button: MouseButton::Left, pressed: true }),
+            [&[2u8, 1][..], &b"left"[..]].concat()
+        );
         assert_eq!(encode(&Button { button: MouseButton::Back, pressed: false }), [&[2u8, 0][..], &b"up"[..]].concat());
         assert_eq!(encode(&MoveAbs { x: -32768, y: 32767 }), vec![3, 0x80, 0x00, 0x7F, 0xFF]);
         assert_eq!(encode(&MoveAbs { x: 0, y: -1 }), vec![3, 0, 0, 0xFF, 0xFF]);
-        assert_eq!(encode(&MoveRel { deltas: vec![(5, -3), (-127, 127)], squash: true }), vec![4, 1, 5, 0xFD, 0x81, 0x7F]);
+        assert_eq!(
+            encode(&MoveRel { deltas: vec![(5, -3), (-127, 127)], squash: true }),
+            vec![4, 1, 5, 0xFD, 0x81, 0x7F]
+        );
         assert_eq!(encode(&Wheel { dx: 0, dy: -5 }), vec![5, 0, 0, 0xFB]);
     }
 

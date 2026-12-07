@@ -40,7 +40,5 @@ pub async fn connect_ws(
             Err(e) => Err(Error::Protocol(e.to_string())),
         }
     };
-    timeout(EXCHANGE_TIMEOUT, exchange)
-        .await
-        .map_err(|_| Error::Unreachable("timed out".into()))?
+    timeout(EXCHANGE_TIMEOUT, exchange).await.map_err(|_| Error::Unreachable("timed out".into()))?
 }

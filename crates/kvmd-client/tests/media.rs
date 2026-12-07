@@ -116,8 +116,7 @@ async fn detects_lost_heartbeat() {
     let (f, ep, pin, t, _input) = setup(Default::default()).await;
     f.set_answer_pings(false);
     let (_tx, mut rx) = unbounded_channel();
-    let media = async {
-        run_media(&ep, &pin, Some(&t), common::fast(), &mut Collect(Default::default()), &mut rx).await
-    };
+    let media =
+        async { run_media(&ep, &pin, Some(&t), common::fast(), &mut Collect(Default::default()), &mut rx).await };
     assert!(matches!(tokio::time::timeout(secs(2), media).await.unwrap(), Err(Error::Unreachable(_))));
 }

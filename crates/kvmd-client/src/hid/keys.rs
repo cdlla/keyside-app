@@ -133,10 +133,7 @@ pub(crate) const TABLE: &[(u16, &str)] = &[
 
 /// Returns the `KeyboardEvent.code` name for a Linux evdev key code, if known.
 pub fn code_for_evdev(evdev: u16) -> Option<&'static str> {
-    TABLE
-        .binary_search_by_key(&evdev, |&(ev, _)| ev)
-        .ok()
-        .map(|i| TABLE[i].1)
+    TABLE.binary_search_by_key(&evdev, |&(ev, _)| ev).ok().map(|i| TABLE[i].1)
 }
 
 /// The distinct kvmd key names (126; `ContextMenu` is listed once).
@@ -158,8 +155,17 @@ mod tests {
 
     #[test]
     fn evdev_codes() {
-        for (ev, code) in [(30, "KeyA"), (28, "Enter"), (125, "MetaLeft"), (96, "NumpadEnter"), (88, "F12"),
-                           (99, "PrintScreen"), (438, "ContextMenu"), (127, "ContextMenu"), (194, "F24")] {
+        for (ev, code) in [
+            (30, "KeyA"),
+            (28, "Enter"),
+            (125, "MetaLeft"),
+            (96, "NumpadEnter"),
+            (88, "F12"),
+            (99, "PrintScreen"),
+            (438, "ContextMenu"),
+            (127, "ContextMenu"),
+            (194, "F24"),
+        ] {
             assert_eq!(code_for_evdev(ev), Some(code), "evdev {ev}");
         }
         assert_eq!(code_for_evdev(0), None);

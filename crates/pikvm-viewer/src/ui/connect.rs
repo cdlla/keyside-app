@@ -41,7 +41,10 @@ impl Viewer {
         if !profile.uses_2fa {
             match self.secrets.get(&profile.keyring_account()) {
                 Ok(Some(password)) => {
-                    self.connect(Credentials { user: profile.user, password: Password::new(password), totp: None }, None);
+                    self.connect(
+                        Credentials { user: profile.user, password: Password::new(password), totp: None },
+                        None,
+                    );
                     return;
                 }
                 Ok(None) => {}
@@ -68,7 +71,9 @@ impl Viewer {
         let ep = profile.endpoint();
         let presented = match self.rt.spawn(async move { fetch_fingerprint(&ep).await }).await {
             Ok(Ok(fp)) => fp,
-            Ok(Err(e)) => return PinOutcome::Unreachable(format!("Cannot reach {}:{}: {e}", profile.host, profile.port)),
+            Ok(Err(e)) => {
+                return PinOutcome::Unreachable(format!("Cannot reach {}:{}: {e}", profile.host, profile.port));
+            }
             Err(e) => return PinOutcome::Unreachable(format!("Cannot reach {}:{}: {e}", profile.host, profile.port)),
         };
         if !confirm_certificate(self.window().window(), &profile.host, profile.port, &presented, previous).await {

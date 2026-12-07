@@ -118,16 +118,10 @@ impl VideoPipeline {
         let decoder = pick_decoder(decoder_override, |n| gst::ElementFactory::find(n).is_some())
             .ok_or_else(|| anyhow!("no H.264 decoder available"))?;
         info!("using decoder {decoder}");
-        let caps = gst::Caps::builder("video/x-h264")
-            .field("stream-format", "byte-stream")
-            .field("alignment", "au")
-            .build();
-        let appsrc = gst_app::AppSrc::builder()
-            .is_live(true)
-            .do_timestamp(true)
-            .format(gst::Format::Time)
-            .caps(&caps)
-            .build();
+        let caps =
+            gst::Caps::builder("video/x-h264").field("stream-format", "byte-stream").field("alignment", "au").build();
+        let appsrc =
+            gst_app::AppSrc::builder().is_live(true).do_timestamp(true).format(gst::Format::Time).caps(&caps).build();
         let parse = gst::ElementFactory::make("h264parse").build()?;
         let dec = gst::ElementFactory::make(&decoder).build()?;
         let pipeline = gst::Pipeline::new();

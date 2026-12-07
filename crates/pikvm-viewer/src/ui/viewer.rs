@@ -63,16 +63,14 @@ impl Viewer {
         secrets: Arc<dyn SecretStore>,
         rt: tokio::runtime::Handle,
     ) -> Rc<Viewer> {
-        let (pipeline, paintable, startup_error) = match VideoPipeline::new_gtk(
-            std::env::var("PIKVM_VIEWER_DECODER").ok().as_deref(),
-            SinkMode::from_env(),
-        ) {
-            Ok((p, paintable)) => (Some(p), paintable, None),
-            Err(e) => {
-                error!("video pipeline: {e:#}");
-                (None, gdk::Paintable::new_empty(0, 0), Some(format!("Video is unavailable: {e}")))
-            }
-        };
+        let (pipeline, paintable, startup_error) =
+            match VideoPipeline::new_gtk(std::env::var("PIKVM_VIEWER_DECODER").ok().as_deref(), SinkMode::from_env()) {
+                Ok((p, paintable)) => (Some(p), paintable, None),
+                Err(e) => {
+                    error!("video pipeline: {e:#}");
+                    (None, gdk::Paintable::new_empty(0, 0), Some(format!("Video is unavailable: {e}")))
+                }
+            };
         let win = ViewerWindow::new(app, &profile.name, &paintable);
         let (tx, rx) = async_channel::unbounded::<UiMsg>();
 

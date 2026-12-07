@@ -28,11 +28,7 @@ pub fn split_access_units(stream: &[u8]) -> Vec<AccessUnit> {
         }
     }
 
-    let mut bounds: Vec<usize> = nals
-        .iter()
-        .filter(|(_, t)| *t == 9)
-        .map(|(s, _)| *s)
-        .collect();
+    let mut bounds: Vec<usize> = nals.iter().filter(|(_, t)| *t == 9).map(|(s, _)| *s).collect();
     if bounds.is_empty() {
         return Vec::new();
     }
@@ -42,9 +38,7 @@ pub fn split_access_units(stream: &[u8]) -> Vec<AccessUnit> {
     bounds
         .windows(2)
         .map(|w| {
-            let key = nals
-                .iter()
-                .any(|(s, t)| *t == 5 && *s >= w[0] && *s < w[1]);
+            let key = nals.iter().any(|(s, t)| *t == 5 && *s >= w[0] && *s < w[1]);
             AccessUnit { key, data: Bytes::copy_from_slice(&stream[w[0]..w[1]]) }
         })
         .collect()
@@ -71,7 +65,15 @@ mod tests {
 
     #[test]
     fn splits_on_access_unit_delimiters() {
-        let s: Vec<u8> = [&AUD[..], &[0u8,0,0,1,0x67,1,2][..], &[0u8,0,1,0x68,3][..], &[0u8,0,1,0x65,4,5][..], &AUD[..], &[0u8,0,1,0x41,6][..]].concat();
+        let s: Vec<u8> = [
+            &AUD[..],
+            &[0u8, 0, 0, 1, 0x67, 1, 2][..],
+            &[0u8, 0, 1, 0x68, 3][..],
+            &[0u8, 0, 1, 0x65, 4, 5][..],
+            &AUD[..],
+            &[0u8, 0, 1, 0x41, 6][..],
+        ]
+        .concat();
         let aus = split_access_units(&s);
         assert_eq!(aus.len(), 2);
         assert!(aus[0].key && !aus[1].key);

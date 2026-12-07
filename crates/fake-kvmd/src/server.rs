@@ -118,9 +118,7 @@ impl Shared {
             return false;
         };
         let tokens = self.tokens.lock().unwrap();
-        c.split(';')
-            .filter_map(|p| p.trim().strip_prefix("auth_token="))
-            .any(|t| tokens.contains(t))
+        c.split(';').filter_map(|p| p.trim().strip_prefix("auth_token=")).any(|t| tokens.contains(t))
     }
 }
 
@@ -170,8 +168,7 @@ impl Drop for StreamGuard {
 }
 
 fn wants_stream(query: &str) -> bool {
-    !form_urlencoded::parse(query.as_bytes())
-        .any(|(k, v)| k == "stream" && matches!(&*v, "0" | "false" | "no"))
+    !form_urlencoded::parse(query.as_bytes()).any(|(k, v)| k == "stream" && matches!(&*v, "0" | "false" | "no"))
 }
 
 async fn ws_events(
@@ -324,16 +321,11 @@ fn generate(dir: Option<&Path>) -> anyhow::Result<Identity> {
     if let Some(dir) = dir {
         let (c, k) = (dir.join("cert.pem"), dir.join("key.pem"));
         if c.exists() && k.exists() {
-            return Ok(Identity {
-                cert: CertificateDer::from_pem_file(&c)?,
-                key: PrivateKeyDer::from_pem_file(&k)?,
-            });
+            return Ok(Identity { cert: CertificateDer::from_pem_file(&c)?, key: PrivateKeyDer::from_pem_file(&k)? });
         }
     }
     let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()])?;
-    params
-        .subject_alt_names
-        .push(rcgen::SanType::IpAddress("127.0.0.1".parse()?));
+    params.subject_alt_names.push(rcgen::SanType::IpAddress("127.0.0.1".parse()?));
     let key = rcgen::KeyPair::generate()?;
     let cert = params.self_signed(&key)?;
     if let Some(dir) = dir {
@@ -392,10 +384,7 @@ impl FakeKvmd {
         let task = tokio::spawn(async move {
             let _ = server.serve(app.into_make_service()).await;
         });
-        let addr = handle
-            .listening()
-            .await
-            .ok_or_else(|| anyhow::anyhow!("fake kvmd failed to bind"))?;
+        let addr = handle.listening().await.ok_or_else(|| anyhow::anyhow!("fake kvmd failed to bind"))?;
         Ok(FakeKvmd { addr, fingerprint, task, shared })
     }
 
@@ -466,11 +455,7 @@ impl FakeKvmd {
 
     /// Uppercase colon hex, like `openssl x509 -fingerprint -sha256`.
     pub fn fingerprint_colon_hex(&self) -> String {
-        self.fingerprint
-            .iter()
-            .map(|b| format!("{b:02X}"))
-            .collect::<Vec<_>>()
-            .join(":")
+        self.fingerprint.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":")
     }
 }
 

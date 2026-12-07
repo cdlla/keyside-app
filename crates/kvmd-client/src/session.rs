@@ -42,8 +42,14 @@ pub enum SessionStatus {
     Live,
     /// `streamer.source.online == false`.
     NoSignal,
-    Reconnecting { attempt: u32, delay: Duration },
-    CertificateChanged { expected: Fingerprint, got: Fingerprint },
+    Reconnecting {
+        attempt: u32,
+        delay: Duration,
+    },
+    CertificateChanged {
+        expected: Fingerprint,
+        got: Fingerprint,
+    },
     LoginRefused,
     Failed(String),
     Closed,

@@ -49,11 +49,7 @@ impl ScrollAccumulator {
     pub fn push(&mut self, dx: f64, dy: f64) -> Option<(i8, i8)> {
         let sx = Self::step(&mut self.acc_x, dx, self.rate);
         let sy = Self::step(&mut self.acc_y, dy, self.rate);
-        if sx == 0 && sy == 0 {
-            None
-        } else {
-            Some((sx, sy))
-        }
+        if sx == 0 && sy == 0 { None } else { Some((sx, sy)) }
     }
 
     fn step(acc: &mut f64, delta: f64, rate: i8) -> i8 {
@@ -74,27 +70,30 @@ impl ScrollAccumulator {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test] fn fit_rect_letterboxes() {
+    #[test]
+    fn fit_rect_letterboxes() {
         assert_eq!(fit_rect(1600.0, 1000.0, 1920, 1080), Some(Rect { x: 0.0, y: 50.0, w: 1600.0, h: 900.0 }));
         assert_eq!(fit_rect(1000.0, 1000.0, 500, 1000), Some(Rect { x: 250.0, y: 0.0, w: 500.0, h: 1000.0 }));
         assert_eq!(fit_rect(1000.0, 1000.0, 0, 1000), None);
     }
     const R: Rect = Rect { x: 0.0, y: 50.0, w: 1600.0, h: 900.0 };
-    #[test] fn to_absolute_maps_corners_and_centre() {
+    #[test]
+    fn to_absolute_maps_corners_and_centre() {
         assert_eq!(to_absolute(0.0, 50.0, R), (-32768, -32768));
         assert_eq!(to_absolute(1599.0, 949.0, R), (32767, 32767));
         assert_eq!(to_absolute(799.5, 499.5, R), (0, 0)); // JS Math.round(-0.5) == 0; f64::round would give -1
     }
-    #[test] fn to_absolute_clamps_outside_points() {
+    #[test]
+    fn to_absolute_clamps_outside_points() {
         assert_eq!(to_absolute(-10.0, 0.0, R), (-32768, -32768));
         assert_eq!(to_absolute(5000.0, 5000.0, R), (32767, 32767));
     }
-    #[test] fn scroll_steps() {
+    #[test]
+    fn scroll_steps() {
         let mut s = ScrollAccumulator::new(5);
         assert_eq!(s.push(0.0, 1.0), Some((0, -5)));
         assert_eq!(s.push(0.0, -1.0), Some((0, 5)));

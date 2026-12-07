@@ -54,45 +54,33 @@ impl PressedTracker {
 
     /// Releases every held button (reverse press order), leaving keys untouched.
     pub fn release_buttons(&mut self) -> Vec<InputEvent> {
-        self.buttons
-            .drain(..)
-            .rev()
-            .map(|button| InputEvent::Button { button, pressed: false })
-            .collect()
+        self.buttons.drain(..).rev().map(|button| InputEvent::Button { button, pressed: false }).collect()
     }
 
     /// Releases everything still held: keys in reverse press order, then buttons in reverse press order.
     pub fn release_all(&mut self) -> Vec<InputEvent> {
-        let mut out: Vec<InputEvent> = self
-            .keys
-            .drain(..)
-            .rev()
-            .map(|code| InputEvent::Key { code, pressed: false })
-            .collect();
-        out.extend(
-            self.buttons
-                .drain(..)
-                .rev()
-                .map(|button| InputEvent::Button { button, pressed: false }),
-        );
+        let mut out: Vec<InputEvent> =
+            self.keys.drain(..).rev().map(|code| InputEvent::Key { code, pressed: false }).collect();
+        out.extend(self.buttons.drain(..).rev().map(|button| InputEvent::Button { button, pressed: false }));
         out
     }
 }
-
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::hid::event::{InputEvent, MouseButton};
 
-    #[test] fn drops_autorepeat_and_unmatched_releases() {
+    #[test]
+    fn drops_autorepeat_and_unmatched_releases() {
         let mut t = PressedTracker::new();
         assert_eq!(t.key("KeyA", true), Some(InputEvent::Key { code: "KeyA", pressed: true }));
         assert_eq!(t.key("KeyA", true), None);
         assert_eq!(t.key("KeyA", false), Some(InputEvent::Key { code: "KeyA", pressed: false }));
         assert_eq!(t.key("KeyA", false), None);
     }
-    #[test] fn clear_forgets_without_events() {
+    #[test]
+    fn clear_forgets_without_events() {
         let mut t = PressedTracker::new();
         assert!(t.key("KeyA", true).is_some());
         t.button(MouseButton::Left, true);
@@ -100,7 +88,8 @@ mod tests {
         assert!(t.key("KeyA", true).is_some());
         assert!(t.button(MouseButton::Left, true).is_some());
     }
-    #[test] fn release_buttons_leaves_keys() {
+    #[test]
+    fn release_buttons_leaves_keys() {
         let mut t = PressedTracker::new();
         t.key("KeyA", true);
         t.button(MouseButton::Left, true);
@@ -115,14 +104,20 @@ mod tests {
         assert!(t.release_buttons().is_empty());
         assert_eq!(t.release_all(), vec![InputEvent::Key { code: "KeyA", pressed: false }]);
     }
-    #[test] fn release_all_reverse_order_keys_then_buttons() {
+    #[test]
+    fn release_all_reverse_order_keys_then_buttons() {
         let mut t = PressedTracker::new();
-        t.key("ShiftLeft", true); t.key("KeyA", true); t.button(MouseButton::Left, true);
-        assert_eq!(t.release_all(), vec![
-            InputEvent::Key { code: "KeyA", pressed: false },
-            InputEvent::Key { code: "ShiftLeft", pressed: false },
-            InputEvent::Button { button: MouseButton::Left, pressed: false },
-        ]);
+        t.key("ShiftLeft", true);
+        t.key("KeyA", true);
+        t.button(MouseButton::Left, true);
+        assert_eq!(
+            t.release_all(),
+            vec![
+                InputEvent::Key { code: "KeyA", pressed: false },
+                InputEvent::Key { code: "ShiftLeft", pressed: false },
+                InputEvent::Button { button: MouseButton::Left, pressed: false },
+            ]
+        );
         assert_eq!(t.release_all(), vec![]);
     }
 }

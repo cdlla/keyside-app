@@ -95,8 +95,7 @@ async fn reconnects_after_drop_without_relogin() {
     let _h = spawn_session(&Handle::current(), cfg(&ep, &pin, admin()), Box::new(NullSink), rec.callback());
     rec.wait_for(live, secs(5)).await;
     f.drop_connections();
-    rec.wait_for(|e| matches!(e, SessionEvent::Status(SessionStatus::Reconnecting { attempt: 1, .. })), secs(5))
-        .await;
+    rec.wait_for(|e| matches!(e, SessionEvent::Status(SessionStatus::Reconnecting { attempt: 1, .. })), secs(5)).await;
     rec.wait_for_count(live, 2, secs(5)).await;
     assert_eq!(f.login_attempts(), 1);
 }
@@ -192,11 +191,9 @@ async fn reconnect_now_skips_backoff() {
         ..cfg(&ep, &Fingerprint([0; 32]), admin())
     };
     let h = spawn_session(&Handle::current(), config, Box::new(NullSink), rec.callback());
-    rec.wait_for(|e| matches!(e, SessionEvent::Status(SessionStatus::Reconnecting { attempt: 1, .. })), secs(3))
-        .await;
+    rec.wait_for(|e| matches!(e, SessionEvent::Status(SessionStatus::Reconnecting { attempt: 1, .. })), secs(3)).await;
     h.reconnect_now();
-    rec.wait_for(|e| matches!(e, SessionEvent::Status(SessionStatus::Reconnecting { attempt: 2, .. })), secs(1))
-        .await;
+    rec.wait_for(|e| matches!(e, SessionEvent::Status(SessionStatus::Reconnecting { attempt: 2, .. })), secs(1)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -207,9 +204,8 @@ async fn discards_input_queued_while_disconnected() {
     // directory and the real fake reuses it.
     let dir = std::env::temp_dir().join(format!("kvmd-session-discard-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let probe = fake_kvmd::FakeKvmd::start(FakeOptions { cert_dir: Some(dir.clone()), ..Default::default() })
-        .await
-        .unwrap();
+    let probe =
+        fake_kvmd::FakeKvmd::start(FakeOptions { cert_dir: Some(dir.clone()), ..Default::default() }).await.unwrap();
     let pin = Fingerprint(probe.fingerprint());
     drop(probe);
 
@@ -219,9 +215,13 @@ async fn discards_input_queued_while_disconnected() {
     for code in ["KeyA", "KeyB", "KeyC"] {
         h.send(InputEvent::Key { code, pressed: true });
     }
-    let f = fake_kvmd::FakeKvmd::start(FakeOptions { listen: Some(addr), cert_dir: Some(dir.clone()), ..Default::default() })
-        .await
-        .unwrap();
+    let f = fake_kvmd::FakeKvmd::start(FakeOptions {
+        listen: Some(addr),
+        cert_dir: Some(dir.clone()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
     rec.wait_for(live, secs(5)).await;
     tokio::time::sleep(ms(100)).await;
     assert!(f.input_messages().is_empty());

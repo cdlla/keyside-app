@@ -15,7 +15,12 @@ pub struct LoginInput {
 
 pub const LOGIN_REFUSED_TEXT: &str = "Login refused. Check the user name, password and 2FA code.";
 
-fn certificate_copy(host: &str, port: u16, presented: &Fingerprint, previous: Option<&Fingerprint>) -> (&'static str, String) {
+fn certificate_copy(
+    host: &str,
+    port: u16,
+    presented: &Fingerprint,
+    previous: Option<&Fingerprint>,
+) -> (&'static str, String) {
     let heading = if previous.is_some() { "The PiKVM's certificate changed" } else { "Trust this PiKVM?" };
     let mut body = String::new();
     if let Some(old) = previous {
@@ -67,7 +72,12 @@ pub async fn login_dialog(
     let totp_row = adw::EntryRow::builder().title("2FA code (if enabled)").activates_default(true).build();
     let remember_row = adw::SwitchRow::builder().title("Remember password in the system keyring").active(true).build();
     let group = adw::PreferencesGroup::new();
-    for row in [user_row.upcast_ref::<gtk::Widget>(), password_row.upcast_ref(), totp_row.upcast_ref(), remember_row.upcast_ref()] {
+    for row in [
+        user_row.upcast_ref::<gtk::Widget>(),
+        password_row.upcast_ref(),
+        totp_row.upcast_ref(),
+        remember_row.upcast_ref(),
+    ] {
         group.add(row);
     }
     dialog.set_extra_child(Some(&group));

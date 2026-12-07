@@ -34,21 +34,19 @@ fn main() -> ExitCode {
     let store_path = ProfileStore::default_path();
     let store = ProfileStore::new(store_path.clone());
     let (profile, password_stdin) = match command {
-        Command::List => {
-            match store.list() {
-                Ok(profiles) => {
-                    for p in profiles {
-                        let pinned = if p.fingerprint.is_some() { "pinned" } else { "not pinned" };
-                        println!("{}  {}@{}:{}  {}", p.name, p.user, p.host, p.port, pinned);
-                    }
-                    return ExitCode::SUCCESS;
+        Command::List => match store.list() {
+            Ok(profiles) => {
+                for p in profiles {
+                    let pinned = if p.fingerprint.is_some() { "pinned" } else { "not pinned" };
+                    println!("{}  {}@{}:{}  {}", p.name, p.user, p.host, p.port, pinned);
                 }
-                Err(e) => {
-                    eprintln!("{e:#}");
-                    return ExitCode::FAILURE;
-                }
+                return ExitCode::SUCCESS;
             }
-        }
+            Err(e) => {
+                eprintln!("{e:#}");
+                return ExitCode::FAILURE;
+            }
+        },
         Command::Add { profile, password_stdin } => {
             if let Err(e) = store.upsert(&profile) {
                 eprintln!("{e:#}");
@@ -100,7 +98,8 @@ fn main() -> ExitCode {
 
     let handle = rt.handle().clone();
     app.connect_activate(move |app| {
-        let viewer = Viewer::new(app, profile.clone(), ProfileStore::new(store_path.clone()), secrets.clone(), handle.clone());
+        let viewer =
+            Viewer::new(app, profile.clone(), ProfileStore::new(store_path.clone()), secrets.clone(), handle.clone());
         *holder.borrow_mut() = Some(viewer.clone());
         let stdin = stdin_password.clone();
         gtk::glib::spawn_future_local(async move { viewer.start(stdin).await });

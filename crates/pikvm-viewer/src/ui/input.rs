@@ -7,10 +7,10 @@ use adw::prelude::*;
 use gtk::gdk;
 use gtk::glib;
 use kvmd_client::hid::event::{InputEvent, MouseButton};
-use kvmd_client::hid::pointer::{ScrollAccumulator, fit_rect, to_absolute};
-use kvmd_client::hid::tracker::PressedTracker;
 #[cfg(target_os = "linux")]
 use kvmd_client::hid::keys::code_for_evdev;
+use kvmd_client::hid::pointer::{ScrollAccumulator, fit_rect, to_absolute};
+use kvmd_client::hid::tracker::PressedTracker;
 
 use crate::ui::viewer::Viewer;
 use crate::ui::window::ViewerWindow;
@@ -54,8 +54,7 @@ fn attach_keyboard(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<Ref
             if dialog && pressed {
                 return glib::Propagation::Proceed;
             }
-            let Some(code) = keycode.checked_sub(8).and_then(|c| u16::try_from(c).ok()).and_then(code_for_evdev)
-            else {
+            let Some(code) = keycode.checked_sub(8).and_then(|c| u16::try_from(c).ok()).and_then(code_for_evdev) else {
                 return glib::Propagation::Proceed;
             };
             if let Some(ev) = tracker.borrow_mut().key(code, pressed) {
@@ -106,9 +105,8 @@ fn attach_mouse(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<RefCel
 
     let click = gtk::GestureClick::new();
     click.set_button(0);
-    let is_touch = |g: &gtk::GestureClick| {
-        g.current_event_device().is_some_and(|d| d.source() == gdk::InputSource::Touchscreen)
-    };
+    let is_touch =
+        |g: &gtk::GestureClick| g.current_event_device().is_some_and(|d| d.source() == gdk::InputSource::Touchscreen);
     // Buttons pressed by this gesture, so cancel/stopped never touch a touch drag's Left.
     let held: Rc<RefCell<Vec<MouseButton>>> = Rc::default();
     {
@@ -222,7 +220,8 @@ fn attach_scroll(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>) {
             return glib::Propagation::Proceed;
         }
         // A non-finite delta would poison the accumulator axis.
-        if dx.is_finite() && dy.is_finite()
+        if dx.is_finite()
+            && dy.is_finite()
             && let Some((dx, dy)) = acc.borrow_mut().push(dx, dy)
         {
             viewer.send(InputEvent::Wheel { dx, dy });

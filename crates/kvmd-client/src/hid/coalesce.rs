@@ -35,7 +35,6 @@ impl Coalescer {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -50,8 +49,10 @@ mod tests {
         assert_eq!(c.flush(), Some(MoveAbs { x: 2, y: 2 }));
         assert_eq!(c.flush(), None);
         c.push(MoveAbs { x: 3, y: 3 });
-        assert_eq!(c.push(Button { button: MouseButton::Left, pressed: true }),
-                   vec![MoveAbs { x: 3, y: 3 }, Button { button: MouseButton::Left, pressed: true }]);
+        assert_eq!(
+            c.push(Button { button: MouseButton::Left, pressed: true }),
+            vec![MoveAbs { x: 3, y: 3 }, Button { button: MouseButton::Left, pressed: true }]
+        );
         assert_eq!(c.push(Key { code: "KeyA", pressed: true }), vec![Key { code: "KeyA", pressed: true }]);
     }
 }
