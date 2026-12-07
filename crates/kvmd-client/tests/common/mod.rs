@@ -7,3 +7,45 @@ pub async fn start(opts: fake_kvmd::FakeOptions) -> (fake_kvmd::FakeKvmd, Endpoi
     let pin = Fingerprint(fake.fingerprint());
     (fake, ep, pin)
 }
+
+use std::time::Duration;
+
+use kvmd_client::auth::{AuthToken, Credentials, Password, login};
+use kvmd_client::timing::Timing;
+
+pub fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+pub fn secs(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+
+pub fn fast() -> Timing {
+    Timing {
+        ping_every: ms(50),
+        media_max_missed: 5,
+        input_max_missed: 15,
+        move_flush_every: ms(10),
+        backoff_unit: ms(20),
+        stable_after: ms(300),
+    }
+}
+
+pub fn admin() -> Credentials {
+    Credentials { user: "admin".into(), password: Password::new("admin".into()), totp: None }
+}
+
+pub async fn token(ep: &Endpoint, pin: &Fingerprint) -> AuthToken {
+    login(ep, pin, &admin()).await.unwrap().unwrap()
+}
+
+pub async fn wait_until(cond: impl Fn() -> bool, timeout: Duration) {
+    let start = std::time::Instant::now();
+    while !cond() {
+        if start.elapsed() > timeout {
+            panic!("condition not met within {timeout:?}");
+        }
+        tokio::time::sleep(ms(10)).await;
+    }
+}

@@ -4,7 +4,10 @@ pub mod auth;
 pub mod error;
 pub mod hid;
 pub mod http;
+pub mod media;
 pub mod proto;
+pub mod timing;
 pub mod tls;
+pub mod ws;
 
 pub use error::Error;

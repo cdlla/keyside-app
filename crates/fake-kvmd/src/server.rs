@@ -6,11 +6,13 @@ use std::sync::Arc;
 
 use std::collections::HashSet;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -18,6 +20,8 @@ use axum_server::Handle;
 use axum_server::tls_rustls::RustlsConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use sha2::{Digest, Sha256};
+
+use crate::annexb::{AccessUnit, split_access_units};
 
 /// Credentials the fake accepts. The login password is `password` followed by `totp` (if any).
 #[derive(Clone, Debug)]
@@ -35,6 +39,14 @@ pub struct FakeOptions {
     pub cert_dir: Option<PathBuf>,
     /// `None` disables authentication. Default: `admin`/`admin`, no TOTP.
     pub auth: Option<FakeAuth>,
+    /// H.264 clip served on `/api/media/ws`. Default: `testdata("clip-240p.h264")`.
+    pub clip: PathBuf,
+    /// Frames per second of the media stream. Default 30.
+    pub fps: u32,
+    /// Whether the media announcement offers H.264. Default true.
+    pub offer_h264: bool,
+    /// Send access unit 1 (a delta frame) before the first keyframe. Default false.
+    pub start_with_delta: bool,
 }
 
 impl Default for FakeOptions {
@@ -43,6 +55,10 @@ impl Default for FakeOptions {
             listen: None,
             cert_dir: None,
             auth: Some(FakeAuth { user: "admin".into(), password: "admin".into(), totp: None }),
+            clip: crate::testdata("clip-240p.h264"),
+            fps: 30,
+            offer_h264: true,
+            start_with_delta: false,
         }
     }
 }
@@ -52,6 +68,15 @@ struct Shared {
     tokens: Mutex<HashSet<String>>,
     attempts: AtomicUsize,
     counter: AtomicUsize,
+    aus: Vec<AccessUnit>,
+    fps: u32,
+    offer_h264: bool,
+    start_with_delta: bool,
+    stream_clients: AtomicUsize,
+    ws_queries: Mutex<Vec<String>>,
+    keyframe_requests: AtomicUsize,
+    answer_pings: AtomicBool,
+    drop_tx: tokio::sync::broadcast::Sender<()>,
 }
 
 impl Shared {
@@ -108,6 +133,144 @@ async fn check(State(sh): State<Arc<Shared>>, headers: HeaderMap) -> Response {
     } else {
         StatusCode::UNAUTHORIZED.into_response()
     }
+}
+
+struct StreamGuard(Option<Arc<Shared>>);
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        if let Some(sh) = &self.0 {
+            sh.stream_clients.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+fn wants_stream(query: &str) -> bool {
+    !form_urlencoded::parse(query.as_bytes())
+        .any(|(k, v)| k == "stream" && matches!(&*v, "0" | "false" | "no"))
+}
+
+async fn ws_events(
+    State(sh): State<Arc<Shared>>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if sh.auth.is_some() && !sh.cookie_valid(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let query = query.unwrap_or_default();
+    let guard = if wants_stream(&query) {
+        sh.stream_clients.fetch_add(1, Ordering::SeqCst);
+        StreamGuard(Some(sh.clone()))
+    } else {
+        StreamGuard(None)
+    };
+    sh.ws_queries.lock().unwrap().push(query);
+    let mut drop_rx = sh.drop_tx.subscribe();
+    ws.on_upgrade(move |mut socket: WebSocket| async move {
+        let _guard = guard;
+        let hello = r#"{"event_type":"loop","event":{"version":{"major":4,"minor":242}}}"#;
+        if socket.send(Message::text(hello)).await.is_err() {
+            return;
+        }
+        loop {
+            tokio::select! {
+                _ = drop_rx.recv() => return,
+                msg = socket.recv() => match msg {
+                    Some(Ok(Message::Binary(b))) if b.first() == Some(&0) => {
+                        if sh.answer_pings.load(Ordering::SeqCst)
+                            && socket.send(Message::Binary(Bytes::from_static(&[255]))).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Some(Ok(Message::Text(t))) if t.contains("\"ping\"") => {
+                        if socket.send(Message::text(r#"{"event_type":"pong","event":{}}"#)).await.is_err() {
+                            return;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
+                    Some(Ok(_)) => {}
+                },
+            }
+        }
+    })
+}
+
+async fn ws_media(State(sh): State<Arc<Shared>>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
+    if sh.auth.is_some() && !sh.cookie_valid(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let mut drop_rx = sh.drop_tx.subscribe();
+    ws.on_upgrade(move |mut socket: WebSocket| async move {
+        let announce = if sh.offer_h264 {
+            r#"{"event_type":"media","event":{"video":{"h264":{"profile_level_id":"42E01F"},"jpeg":{}}}}"#
+        } else {
+            r#"{"event_type":"media","event":{"video":{"jpeg":{}}}}"#
+        };
+        if socket.send(Message::text(announce)).await.is_err() {
+            return;
+        }
+        let mut tick = tokio::time::interval(Duration::from_millis(1000 / u64::from(sh.fps)));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let (mut started, mut paused) = (false, true);
+        let mut next = 0usize;
+        // A fresh client gets AU 1 (a delta) first when requested.
+        let mut pending_delta = sh.start_with_delta && sh.aus.len() > 1;
+        loop {
+            tokio::select! {
+                _ = drop_rx.recv() => return,
+                _ = tick.tick() => {
+                    if !started {
+                        continue;
+                    }
+                    if sh.stream_clients.load(Ordering::SeqCst) == 0 {
+                        // No capture: stop, and resume at the first keyframe.
+                        paused = true;
+                        continue;
+                    }
+                    if paused {
+                        paused = false;
+                        next = 0;
+                    }
+                    let au = if pending_delta {
+                        pending_delta = false;
+                        &sh.aus[1]
+                    } else {
+                        let au = &sh.aus[next];
+                        next = (next + 1) % sh.aus.len();
+                        au
+                    };
+                    let mut buf = Vec::with_capacity(au.data.len() + 2);
+                    buf.extend_from_slice(&[1, u8::from(au.key)]);
+                    buf.extend_from_slice(&au.data);
+                    if socket.send(Message::Binary(buf.into())).await.is_err() {
+                        return;
+                    }
+                }
+                msg = socket.recv() => match msg {
+                    Some(Ok(Message::Text(t))) if t.contains("\"start\"") => started = true,
+                    Some(Ok(Message::Binary(b))) => match b.first() {
+                        Some(0) => {
+                            if sh.answer_pings.load(Ordering::SeqCst)
+                                && socket.send(Message::Binary(Bytes::from_static(&[255]))).await.is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Some(1) => {
+                            sh.keyframe_requests.fetch_add(1, Ordering::SeqCst);
+                            next = 0;
+                        }
+                        _ => {}
+                    },
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
+                    Some(Ok(_)) => {}
+                },
+            }
+        }
+    })
 }
 
 pub struct FakeKvmd {
@@ -168,10 +331,21 @@ impl FakeKvmd {
             tokens: Mutex::new(HashSet::new()),
             attempts: AtomicUsize::new(0),
             counter: AtomicUsize::new(0),
+            aus: split_access_units(&std::fs::read(&opts.clip)?),
+            fps: opts.fps.max(1),
+            offer_h264: opts.offer_h264,
+            start_with_delta: opts.start_with_delta,
+            stream_clients: AtomicUsize::new(0),
+            ws_queries: Mutex::new(Vec::new()),
+            keyframe_requests: AtomicUsize::new(0),
+            answer_pings: AtomicBool::new(true),
+            drop_tx: tokio::sync::broadcast::channel(1).0,
         });
         let app = Router::new()
             .route("/api/auth/check", get(check))
             .route("/api/auth/login", post(login))
+            .route("/api/ws", get(ws_events))
+            .route("/api/media/ws", get(ws_media))
             .with_state(shared.clone());
         let handle = Handle::new();
         let listen = opts.listen.unwrap_or_else(|| ([127, 0, 0, 1], 0).into());
@@ -198,6 +372,31 @@ impl FakeKvmd {
     /// Invalidates every issued token, so `/api/auth/check` returns 401 until the next login.
     pub fn revoke_tokens(&self) {
         self.shared.tokens.lock().unwrap().clear();
+    }
+
+    /// Number of connected `/api/ws` clients that did not disable streaming.
+    pub fn stream_clients(&self) -> usize {
+        self.shared.stream_clients.load(Ordering::SeqCst)
+    }
+
+    /// Raw query string of every `/api/ws` connection so far.
+    pub fn ws_queries(&self) -> Vec<String> {
+        self.shared.ws_queries.lock().unwrap().clone()
+    }
+
+    /// Number of keyframe requests (`[1]`) received on `/api/media/ws`.
+    pub fn keyframe_requests(&self) -> usize {
+        self.shared.keyframe_requests.load(Ordering::SeqCst)
+    }
+
+    /// When false, binary pings on both websockets go unanswered.
+    pub fn set_answer_pings(&self, answer: bool) {
+        self.shared.answer_pings.store(answer, Ordering::SeqCst);
+    }
+
+    /// Closes every open `/api/ws` and `/api/media/ws` socket.
+    pub fn drop_connections(&self) {
+        let _ = self.shared.drop_tx.send(());
     }
 
     pub fn fingerprint(&self) -> [u8; 32] {
