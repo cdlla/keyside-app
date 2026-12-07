@@ -1,0 +1,176 @@
+//! Connection profiles stored in `profiles.toml` (no secrets; passwords live in the keyring).
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, ensure};
+use kvmd_client::tls::{Endpoint, Fingerprint};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Profile {
+    pub name: String,
+    pub host: String,
+    #[serde(default = "default_port")]
+    pub port: u16,
+    pub user: String,
+    #[serde(default)]
+    pub fingerprint: Option<String>,
+    #[serde(default)]
+    pub uses_2fa: bool,
+}
+
+pub(crate) fn default_port() -> u16 {
+    443
+}
+
+impl Profile {
+    pub fn endpoint(&self) -> Endpoint {
+        Endpoint::new(self.host.clone(), self.port)
+    }
+
+    pub fn pin(&self) -> Option<Fingerprint> {
+        self.fingerprint.as_deref().and_then(|f| Fingerprint::from_hex(f).ok())
+    }
+
+    /// Keyring account for this profile's password: `{user}@{host lowercased}:{port}`.
+    pub fn keyring_account(&self) -> String {
+        format!("{}@{}:{}", self.user, self.host.to_lowercase(), self.port)
+    }
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct ProfilesFile {
+    #[serde(default, rename = "profile")]
+    profiles: Vec<Profile>,
+}
+
+pub struct ProfileStore {
+    path: PathBuf,
+}
+
+impl ProfileStore {
+    pub fn new(path: PathBuf) -> Self {
+        ProfileStore { path }
+    }
+
+    /// `$PIKVM_VIEWER_CONFIG_DIR/profiles.toml` if set, otherwise `<user config dir>/pikvm-viewer/profiles.toml`.
+    pub fn default_path() -> PathBuf {
+        if let Some(dir) = std::env::var_os("PIKVM_VIEWER_CONFIG_DIR") {
+            return PathBuf::from(dir).join("profiles.toml");
+        }
+        gtk::glib::user_config_dir().join("pikvm-viewer").join("profiles.toml")
+    }
+
+    fn load(&self) -> Result<ProfilesFile> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => toml::from_str(&text).with_context(|| format!("parsing {}", self.path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ProfilesFile::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", self.path.display())),
+        }
+    }
+
+    pub fn list(&self) -> Result<Vec<Profile>> {
+        Ok(self.load()?.profiles)
+    }
+
+    pub fn get(&self, name: &str) -> Result<Option<Profile>> {
+        Ok(self.list()?.into_iter().find(|p| p.name == name))
+    }
+
+    /// Inserts or replaces the profile with the same name. Writes atomically with mode 0600.
+    pub fn upsert(&self, profile: &Profile) -> Result<()> {
+        ensure!(!profile.name.trim().is_empty(), "profile name must not be empty");
+        let mut file = self.load()?;
+        match file.profiles.iter_mut().find(|p| p.name == profile.name) {
+            Some(slot) => *slot = profile.clone(),
+            None => file.profiles.push(profile.clone()),
+        }
+        self.save(&file)
+    }
+
+    fn save(&self, file: &ProfilesFile) -> Result<()> {
+        let text = toml::to_string(file).context("serialising profiles")?;
+        let dir = match self.path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        let file_name = self.path.file_name().context("profile path has no file name")?;
+        let tmp = dir.join(format!(".{}.tmp", file_name.to_string_lossy()));
+        let _ = std::fs::remove_file(&tmp);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut out = opts.open(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+        out.write_all(text.as_bytes())?;
+        out.sync_all()?;
+        drop(out);
+        std::fs::rename(&tmp, &self.path).with_context(|| format!("replacing {}", self.path.display()))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(name: &str) -> Profile {
+        Profile { name: name.into(), host: "kvm.example".into(), port: 443, user: "admin".into(), fingerprint: None, uses_2fa: false }
+    }
+
+    #[test]
+    fn missing_file_lists_empty() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(ProfileStore::new(d.path().join("p.toml")).list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn upsert_get_and_replace() {
+        let d = tempfile::tempdir().unwrap();
+        let s = ProfileStore::new(d.path().join("sub/p.toml"));
+        s.upsert(&p("work")).unwrap();
+        let mut changed = p("work");
+        changed.port = 8443;
+        s.upsert(&changed).unwrap();
+        assert_eq!(s.list().unwrap(), vec![changed.clone()]);
+        assert_eq!(s.get("work").unwrap(), Some(changed));
+        let text = std::fs::read_to_string(d.path().join("sub/p.toml")).unwrap();
+        assert!(text.contains("[[profile]]") && text.contains("name = \"work\""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("p.toml");
+        ProfileStore::new(path.clone()).upsert(&p("work")).unwrap();
+        assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn rejects_empty_name() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(ProfileStore::new(d.path().join("p.toml")).upsert(&p("")).is_err());
+    }
+
+    #[test]
+    fn keyring_account_format() {
+        let mut x = p("w");
+        x.user = "Admin".into();
+        x.host = "KVM.Example".into();
+        assert_eq!(x.keyring_account(), "Admin@kvm.example:443");
+    }
+
+    #[test]
+    fn config_dir_override() {
+        // SAFETY: no other test in this binary reads PIKVM_VIEWER_CONFIG_DIR concurrently.
+        unsafe { std::env::set_var("PIKVM_VIEWER_CONFIG_DIR", "/tmp/pv-test") };
+        assert_eq!(ProfileStore::default_path(), std::path::PathBuf::from("/tmp/pv-test/profiles.toml"));
+    }
+}

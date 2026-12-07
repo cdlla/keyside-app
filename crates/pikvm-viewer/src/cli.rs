@@ -1,0 +1,125 @@
+//! Command-line interface: `--profile NAME`, `--add NAME ...` or `--list`.
+
+use clap::{ArgGroup, Parser};
+use kvmd_client::tls::Fingerprint;
+
+use crate::profiles::{Profile, default_port};
+
+#[derive(Debug, PartialEq)]
+pub enum Command {
+    Open { name: String, password_stdin: bool },
+    Add { profile: Profile, password_stdin: bool },
+    List,
+}
+
+#[derive(Parser)]
+#[command(
+    name = "pikvm-viewer",
+    about = "Native PiKVM desktop viewer",
+    group(ArgGroup::new("action").required(true).args(["profile", "add", "list"]))
+)]
+struct Cli {
+    /// Open the saved profile with this name.
+    #[arg(long, value_name = "NAME")]
+    profile: Option<String>,
+    /// Create or replace the profile with this name.
+    #[arg(long, value_name = "NAME")]
+    add: Option<String>,
+    /// List saved profiles.
+    #[arg(long)]
+    list: bool,
+    /// PiKVM host name or address (required with --add).
+    #[arg(long, requires = "add", required_unless_present_any = ["profile", "list"])]
+    host: Option<String>,
+    /// PiKVM user name (required with --add).
+    #[arg(long, requires = "add", required_unless_present_any = ["profile", "list"])]
+    user: Option<String>,
+    /// HTTPS port (default 443).
+    #[arg(long, requires = "add", value_name = "PORT")]
+    port: Option<u16>,
+    /// Pinned leaf certificate SHA-256, 64 hex digits, optionally colon-separated.
+    #[arg(long, requires = "add", value_parser = parse_fingerprint)]
+    fingerprint: Option<String>,
+    /// Read the password from stdin instead of prompting.
+    #[arg(long, conflicts_with = "list")]
+    password_stdin: bool,
+}
+
+fn parse_fingerprint(s: &str) -> Result<String, String> {
+    Fingerprint::from_hex(s).map(|f| f.to_hex()).map_err(|e| e.to_string())
+}
+
+pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String> {
+    let cli = Cli::try_parse_from(args).map_err(|e| e.to_string())?;
+    if cli.list {
+        return Ok(Command::List);
+    }
+    if let Some(name) = cli.add {
+        let profile = Profile {
+            name,
+            host: cli.host.ok_or("--host is required with --add")?,
+            port: cli.port.unwrap_or_else(default_port),
+            user: cli.user.ok_or("--user is required with --add")?,
+            fingerprint: cli.fingerprint,
+            uses_2fa: false,
+        };
+        return Ok(Command::Add { profile, password_stdin: cli.password_stdin });
+    }
+    let name = cli.profile.ok_or("one of --profile, --add or --list is required")?;
+    Ok(Command::Open { name, password_stdin: cli.password_stdin })
+}
+
+/// User-facing copy for an unknown profile name (spec §6).
+pub fn unknown_profile_message(name: &str, known: &[Profile]) -> String {
+    let names = if known.is_empty() {
+        "(none)".to_string()
+    } else {
+        known.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ")
+    };
+    format!("No profile named '{name}'. Known profiles: {names}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(a: &[&str]) -> Vec<String> {
+        std::iter::once("pikvm-viewer").chain(a.iter().copied()).map(String::from).collect()
+    }
+
+    #[test]
+    fn parses_commands() {
+        assert_eq!(parse_args(args(&["--profile", "work"])), Ok(Command::Open { name: "work".into(), password_stdin: false }));
+        assert_eq!(parse_args(args(&["--list"])), Ok(Command::List));
+        let fp = "AB:".repeat(31) + "AB";
+        assert_eq!(
+            parse_args(args(&["--add", "work", "--host", "kvm.example", "--user", "admin", "--port", "8443", "--fingerprint", &fp, "--password-stdin"])),
+            Ok(Command::Add {
+                profile: Profile {
+                    name: "work".into(),
+                    host: "kvm.example".into(),
+                    port: 8443,
+                    user: "admin".into(),
+                    fingerprint: Some("ab".repeat(32)),
+                    uses_2fa: false
+                },
+                password_stdin: true
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_bad_invocations() {
+        assert!(parse_args(args(&[])).unwrap_err().contains("--profile"));
+        assert!(parse_args(args(&["--add", "work", "--host", "kvm.example"])).is_err()); // no --user
+        assert!(parse_args(args(&["--add", "w", "--host", "h", "--user", "u", "--fingerprint", "zz"])).is_err());
+        assert!(parse_args(args(&["--profile", "a", "--list"])).is_err());
+    }
+
+    #[test]
+    fn unknown_profile_copy() {
+        let known = [Profile { name: "a".into(), host: "kvm.example".into(), port: 443, user: "u".into(), fingerprint: None, uses_2fa: false }];
+        assert_eq!(unknown_profile_message("x", &known), "No profile named 'x'. Known profiles: a");
+        assert_eq!(unknown_profile_message("x", &[]), "No profile named 'x'. Known profiles: (none)");
+    }
+}
