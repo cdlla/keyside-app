@@ -47,6 +47,10 @@ pub struct FakeOptions {
     pub offer_h264: bool,
     /// Send access unit 1 (a delta frame) before the first keyframe. Default false.
     pub start_with_delta: bool,
+    /// Whether the mouse reports absolute mode. Default true.
+    pub mouse_absolute: bool,
+    /// Whether the video source is online. Default true.
+    pub source_online: bool,
 }
 
 impl Default for FakeOptions {
@@ -59,6 +63,8 @@ impl Default for FakeOptions {
             fps: 30,
             offer_h264: true,
             start_with_delta: false,
+            mouse_absolute: true,
+            source_online: true,
         }
     }
 }
@@ -77,9 +83,27 @@ struct Shared {
     keyframe_requests: AtomicUsize,
     answer_pings: AtomicBool,
     drop_tx: tokio::sync::broadcast::Sender<()>,
+    input_msgs: Mutex<Vec<Vec<u8>>>,
+    mouse_absolute: AtomicBool,
+    source_online: AtomicBool,
+    state_tx: tokio::sync::broadcast::Sender<String>,
 }
 
 impl Shared {
+    fn hid_event(&self) -> String {
+        format!(
+            r#"{{"event_type":"hid","event":{{"online":true,"busy":false,"keyboard":{{"online":true,"leds":{{"caps":false,"scroll":false,"num":false}}}},"mouse":{{"online":true,"absolute":{}}}}}}}"#,
+            self.mouse_absolute.load(Ordering::SeqCst)
+        )
+    }
+
+    fn streamer_event(&self) -> String {
+        format!(
+            r#"{{"event_type":"streamer","event":{{"streamer":{{"source":{{"online":{}}}}}}}}}"#,
+            self.source_online.load(Ordering::SeqCst)
+        )
+    }
+
     fn new_token(&self) -> String {
         use std::hash::{BuildHasher, Hasher};
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
@@ -168,15 +192,25 @@ async fn ws_events(
     };
     sh.ws_queries.lock().unwrap().push(query);
     let mut drop_rx = sh.drop_tx.subscribe();
+    let mut state_rx = sh.state_tx.subscribe();
     ws.on_upgrade(move |mut socket: WebSocket| async move {
         let _guard = guard;
         let hello = r#"{"event_type":"loop","event":{"version":{"major":4,"minor":242}}}"#;
-        if socket.send(Message::text(hello)).await.is_err() {
-            return;
+        for text in [hello.to_string(), sh.hid_event(), sh.streamer_event()] {
+            if socket.send(Message::text(text)).await.is_err() {
+                return;
+            }
         }
         loop {
             tokio::select! {
                 _ = drop_rx.recv() => return,
+                ev = state_rx.recv() => {
+                    if let Ok(text) = ev
+                        && socket.send(Message::text(text)).await.is_err()
+                    {
+                        return;
+                    }
+                }
                 msg = socket.recv() => match msg {
                     Some(Ok(Message::Binary(b))) if b.first() == Some(&0) => {
                         if sh.answer_pings.load(Ordering::SeqCst)
@@ -185,6 +219,7 @@ async fn ws_events(
                             return;
                         }
                     }
+                    Some(Ok(Message::Binary(b))) => sh.input_msgs.lock().unwrap().push(b.to_vec()),
                     Some(Ok(Message::Text(t))) if t.contains("\"ping\"") => {
                         if socket.send(Message::text(r#"{"event_type":"pong","event":{}}"#)).await.is_err() {
                             return;
@@ -340,6 +375,10 @@ impl FakeKvmd {
             keyframe_requests: AtomicUsize::new(0),
             answer_pings: AtomicBool::new(true),
             drop_tx: tokio::sync::broadcast::channel(1).0,
+            input_msgs: Mutex::new(Vec::new()),
+            mouse_absolute: AtomicBool::new(opts.mouse_absolute),
+            source_online: AtomicBool::new(opts.source_online),
+            state_tx: tokio::sync::broadcast::channel(16).0,
         });
         let app = Router::new()
             .route("/api/auth/check", get(check))
@@ -392,6 +431,28 @@ impl FakeKvmd {
     /// When false, binary pings on both websockets go unanswered.
     pub fn set_answer_pings(&self, answer: bool) {
         self.shared.answer_pings.store(answer, Ordering::SeqCst);
+    }
+
+    /// Every binary `/api/ws` message received so far, except pings (`[0]`).
+    pub fn input_messages(&self) -> Vec<Vec<u8>> {
+        self.shared.input_msgs.lock().unwrap().clone()
+    }
+
+    /// Changes the video source state and broadcasts `streamer` and `hid` events.
+    pub fn set_source_online(&self, online: bool) {
+        self.shared.source_online.store(online, Ordering::SeqCst);
+        self.broadcast_state();
+    }
+
+    /// Changes the mouse mode and broadcasts `streamer` and `hid` events.
+    pub fn set_mouse_absolute(&self, absolute: bool) {
+        self.shared.mouse_absolute.store(absolute, Ordering::SeqCst);
+        self.broadcast_state();
+    }
+
+    fn broadcast_state(&self) {
+        let _ = self.shared.state_tx.send(self.shared.streamer_event());
+        let _ = self.shared.state_tx.send(self.shared.hid_event());
     }
 
     /// Closes every open `/api/ws` and `/api/media/ws` socket.

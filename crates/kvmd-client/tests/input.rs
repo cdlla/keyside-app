@@ -1,0 +1,126 @@
+mod common;
+
+use std::sync::{Arc, Mutex};
+
+use common::{ms, secs, wait_until};
+use kvmd_client::Error;
+use kvmd_client::hid::event::{InputEvent, MouseButton, encode};
+use kvmd_client::input::run_input;
+use kvmd_client::proto::kvmd::{HidPatch, KvmdEvent, StreamerPatch};
+use kvmd_client::tls::{Endpoint, Fingerprint};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::task::JoinHandle;
+
+type Seen = Arc<Mutex<Vec<KvmdEvent>>>;
+
+async fn spawn_input(
+    ep: &Endpoint,
+    pin: &Fingerprint,
+) -> (UnboundedSender<InputEvent>, Seen, JoinHandle<Result<(), Error>>) {
+    let t = common::token(ep, pin).await;
+    let seen: Seen = Default::default();
+    let (tx, mut rx) = unbounded_channel();
+    let (ep, pin, sink) = (ep.clone(), *pin, seen.clone());
+    let task = tokio::spawn(async move {
+        let mut on_event = |e| sink.lock().unwrap().push(e);
+        run_input(&ep, &pin, Some(&t), common::fast(), &mut rx, &mut on_event).await
+    });
+    (tx, seen, task)
+}
+
+fn has_hid_absolute(seen: &Seen, want: bool) -> bool {
+    seen.lock().unwrap().iter().any(|e| matches!(e, KvmdEvent::Hid(HidPatch { mouse_absolute: Some(a), .. }) if *a == want))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sends_binary_events_in_order() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let (tx, _seen, _task) = spawn_input(&ep, &pin).await;
+    let evs = vec![
+        InputEvent::Key { code: "KeyA", pressed: true },
+        InputEvent::Key { code: "KeyA", pressed: false },
+        InputEvent::Button { button: MouseButton::Left, pressed: true },
+        InputEvent::Button { button: MouseButton::Left, pressed: false },
+        InputEvent::Wheel { dx: 0, dy: -5 },
+    ];
+    for e in &evs {
+        tx.send(e.clone()).unwrap();
+    }
+    wait_until(|| f.input_messages().len() == 5, secs(2)).await;
+    assert_eq!(f.input_messages(), evs.iter().map(encode).collect::<Vec<_>>());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn coalesces_absolute_moves() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let (tx, _seen, _task) = spawn_input(&ep, &pin).await;
+    for i in 0..200 {
+        tx.send(InputEvent::MoveAbs { x: i, y: 0 }).unwrap();
+    }
+    tokio::time::sleep(ms(200)).await;
+    let msgs = f.input_messages();
+    assert!(msgs.len() < 200);
+    assert_eq!(msgs.last().unwrap(), &encode(&InputEvent::MoveAbs { x: 199, y: 0 }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn flushes_move_before_button() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let (tx, _seen, _task) = spawn_input(&ep, &pin).await;
+    tx.send(InputEvent::MoveAbs { x: 100, y: 100 }).unwrap();
+    tx.send(InputEvent::Button { button: MouseButton::Left, pressed: true }).unwrap();
+    wait_until(|| f.input_messages().len() >= 2, secs(2)).await;
+    tokio::time::sleep(ms(50)).await;
+    assert_eq!(
+        f.input_messages(),
+        vec![
+            encode(&InputEvent::MoveAbs { x: 100, y: 100 }),
+            encode(&InputEvent::Button { button: MouseButton::Left, pressed: true })
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn input_socket_starts_the_stream() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let (_tx, _seen, _task) = spawn_input(&ep, &pin).await;
+    wait_until(|| f.stream_clients() == 1, secs(2)).await;
+    assert!(f.ws_queries().iter().all(|q| !q.contains("stream=0")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reports_hid_and_streamer_state() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let (_tx, seen, _task) = spawn_input(&ep, &pin).await;
+    wait_until(|| has_hid_absolute(&seen, true), secs(2)).await;
+    f.set_mouse_absolute(false);
+    wait_until(|| has_hid_absolute(&seen, false), secs(2)).await;
+    f.set_source_online(false);
+    wait_until(
+        || {
+            seen.lock().unwrap().iter().any(|e| *e == KvmdEvent::Streamer(StreamerPatch { source_online: Some(false) }))
+        },
+        secs(2),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn detects_lost_heartbeat() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let (_tx, _seen, task) = spawn_input(&ep, &pin).await;
+    wait_until(|| f.stream_clients() == 1, secs(2)).await;
+    f.set_answer_pings(false);
+    let res = tokio::time::timeout(secs(2), task).await.unwrap().unwrap();
+    assert!(matches!(res, Err(Error::Unreachable(_))), "{res:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closes_cleanly_when_sender_dropped() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let (tx, _seen, task) = spawn_input(&ep, &pin).await;
+    wait_until(|| f.stream_clients() == 1, secs(2)).await;
+    drop(tx);
+    let res = tokio::time::timeout(secs(1), task).await.unwrap().unwrap();
+    assert!(matches!(res, Ok(())), "{res:?}");
+}

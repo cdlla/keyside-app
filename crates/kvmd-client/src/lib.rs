@@ -4,6 +4,7 @@ pub mod auth;
 pub mod error;
 pub mod hid;
 pub mod http;
+pub mod input;
 pub mod media;
 pub mod proto;
 pub mod timing;
