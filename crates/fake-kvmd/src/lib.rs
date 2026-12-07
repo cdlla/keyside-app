@@ -8,3 +8,7 @@ use std::path::PathBuf;
 pub fn testdata(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata").join(name)
 }
+
+pub mod server;
+
+pub use server::{FakeKvmd, FakeOptions};
