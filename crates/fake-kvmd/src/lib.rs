@@ -11,4 +11,4 @@ pub fn testdata(name: &str) -> PathBuf {
 
 pub mod server;
 
-pub use server::{FakeKvmd, FakeOptions};
+pub use server::{FakeAuth, FakeKvmd, FakeOptions};

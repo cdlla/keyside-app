@@ -1,0 +1,76 @@
+//! Minimal HTTPS/1.1 request over a pinned TLS connection.
+
+use http::{Method, header};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use hyper_util::rt::TokioIo;
+use tokio::time::timeout;
+
+use crate::Error;
+use crate::tls::{EXCHANGE_TIMEOUT, Endpoint, Fingerprint, connect_pinned};
+
+/// Responses larger than this are refused.
+const MAX_BODY: usize = 64 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct HttpReply {
+    pub status: u16,
+    pub set_cookies: Vec<String>,
+    pub body: Vec<u8>,
+}
+
+fn proto(e: impl std::fmt::Display) -> Error {
+    Error::Protocol(e.to_string())
+}
+
+/// One request on a fresh connection (`Connection: close`). The connection is pinned to `pin`.
+pub async fn https_request(
+    ep: &Endpoint,
+    pin: &Fingerprint,
+    method: Method,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+) -> Result<HttpReply, Error> {
+    let tls = connect_pinned(ep, pin).await?;
+    let exchange = async {
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .map_err(|e| Error::Unreachable(e.to_string()))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut req = hyper::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, ep.authority())
+            .header(header::CONNECTION, "close");
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let req = req.body(Full::new(Bytes::from(body))).map_err(proto)?;
+        let resp = sender.send_request(req).await.map_err(|e| Error::Unreachable(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let set_cookies = resp
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(str::to_owned))
+            .collect();
+        let mut body = resp.into_body();
+        let mut out = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|e| Error::Unreachable(e.to_string()))?;
+            if let Some(data) = frame.data_ref() {
+                if out.len() + data.len() > MAX_BODY {
+                    return Err(Error::Protocol("response body too large".into()));
+                }
+                out.extend_from_slice(data);
+            }
+        }
+        Ok(HttpReply { status, set_cookies, body: out })
+    };
+    timeout(EXCHANGE_TIMEOUT, exchange)
+        .await
+        .map_err(|_| Error::Unreachable("timed out".into()))?
+}
