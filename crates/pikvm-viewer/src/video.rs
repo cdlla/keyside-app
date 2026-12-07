@@ -165,6 +165,17 @@ impl VideoPipeline {
         self.pipeline.bus().expect("pipeline has a bus")
     }
 
+    /// Calls `f` with the error text of every `ERROR` bus message (from a streaming thread).
+    pub fn on_error(&self, f: impl Fn(String) + Send + Sync + 'static) {
+        self.bus().set_sync_handler(move |_, msg| {
+            if let gst::MessageView::Error(e) = msg.view() {
+                error!("pipeline error: {} ({:?})", e.error(), e.debug());
+                f(e.error().to_string());
+            }
+            gst::BusSyncReply::Pass
+        });
+    }
+
     pub fn frame_pusher(&self) -> FramePusher {
         FramePusher { appsrc: self.appsrc.clone() }
     }
