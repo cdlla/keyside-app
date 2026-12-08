@@ -426,7 +426,7 @@ impl Viewer {
     }
 
     /// Rebuilds the bar's Keys menu from the profile; call after any edit to its shortcuts or macros. A playing
-    /// macro that the edit deleted is stopped.
+    /// macro that the edit deleted or renamed is stopped.
     pub fn rebuild_keys_menu(&self) {
         let released = self.playback.borrow_mut().stop_if_removed(&self.profile.borrow().macros);
         if let Some(released) = released {
@@ -447,7 +447,7 @@ impl Viewer {
         for ev in released {
             self.send(ev);
         }
-        self.win.bar().set_activity(Some(&format!("Playing {}… Stop", saved.name)), true);
+        self.win.bar().set_activity(Some(&format!("Playing {}…", saved.name)), true);
         self.schedule_macro_step();
     }
 

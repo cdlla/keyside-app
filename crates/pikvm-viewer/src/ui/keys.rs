@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use adw::prelude::*;
 use gtk::{gio, glib};
 use kvmd_client::hid::combo::{
-    BUILTIN_SHORTCUTS, MACRO_MAX_EVENTS, MacroRecorder, MacroStep, RecordOutcome, SavedMacro, SavedShortcut,
-    combo_events, combo_label, ctrl_alt_f, resolve_code,
+    BUILTIN_SHORTCUTS, MACRO_MAX_EVENTS, MacroRecorder, RecordOutcome, SavedMacro, SavedShortcut, combo_events,
+    combo_label, ctrl_alt_f, resolve_code,
 };
 use kvmd_client::hid::event::InputEvent;
 use kvmd_client::hid::keyboard::{KeyMapper, KeyPlatform};
@@ -332,7 +332,8 @@ impl Iterator for MacroPlayer {
 /// The macro playing in a viewer: at most one at a time.
 #[derive(Default)]
 pub struct Playback {
-    playing: Option<(MacroPlayer, Vec<MacroStep>)>,
+    /// The player and the saved entry it plays, whole, to recognise it after a profile edit.
+    playing: Option<(MacroPlayer, SavedMacro)>,
 }
 
 impl Playback {
@@ -340,7 +341,7 @@ impl Playback {
     /// anything of the new one.
     pub fn start(&mut self, saved: &SavedMacro, schedule: Vec<(Duration, InputEvent)>) -> Vec<InputEvent> {
         let released = self.stop().unwrap_or_default();
-        self.playing = Some((MacroPlayer::new(schedule), saved.steps.clone()));
+        self.playing = Some((MacroPlayer::new(schedule), saved.clone()));
         released
     }
 
@@ -349,11 +350,11 @@ impl Playback {
         self.playing.take().map(|(mut player, _)| player.stop())
     }
 
-    /// Stops playback if the playing macro is no longer among `macros` (an edit deleted it): its releases, or `None`
-    /// if nothing stopped.
+    /// Stops playback if the playing macro is no longer among `macros` as it was started (an edit deleted or renamed
+    /// it): its releases, or `None` if nothing stopped.
     pub fn stop_if_removed(&mut self, macros: &[SavedMacro]) -> Option<Vec<InputEvent>> {
         match &self.playing {
-            Some((_, steps)) if !macros.iter().any(|m| m.steps == *steps) => self.stop(),
+            Some((_, saved)) if !macros.contains(saved) => self.stop(),
             _ => None,
         }
     }
@@ -712,25 +713,31 @@ fn manage_row(
     row.add_suffix(&rename);
     row.add_suffix(&delete);
     {
-        let (weak, lists, name) = (Rc::downgrade(viewer), lists.clone(), name.to_owned());
+        let (weak, lists, name) = (Rc::downgrade(viewer), Rc::downgrade(lists), name.to_owned());
         rename.connect_clicked(move |_| {
             let Some(v) = weak.upgrade() else { return };
             let (lists, current) = (lists.clone(), name.clone());
+            // The lists are held weakly: the rows they own hold these handlers, so a strong reference would keep the
+            // closed dialog's lists alive.
             glib::spawn_future_local(async move {
                 let Some(new) = ask_name(&v, "Rename", &current, "Rename").await else { return };
                 v.edit_profile(|p| rename_saved(p, kind, index, &new));
                 v.rebuild_keys_menu();
-                fill_manage(&v, &lists);
+                if let Some(lists) = lists.upgrade() {
+                    fill_manage(&v, &lists);
+                }
             });
         });
     }
     {
-        let (weak, lists) = (Rc::downgrade(viewer), lists.clone());
+        let (weak, lists) = (Rc::downgrade(viewer), Rc::downgrade(lists));
         delete.connect_clicked(move |_| {
             let Some(v) = weak.upgrade() else { return };
             v.edit_profile(|p| delete_saved(p, kind, index));
             v.rebuild_keys_menu();
-            fill_manage(&v, &lists);
+            if let Some(lists) = lists.upgrade() {
+                fill_manage(&v, &lists);
+            }
         });
     }
     row
@@ -1353,12 +1360,27 @@ mod tests {
         let mut playback = Playback::default();
         playback.start(&b, b.schedule().unwrap());
         playback.next_event();
-        rename_saved(&mut p, SavedKind::Macro, 1, "renamed");
-        assert_eq!(playback.stop_if_removed(&p.macros), None, "a rename keeps it playing");
+        rename_saved(&mut p, SavedKind::Macro, 0, "other");
+        assert_eq!(playback.stop_if_removed(&p.macros), None, "another macro's rename keeps it playing");
         delete_saved(&mut p, SavedKind::Macro, 0);
         assert_eq!(playback.stop_if_removed(&p.macros), None, "another macro's deletion keeps it playing");
         delete_saved(&mut p, SavedKind::Macro, 0);
         assert_eq!(playback.stop_if_removed(&p.macros), Some(vec![key("KeyB", false)]));
+        assert!(!playback.is_playing());
+    }
+
+    #[test]
+    fn renaming_the_playing_macro_stops_it() {
+        let a = saved("a", &[("KeyA", true), ("KeyA", false)]);
+        let twin = saved("twin", &[("KeyA", true), ("KeyA", false)]);
+        let mut p = profile();
+        p.macros = vec![a.clone(), twin];
+        let mut playback = Playback::default();
+        playback.start(&a, a.schedule().unwrap());
+        playback.next_event();
+        rename_saved(&mut p, SavedKind::Macro, 0, "renamed");
+        // A different entry with the same steps doesn't count as the playing one.
+        assert_eq!(playback.stop_if_removed(&p.macros), Some(vec![key("KeyA", false)]));
         assert!(!playback.is_playing());
     }
 
