@@ -12,6 +12,7 @@ use crate::profiles::BarPosition;
 use crate::ui::bar::{self, CommandBar};
 use crate::ui::bar_reveal::{BarReveal, EDGE_PX};
 use crate::ui::status::DotState;
+use crate::ui::viewer::BarUse;
 
 /// Spec section 6 copy.
 const RELATIVE_MOUSE_BANNER: &str = "The PiKVM mouse is in relative mode. Switch it to absolute mode in the PiKVM web UI (System menu) to control the pointer.";
@@ -37,6 +38,8 @@ pub struct ViewerWindow {
     placement: Rc<BarPlacement>,
 }
 
+type BarUseCallback = Box<dyn Fn(BarUse)>;
+
 /// Where the command bar sits and whether it is revealed. Windowed, it is part of the layout on its side: under
 /// the header (top), a bottom bar (bottom), or a strip beside the video (left, right). In full screen it floats
 /// over the video on its edge, shown and hidden by `BarReveal`.
@@ -58,6 +61,15 @@ struct BarPlacement {
     at_edge: Cell<bool>,
     /// Last pointer-on-bar value fed to `reveal`, to skip repeated motion events over the bar.
     on_bar: Cell<bool>,
+    /// Whether one of the bar's popovers is open.
+    menu: Cell<bool>,
+    /// Told whenever the pointer-on-bar or menu-open state may have changed.
+    use_changed: RefCell<Vec<BarUseCallback>>,
+    /// The tablet tab: a tap shows the bar. Offered in unpinned full screen while the bar is hidden, when touch is
+    /// in play.
+    tab: gtk::Button,
+    /// The seat has a touchscreen, or a touch has been seen this session.
+    touch: Cell<bool>,
 }
 
 /// Whether the pointer at (`x`, `y`) in a `w`×`h` area is within `EDGE_PX` of the edge a `pos` bar sits on.
@@ -84,6 +96,7 @@ impl BarPlacement {
             (reveal.poll(now), reveal.next_deadline())
         };
         self.bar.widget().set_reveal_child(visible);
+        self.tab.set_visible(self.fullscreen.get() && !visible && self.touch.get());
         if let Some(old) = self.timer.borrow_mut().take() {
             old.remove();
         }
@@ -98,6 +111,50 @@ impl BarPlacement {
             });
             *self.timer.borrow_mut() = Some(id);
         }
+    }
+
+    fn bar_use(&self) -> BarUse {
+        BarUse { pointer_on_bar: self.on_bar.get(), menu_open: self.menu.get() }
+    }
+
+    fn notify_use(&self) {
+        let u = self.bar_use();
+        for f in self.use_changed.borrow().iter() {
+            f(u);
+        }
+    }
+
+    /// A touch has arrived: the tab is offered from now on.
+    fn touch_seen(self: &Rc<Self>) {
+        if !self.touch.replace(true) {
+            self.apply();
+        }
+    }
+
+    /// A touch on the picture: if the bar is showing because of a tab tap, hides it and returns true (the touch is
+    /// consumed).
+    fn tap_outside(self: &Rc<Self>) -> bool {
+        if !self.reveal.borrow().shown_by_tap() {
+            return false;
+        }
+        self.update(|r, now| r.tap_outside(now));
+        true
+    }
+
+    /// Puts the tab at the centre of the bar's edge, shaped for it.
+    fn place_tab(&self, pos: BarPosition) {
+        let (halign, valign) = match pos {
+            BarPosition::Top => (gtk::Align::Center, gtk::Align::Start),
+            BarPosition::Bottom => (gtk::Align::Center, gtk::Align::End),
+            BarPosition::Left => (gtk::Align::Start, gtk::Align::Center),
+            BarPosition::Right => (gtk::Align::End, gtk::Align::Center),
+        };
+        self.tab.set_halign(halign);
+        self.tab.set_valign(valign);
+        for side in BarPosition::ALL {
+            self.tab.remove_css_class(side.as_str());
+        }
+        self.tab.add_css_class(pos.as_str());
     }
 
     /// Moves the bar to where the current position and full-screen state put it.
@@ -146,6 +203,7 @@ impl BarPlacement {
             r.pointer_at_edge(false, now);
             f(r, now);
         });
+        self.notify_use();
         self.recheck_pointer_after_paint();
     }
 
@@ -161,12 +219,14 @@ impl BarPlacement {
             return;
         }
         self.bar.set_position(pos);
+        self.place_tab(pos);
         self.relocate(|_, _| {});
     }
 
     fn set_pointer_on_bar(self: &Rc<Self>, on: bool) {
         if self.on_bar.replace(on) != on {
             self.update(|r, now| r.pointer_on_bar(on, now));
+            self.notify_use();
         }
     }
 
@@ -174,7 +234,9 @@ impl BarPlacement {
     /// which belongs to the bar) with no leave to follow, so the bar would never hide: take the pointer's actual
     /// position once the next frame is drawn.
     fn set_menu_open(self: &Rc<Self>, open: bool) {
+        self.menu.set(open);
         self.update(|r, now| r.menu_open(open, now));
+        self.notify_use();
         if !open {
             self.recheck_pointer_after_paint();
         }
@@ -298,6 +360,16 @@ impl ViewerWindow {
 
         let overlay = gtk::Overlay::builder().child(&picture).css_classes(["video-area"]).build();
         overlay.add_overlay(&card);
+        let tab = gtk::Button::builder()
+            .css_classes(["pikvm-bar-tab"])
+            .tooltip_text("Show the command bar")
+            .focusable(false)
+            .visible(false)
+            .build();
+        overlay.add_overlay(&tab);
+        let seat_has_touch = gdk::Display::default()
+            .and_then(|d| d.default_seat())
+            .is_some_and(|seat| seat.capabilities().contains(gdk::SeatCapabilities::TOUCH));
         let content = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         content.append(&overlay);
 
@@ -341,7 +413,20 @@ impl ViewerWindow {
             timer: RefCell::new(None),
             at_edge: Cell::new(false),
             on_bar: Cell::new(false),
+            menu: Cell::new(false),
+            use_changed: RefCell::default(),
+            tab,
+            touch: Cell::new(seat_has_touch),
         });
+        placement.place_tab(BarPosition::Top);
+        {
+            let weak = Rc::downgrade(&placement);
+            placement.tab.connect_clicked(move |_| {
+                if let Some(p) = weak.upgrade() {
+                    p.update(|r, now| r.tap_handle(now));
+                }
+            });
+        }
         let motion = gtk::EventControllerMotion::new();
         {
             let weak = Rc::downgrade(&placement);
@@ -476,6 +561,22 @@ impl ViewerWindow {
     pub fn set_bar_pinned(&self, on: bool) {
         self.placement.bar.set_pinned(on);
         self.placement.update(|r, now| r.set_pinned(on, now));
+    }
+
+    /// Calls `f` whenever the bar's use (pointer over it, a popover open) may have changed.
+    pub fn on_bar_use_changed(&self, f: impl Fn(BarUse) + 'static) {
+        self.placement.use_changed.borrow_mut().push(Box::new(f));
+    }
+
+    /// A touch has arrived on the picture, so the tablet tab is offered from now on.
+    pub fn note_touch(&self) {
+        self.placement.touch_seen();
+    }
+
+    /// A touch on the picture while the bar is shown by a tab tap hides the bar; returns true if it did, and the
+    /// touch is then not forwarded.
+    pub fn tap_outside_bar(&self) -> bool {
+        self.placement.tap_outside()
     }
 
     /// Calls `f` with the side picked in System → Bar position. Nothing moves until `set_bar_position`.

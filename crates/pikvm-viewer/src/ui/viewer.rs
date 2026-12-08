@@ -40,6 +40,25 @@ pub(crate) struct PendingLogin {
     pub remember: bool,
 }
 
+/// Whether the command bar is in use: the pointer is over it, or one of its popovers or dialogs is open. While it
+/// is, pointer input is not forwarded, and while a popover is open keys go to the popover.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct BarUse {
+    pub pointer_on_bar: bool,
+    pub menu_open: bool,
+}
+
+impl BarUse {
+    pub fn in_use(self) -> bool {
+        self.pointer_on_bar || self.menu_open
+    }
+
+    /// Whether going from `prev` to `next` starts using the bar.
+    pub fn entering_use(prev: BarUse, next: BarUse) -> bool {
+        !prev.in_use() && next.in_use()
+    }
+}
+
 pub struct Viewer {
     /// The saved profile. `stream` below is what this run uses, which a `--stream` override can change.
     pub(crate) profile: RefCell<Profile>,
@@ -62,6 +81,7 @@ pub struct Viewer {
     hid: RefCell<Option<HidState>>,
     /// Held keys and buttons; shared with the input controllers.
     pub(crate) tracker: Rc<RefCell<PressedTracker>>,
+    bar_use: Cell<BarUse>,
     tx: async_channel::Sender<UiMsg>,
 }
 
@@ -121,6 +141,7 @@ impl Viewer {
             pending: RefCell::new(None),
             hid: RefCell::new(None),
             tracker: Rc::new(RefCell::new(PressedTracker::new())),
+            bar_use: Cell::new(BarUse::default()),
             tx,
         });
 
@@ -155,6 +176,12 @@ impl Viewer {
             if let Some(v) = weak.upgrade() {
                 v.edit_profile(|p| p.bar_position = pos);
                 v.win.set_bar_position(pos);
+            }
+        });
+        let weak = Rc::downgrade(&viewer);
+        viewer.win.on_bar_use_changed(move |u| {
+            if let Some(v) = weak.upgrade() {
+                v.set_bar_use(u);
             }
         });
         let weak = Rc::downgrade(&viewer);
@@ -370,6 +397,20 @@ impl Viewer {
         }
     }
 
+    /// Records whether the bar is in use. When its use begins, everything held on the remote machine is released,
+    /// since the presses and releases that follow go to the bar.
+    pub fn set_bar_use(&self, u: BarUse) {
+        if BarUse::entering_use(self.bar_use.replace(u), u) {
+            for ev in self.tracker.borrow_mut().release_all() {
+                self.send(ev);
+            }
+        }
+    }
+
+    pub fn bar_use(&self) -> BarUse {
+        self.bar_use.get()
+    }
+
     pub fn hid(&self) -> Option<HidState> {
         self.hid.borrow().clone()
     }
@@ -387,5 +428,31 @@ impl Viewer {
         if let Some(p) = &self.pipeline {
             p.stop();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ON_BAR: BarUse = BarUse { pointer_on_bar: true, menu_open: false };
+    const MENU: BarUse = BarUse { pointer_on_bar: false, menu_open: true };
+    const BOTH: BarUse = BarUse { pointer_on_bar: true, menu_open: true };
+
+    #[test]
+    fn bar_use_entering_releases() {
+        assert!(BarUse::entering_use(BarUse::default(), ON_BAR));
+        assert!(!BarUse::entering_use(ON_BAR, BOTH));
+        assert!(!BarUse::entering_use(BOTH, MENU));
+        assert!(!BarUse::entering_use(BarUse::default(), BarUse::default()));
+        assert!(BarUse::entering_use(BarUse::default(), MENU));
+    }
+
+    #[test]
+    fn bar_use_in_use() {
+        assert!(!BarUse::default().in_use());
+        assert!(ON_BAR.in_use());
+        assert!(MENU.in_use());
+        assert!(BOTH.in_use());
     }
 }

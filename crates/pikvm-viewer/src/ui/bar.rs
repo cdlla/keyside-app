@@ -58,6 +58,15 @@ pub const CSS: &str = "\
 .pikvm-bar .dot.live { background-color: @pikvm_dot_live; }
 .pikvm-bar .dot.starting { background-color: @pikvm_dot_starting; }
 .pikvm-bar .dot.failed { background-color: @pikvm_dot_failed; }
+/* The tablet tab at the centre of the bar's edge (full screen, bar hidden): a tap shows the bar. */
+button.pikvm-bar-tab {
+  background: alpha(@pikvm_navbar_fg, 0.6); box-shadow: none; border: none; padding: 0; margin: 0;
+  min-width: 48px; min-height: 16px; border-radius: 0 0 8px 8px;
+}
+button.pikvm-bar-tab.bottom { border-radius: 8px 8px 0 0; }
+button.pikvm-bar-tab.left, button.pikvm-bar-tab.right { min-width: 16px; min-height: 48px; }
+button.pikvm-bar-tab.left { border-radius: 0 8px 8px 0; }
+button.pikvm-bar-tab.right { border-radius: 8px 0 0 8px; }
 ";
 
 type BoolCallbacks = Rc<RefCell<Vec<Box<dyn Fn(bool)>>>>;

@@ -153,6 +153,11 @@ impl BarReveal {
         }
     }
 
+    /// Whether the bar is showing because of a handle tap, so a tap outside it should hide it.
+    pub fn shown_by_tap(&self) -> bool {
+        self.fullscreen && !self.pinned && self.tapped
+    }
+
     pub fn visible(&self) -> bool {
         !self.fullscreen || self.pinned || self.shown
     }
@@ -267,10 +272,22 @@ mod tests {
     fn tap_handle_shows_until_tap_outside() {
         let t = Instant::now();
         let mut b = hidden_fullscreen(t);
+        assert!(!b.shown_by_tap());
         b.tap_handle(t);
+        assert!(b.shown_by_tap());
         assert!(b.poll(t + Duration::from_secs(60)));
         b.tap_outside(t + Duration::from_secs(61));
+        assert!(!b.shown_by_tap());
         assert!(!b.poll(t + Duration::from_secs(61)));
+    }
+
+    #[test]
+    fn pinned_bar_is_not_shown_by_tap() {
+        let t = Instant::now();
+        let mut b = hidden_fullscreen(t);
+        b.tap_handle(t);
+        b.set_pinned(true, t);
+        assert!(!b.shown_by_tap());
     }
 
     #[test]

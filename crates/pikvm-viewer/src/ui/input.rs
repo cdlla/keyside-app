@@ -1,6 +1,6 @@
 //! Forwards local keyboard, mouse, touch and scroll input to the remote PiKVM.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -11,12 +11,41 @@ use kvmd_client::hid::keyboard::{KeyMapper, KeyPlatform};
 use kvmd_client::hid::pointer::{ScrollAccumulator, fit_rect, to_absolute};
 use kvmd_client::hid::tracker::PressedTracker;
 
-use crate::ui::viewer::Viewer;
+use crate::ui::viewer::{BarUse, Viewer};
 use crate::ui::window::ViewerWindow;
 
 /// Pointer events are sent unless the PiKVM reports a relative-only mouse.
 pub fn pointer_enabled(viewer: &Viewer) -> bool {
     viewer.hid().is_none_or(|h| h.mouse_absolute)
+}
+
+/// Whether pointer motion, clicks, touch and scroll go to the remote machine: not while the bar is in use.
+pub(crate) fn forward_pointer(bar: BarUse) -> bool {
+    !bar.in_use()
+}
+
+/// Pointer input is forwarded: the PiKVM takes it and the bar is not in use.
+fn pointer_forwarded(viewer: &Viewer) -> bool {
+    pointer_enabled(viewer) && forward_pointer(viewer.bar_use())
+}
+
+/// Routes one key press or release. Presses reach the remote machine only when no dialog is visible and no bar
+/// popover is open; releases of held keys always do, so nothing sticks. With a dialog or popover up the key is
+/// left to it (arrows, Enter and Esc navigate or close the popover). Returns the events to send and whether
+/// GTK should go on handling the key.
+pub(crate) fn route_key(
+    mapper: KeyMapper,
+    tracker: &mut PressedTracker,
+    keycode: u32,
+    pressed: bool,
+    dialog: bool,
+    bar: BarUse,
+) -> (Vec<InputEvent>, glib::Propagation) {
+    let to_widgets = dialog || bar.menu_open;
+    let Some(events) = mapper.handle(tracker, keycode, pressed, !to_widgets) else {
+        return (Vec::new(), glib::Propagation::Proceed);
+    };
+    (events, if to_widgets { glib::Propagation::Proceed } else { glib::Propagation::Stop })
 }
 
 /// Maps a widget-local point on the picture to an absolute move, using the current geometry.
@@ -51,17 +80,14 @@ fn attach_keyboard(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<Ref
     let handle = {
         let (viewer, window, tracker) = (viewer.clone(), win.window().clone(), tracker.clone());
         move |keycode: u32, pressed: bool| -> glib::Propagation {
-            // While a dialog is visible the mapper drops presses but still releases held keys, and the key
-            // event is left to the dialog.
             let dialog = window.visible_dialog().is_some();
             let mapper = KeyMapper { platform, swap_cmd_ctrl: viewer.profile.borrow().swap_cmd_ctrl };
-            let Some(events) = mapper.handle(&mut tracker.borrow_mut(), keycode, pressed, !dialog) else {
-                return glib::Propagation::Proceed;
-            };
+            let (events, propagation) =
+                route_key(mapper, &mut tracker.borrow_mut(), keycode, pressed, dialog, viewer.bar_use());
             for ev in events {
                 viewer.send(ev);
             }
-            if dialog { glib::Propagation::Proceed } else { glib::Propagation::Stop }
+            propagation
         }
     };
     let on_press = handle.clone();
@@ -90,7 +116,7 @@ fn attach_mouse(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<RefCel
     {
         let (viewer, picture) = (viewer.clone(), picture.clone());
         motion.connect_motion(move |_, x, y| {
-            if pointer_enabled(&viewer)
+            if pointer_forwarded(&viewer)
                 && let Some(ev) = move_event(&picture, x, y)
             {
                 viewer.send(ev);
@@ -108,7 +134,7 @@ fn attach_mouse(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<RefCel
     {
         let (viewer, picture, tracker, held) = (viewer.clone(), picture.clone(), tracker.clone(), held.clone());
         click.connect_pressed(move |g, _, x, y| {
-            if is_touch(g) || !pointer_enabled(&viewer) {
+            if is_touch(g) || !pointer_forwarded(&viewer) {
                 return;
             }
             let Some(button) = MouseButton::from_gdk_button(g.current_button()) else { return };
@@ -155,11 +181,18 @@ fn attach_touch(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<RefCel
     let picture = win.picture();
     let drag = gtk::GestureDrag::new();
     drag.set_touch_only(true);
+    // Whether the current touch goes to the remote machine. A touch that hides a tapped-open bar, or begins while
+    // the bar is in use, is kept for its whole drag.
+    let forwarding = Rc::new(Cell::new(false));
 
     {
-        let (viewer, picture, tracker) = (viewer.clone(), picture.clone(), tracker.clone());
+        let (viewer, picture, tracker, forwarding) =
+            (viewer.clone(), picture.clone(), tracker.clone(), forwarding.clone());
         drag.connect_drag_begin(move |_, x, y| {
-            if !pointer_enabled(&viewer) {
+            viewer.window().note_touch();
+            let hid_bar = viewer.window().tap_outside_bar();
+            forwarding.set(!hid_bar && pointer_forwarded(&viewer));
+            if !forwarding.get() {
                 return;
             }
             if let Some(ev) = move_event(&picture, x, y) {
@@ -171,9 +204,9 @@ fn attach_touch(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<RefCel
         });
     }
     {
-        let (viewer, picture) = (viewer.clone(), picture.clone());
+        let (viewer, picture, forwarding) = (viewer.clone(), picture.clone(), forwarding.clone());
         drag.connect_drag_update(move |g, dx, dy| {
-            if !pointer_enabled(&viewer) {
+            if !forwarding.get() || !pointer_forwarded(&viewer) {
                 return;
             }
             if let Some((sx, sy)) = g.start_point()
@@ -186,7 +219,8 @@ fn attach_touch(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<RefCel
     {
         let (viewer, picture, tracker) = (viewer.clone(), picture.clone(), tracker.clone());
         drag.connect_drag_end(move |g, dx, dy| {
-            if pointer_enabled(&viewer)
+            if forwarding.replace(false)
+                && pointer_forwarded(&viewer)
                 && let Some((sx, sy)) = g.start_point()
                 && let Some(ev) = move_event(&picture, sx + dx, sy + dy)
             {
@@ -213,7 +247,7 @@ fn attach_scroll(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>) {
     let acc = RefCell::new(ScrollAccumulator::new(5));
     let viewer = viewer.clone();
     scroll.connect_scroll(move |_, dx, dy| {
-        if !pointer_enabled(&viewer) {
+        if !pointer_forwarded(&viewer) {
             return glib::Propagation::Proceed;
         }
         // A non-finite delta would poison the accumulator axis.
@@ -226,4 +260,83 @@ fn attach_scroll(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>) {
         glib::Propagation::Stop
     });
     win.picture().add_controller(scroll);
+}
+
+#[cfg(test)]
+mod tests {
+    use kvmd_client::hid::keyboard::KeyPlatform;
+
+    use super::*;
+
+    // Linux hardware keycodes (evdev + 8).
+    const CTRL: u32 = 29 + 8;
+    const KEY_A: u32 = 30 + 8;
+    const DOWN: u32 = 108 + 8;
+
+    const MAPPER: KeyMapper = KeyMapper { platform: KeyPlatform::Linux, swap_cmd_ctrl: false };
+    const IDLE: BarUse = BarUse { pointer_on_bar: false, menu_open: false };
+    const ON_BAR: BarUse = BarUse { pointer_on_bar: true, menu_open: false };
+    const MENU: BarUse = BarUse { pointer_on_bar: true, menu_open: true };
+
+    fn key(code: &'static str, pressed: bool) -> InputEvent {
+        InputEvent::Key { code, pressed }
+    }
+
+    #[test]
+    fn held_ctrl_is_released_when_bar_use_begins() {
+        let mut t = PressedTracker::new();
+        let (events, prop) = route_key(MAPPER, &mut t, CTRL, true, false, IDLE);
+        assert_eq!(events, vec![key("ControlLeft", true)]);
+        assert_eq!(prop, glib::Propagation::Stop);
+        // What `Viewer::set_bar_use` does when the pointer reaches the bar.
+        assert!(BarUse::entering_use(IDLE, ON_BAR));
+        assert_eq!(t.release_all(), vec![key("ControlLeft", false)]);
+        // The physical release later sends nothing more.
+        let (events, _) = route_key(MAPPER, &mut t, CTRL, false, false, MENU);
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn keys_go_to_an_open_popover() {
+        let mut t = PressedTracker::new();
+        for pressed in [true, false] {
+            let (events, prop) = route_key(MAPPER, &mut t, DOWN, pressed, false, MENU);
+            assert!(events.is_empty());
+            assert_eq!(prop, glib::Propagation::Proceed);
+        }
+    }
+
+    #[test]
+    fn keys_still_reach_the_remote_with_the_pointer_on_the_bar() {
+        let mut t = PressedTracker::new();
+        let (events, prop) = route_key(MAPPER, &mut t, KEY_A, true, false, ON_BAR);
+        assert_eq!(events, vec![key("KeyA", true)]);
+        assert_eq!(prop, glib::Propagation::Stop);
+    }
+
+    #[test]
+    fn release_of_a_held_key_goes_through_while_a_popover_or_dialog_is_up() {
+        for (dialog, bar) in [(false, MENU), (true, IDLE)] {
+            let mut t = PressedTracker::new();
+            route_key(MAPPER, &mut t, KEY_A, true, false, IDLE);
+            let (events, prop) = route_key(MAPPER, &mut t, KEY_A, false, dialog, bar);
+            assert_eq!(events, vec![key("KeyA", false)]);
+            assert_eq!(prop, glib::Propagation::Proceed);
+        }
+    }
+
+    #[test]
+    fn presses_are_dropped_while_a_dialog_is_visible() {
+        let mut t = PressedTracker::new();
+        let (events, prop) = route_key(MAPPER, &mut t, KEY_A, true, true, IDLE);
+        assert!(events.is_empty());
+        assert_eq!(prop, glib::Propagation::Proceed);
+    }
+
+    #[test]
+    fn pointer_is_not_forwarded_while_the_bar_is_in_use() {
+        assert!(forward_pointer(IDLE));
+        assert!(!forward_pointer(ON_BAR));
+        assert!(!forward_pointer(BarUse { pointer_on_bar: false, menu_open: true }));
+    }
 }
