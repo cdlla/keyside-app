@@ -214,7 +214,8 @@ impl SessionHandle {
     }
 
     /// Types `text` on the remote machine. `done` is called exactly once: with the outcome while connected, or
-    /// at once with `Error::Unreachable` when the session is not connected. Never blocks input or video.
+    /// at once with `Error::Unreachable` when the session is not connected. Never blocks input or video. kvmd
+    /// answers once it has accepted the text, which can be before the remote machine has finished typing it.
     pub fn print_text(&self, text: String, done: PrintDone) {
         if let Err(e) = self.cmds.send(Cmd::PrintText(text, done))
             && let Cmd::PrintText(_, done) = e.0

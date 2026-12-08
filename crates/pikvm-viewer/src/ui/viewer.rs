@@ -36,7 +36,7 @@ enum UiMsg {
     Printed(Result<(), kvmd_client::Error>),
 }
 
-/// The bar's activity while text is being typed.
+/// The bar's activity while text sent to kvmd's typer hasn't been accepted yet (the remote may go on typing after).
 const TYPING: &str = "Typing…";
 /// How long a notice (`Viewer::show_notice`) stays in the bar's activity slot.
 const NOTICE_FOR: Duration = Duration::from_secs(5);
