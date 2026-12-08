@@ -20,7 +20,7 @@ impl Viewer {
                 self.show_status(Some("The stored certificate fingerprint for this profile is invalid."));
                 return;
             }
-            (None, None) => match self.pin_new_certificate(None).await {
+            (None, None) => match self.pin_new_certificate(None, false).await {
                 PinOutcome::Trusted => {}
                 PinOutcome::Cancelled => {
                     self.show_status(Some("Disconnected"));
@@ -66,7 +66,8 @@ impl Viewer {
     }
 
     /// Fetches the presented fingerprint and asks the user. Saves the pin when trusted. Touches no overlay.
-    async fn pin_new_certificate(self: &Rc<Self>, previous: Option<&Fingerprint>) -> PinOutcome {
+    /// `from_bar`: asked from the bar's System menu, so the dialog counts as a bar dialog while open.
+    async fn pin_new_certificate(self: &Rc<Self>, previous: Option<&Fingerprint>, from_bar: bool) -> PinOutcome {
         let profile = self.profile();
         let ep = profile.endpoint();
         let presented = match self.rt.spawn(async move { fetch_fingerprint(&ep).await }).await {
@@ -76,7 +77,14 @@ impl Viewer {
             }
             Err(e) => return PinOutcome::Unreachable(format!("Cannot reach {}:{}: {e}", profile.host, profile.port)),
         };
-        if !confirm_certificate(self.window().window(), &profile.host, profile.port, &presented, previous).await {
+        let opening = |dialog: &adw::AlertDialog| {
+            if from_bar {
+                self.window().track_bar_dialog(dialog);
+            }
+        };
+        if !confirm_certificate(self.window().window(), &profile.host, profile.port, &presented, previous, opening)
+            .await
+        {
             return PinOutcome::Cancelled;
         }
         let mut updated = self.profile();
@@ -142,11 +150,12 @@ impl Viewer {
     /// System → Trust new certificate…  Leaves the overlay alone: a live session keeps working until trusted.
     pub(crate) async fn trust_new_certificate(self: &Rc<Self>) {
         let previous = self.profile().pin();
-        match self.pin_new_certificate(previous.as_ref()).await {
+        match self.pin_new_certificate(previous.as_ref(), true).await {
             PinOutcome::Cancelled => {}
             PinOutcome::Unreachable(text) => {
                 let dialog = adw::AlertDialog::new(Some("Cannot check the certificate"), Some(&text));
                 dialog.add_response("ok", "OK");
+                self.window().track_bar_dialog(&dialog);
                 dialog.choose_future(Some(self.window().window())).await;
             }
             PinOutcome::Trusted => {

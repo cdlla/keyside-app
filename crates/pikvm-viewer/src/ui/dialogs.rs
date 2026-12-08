@@ -33,13 +33,15 @@ fn certificate_copy(
     (heading, body)
 }
 
-/// Asks whether to trust `presented`. True only for the `trust` response.
+/// Asks whether to trust `presented`. True only for the `trust` response. `opening` is called with the dialog just
+/// before it is presented.
 pub async fn confirm_certificate(
     parent: &impl IsA<gtk::Widget>,
     host: &str,
     port: u16,
     presented: &Fingerprint,
     previous: Option<&Fingerprint>,
+    opening: impl FnOnce(&adw::AlertDialog),
 ) -> bool {
     let (heading, body) = certificate_copy(host, port, presented, previous);
     let dialog = adw::AlertDialog::new(Some(heading), Some(&body));
@@ -47,6 +49,7 @@ pub async fn confirm_certificate(
     dialog.set_response_appearance("trust", adw::ResponseAppearance::Suggested);
     dialog.set_default_response(Some("trust"));
     dialog.set_close_response("cancel");
+    opening(&dialog);
     dialog.choose_future(Some(parent)).await == "trust"
 }
 
