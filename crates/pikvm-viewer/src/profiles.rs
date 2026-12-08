@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use kvmd_client::hid::combo::{SavedMacro, SavedShortcut};
 use kvmd_client::stream::StreamMode;
 use kvmd_client::tls::{Endpoint, Fingerprint};
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,15 @@ pub struct Profile {
     /// Which video stream to use; `auto` tries Direct H.264, WebRTC H.264, then Legacy MJPEG.
     #[serde(default)]
     pub stream: StreamMode,
+    /// Keep the command bar visible instead of auto-hiding it.
+    #[serde(default)]
+    pub bar_pinned: bool,
+    /// User-saved key combinations.
+    #[serde(default, rename = "shortcut")]
+    pub shortcuts: Vec<SavedShortcut>,
+    /// Recorded macros.
+    #[serde(default, rename = "macro")]
+    pub macros: Vec<SavedMacro>,
 }
 
 pub(crate) fn default_port() -> u16 {
@@ -136,6 +146,9 @@ mod tests {
             uses_2fa: false,
             swap_cmd_ctrl: false,
             stream: StreamMode::Auto,
+            bar_pinned: false,
+            shortcuts: vec![],
+            macros: vec![],
         }
     }
 
@@ -160,6 +173,46 @@ mod tests {
         let s = toml::to_string(&ProfilesFile { profiles: vec![q] }).unwrap();
         let back: ProfilesFile = toml::from_str(&s).unwrap();
         assert!(back.profiles[0].swap_cmd_ctrl);
+    }
+
+    #[test]
+    fn old_profile_without_bar_fields_loads() {
+        let f: ProfilesFile = toml::from_str("[[profile]]\nname = \"a\"\nhost = \"h\"\nuser = \"u\"\n").unwrap();
+        assert!(!f.profiles[0].bar_pinned);
+        assert!(f.profiles[0].shortcuts.is_empty());
+        assert!(f.profiles[0].macros.is_empty());
+    }
+
+    #[test]
+    fn profile_bar_fields_round_trip() {
+        use kvmd_client::hid::combo::MacroStep;
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("p.toml");
+        let s = ProfileStore::new(path.clone());
+        let mut q = p("work");
+        q.bar_pinned = true;
+        q.shortcuts = vec![SavedShortcut { name: "Copy".into(), keys: vec!["ControlLeft".into(), "KeyC".into()] }];
+        q.macros = vec![SavedMacro {
+            name: "Hi".into(),
+            steps: vec![
+                MacroStep { code: "KeyH".into(), pressed: true, delay_ms: 10 },
+                MacroStep { code: "KeyH".into(), pressed: false, delay_ms: 80 },
+            ],
+        }];
+        s.upsert(&q).unwrap();
+        assert_eq!(s.get("work").unwrap(), Some(q));
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(text.contains("[[profile.shortcut]]"), "{text}");
+        assert!(text.contains("[[profile.macro]]"), "{text}");
+    }
+
+    #[test]
+    fn profile_with_unknown_code_loads() {
+        let f: ProfilesFile = toml::from_str(
+            "[[profile]]\nname = \"a\"\nhost = \"h\"\nuser = \"u\"\n[[profile.shortcut]]\nname = \"b\"\nkeys = [\"Bogus\"]\n",
+        )
+        .unwrap();
+        assert_eq!(f.profiles[0].shortcuts[0].resolve(), None);
     }
 
     #[test]

@@ -83,6 +83,9 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, St
             uses_2fa: false,
             swap_cmd_ctrl: cli.swap_cmd_ctrl,
             stream: cli.stream.unwrap_or_default(),
+            bar_pinned: false,
+            shortcuts: vec![],
+            macros: vec![],
         };
         return Ok(Command::Add { profile, password_stdin: cli.password_stdin });
     }
@@ -143,7 +146,10 @@ mod tests {
                     fingerprint: Some("ab".repeat(32)),
                     uses_2fa: false,
                     swap_cmd_ctrl: false,
-                    stream: StreamMode::Auto
+                    stream: StreamMode::Auto,
+                    bar_pinned: false,
+                    shortcuts: vec![],
+                    macros: vec![],
                 },
                 password_stdin: true
             })
@@ -214,6 +220,9 @@ mod tests {
             uses_2fa: false,
             swap_cmd_ctrl: false,
             stream: StreamMode::Auto,
+            bar_pinned: false,
+            shortcuts: vec![],
+            macros: vec![],
         }];
         assert_eq!(unknown_profile_message("x", &known), "No profile named 'x'. Known profiles: a");
         assert_eq!(unknown_profile_message("x", &[]), "No profile named 'x'. Known profiles: (none)");
