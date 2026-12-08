@@ -15,7 +15,7 @@ pub fn status_text(status: &SessionStatus, profile_name: &str) -> Option<String>
             format!("Connection lost. Reconnecting in {secs} s (attempt {attempt})…")
         }
         CertificateChanged { expected, got } => format!(
-            "The PiKVM's certificate has changed.\nPinned: {}\nPresented: {}\nNot connecting. If you replaced the certificate on purpose, use Menu → Trust new certificate…",
+            "The PiKVM's certificate has changed.\nPinned: {}\nPresented: {}\nNot connecting. If you replaced the certificate on purpose, use System → Trust new certificate…",
             expected.to_colon_hex(),
             got.to_colon_hex()
         ),
@@ -291,7 +291,7 @@ mod tests {
         assert_eq!(
             status_text(&CertificateChanged { expected: a, got: b }, "work").unwrap(),
             format!(
-                "The PiKVM's certificate has changed.\nPinned: {}\nPresented: {}\nNot connecting. If you replaced the certificate on purpose, use Menu → Trust new certificate…",
+                "The PiKVM's certificate has changed.\nPinned: {}\nPresented: {}\nNot connecting. If you replaced the certificate on purpose, use System → Trust new certificate…",
                 a.to_colon_hex(),
                 b.to_colon_hex()
             )

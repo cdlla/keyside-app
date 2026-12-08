@@ -27,10 +27,11 @@ pub const CSS: &str = "\
 @define-color pikvm_dot_failed #a80000;
 .pikvm-bar { background-color: @pikvm_navbar_bg; color: @pikvm_navbar_fg; min-height: 36px; }
 .pikvm-bar.floating { border-radius: 0 0 8px 8px; margin: 0 8px 8px 8px; box-shadow: 0 2px 4px 0 rgba(0, 0, 0, 0.4); }
-.pikvm-bar label { color: @pikvm_navbar_fg; }
+/* Only the bar's own widgets: the menu buttons' popovers are descendants and keep the default theme. */
+.pikvm-bar .bar-name, .pikvm-bar .bar-text, .pikvm-bar menubutton.bar-item > button label { color: @pikvm_navbar_fg; }
 .pikvm-bar .bar-text { padding: 0 8px; }
 .pikvm-bar .bar-name { font-weight: bold; padding: 0 8px 0 12px; }
-.pikvm-bar separator { background-color: @pikvm_navbar_border; min-width: 1px; margin: 0; }
+.pikvm-bar separator.bar-sep { background-color: @pikvm_navbar_border; min-width: 1px; margin: 0; }
 .pikvm-bar button.bar-item, .pikvm-bar menubutton.bar-item > button {
   color: @pikvm_navbar_fg; background: none; box-shadow: none; border-radius: 0; min-height: 36px; padding: 0 12px;
 }
@@ -65,6 +66,7 @@ pub struct CommandBar {
     activity_label: gtk::Label,
     stop_button: gtk::Button,
     fullscreen: gtk::Button,
+    motion: gtk::EventControllerMotion,
     /// Set while `set_pinned` changes the toggle, so the change isn't reported as the user's.
     pin_updating: Rc<Cell<bool>>,
     pin_toggled: BoolCallbacks,
@@ -105,7 +107,7 @@ fn menu_button(label: &str, menu: &gio::MenuModel) -> gtk::MenuButton {
 }
 
 fn separator() -> gtk::Separator {
-    gtk::Separator::new(gtk::Orientation::Vertical)
+    gtk::Separator::builder().orientation(gtk::Orientation::Vertical).css_classes(["bar-sep"]).build()
 }
 
 impl CommandBar {
@@ -175,6 +177,7 @@ impl CommandBar {
             activity_label,
             stop_button,
             fullscreen,
+            motion: gtk::EventControllerMotion::new(),
             pin_updating: Rc::new(Cell::new(false)),
             pin_toggled: Rc::default(),
             menu_open: Rc::default(),
@@ -204,7 +207,7 @@ impl CommandBar {
             });
         }
 
-        let motion = gtk::EventControllerMotion::new();
+        let motion = this.motion.clone();
         {
             let callbacks = this.pointer_on_bar.clone();
             motion.connect_enter(move |_, _, _| emit(&callbacks, true));
@@ -288,6 +291,11 @@ impl CommandBar {
     /// Fires true when the pointer enters the bar and false when it leaves.
     pub fn on_pointer_on_bar(&self, f: impl Fn(bool) + 'static) {
         self.pointer_on_bar.borrow_mut().push(Box::new(f));
+    }
+
+    /// Whether the pointer is over the bar now, as GTK's crossing tracking sees it.
+    pub fn contains_pointer(&self) -> bool {
+        self.motion.contains_pointer()
     }
 
     /// Floating look (full screen): rounded bottom corners and a shadow; the full-screen button offers to leave.

@@ -98,9 +98,16 @@ impl BarPlacement {
         self.bar.set_floating(on);
         self.bar.set_pin_visible(on);
         self.at_edge.set(false);
+        // Reparenting under the pointer (e.g. the bar's own full-screen button) may never deliver a leave, so
+        // forget the pointer before the change and take GTK's current view of it afterwards.
+        let on_bar = self.bar.contains_pointer();
         self.update(|r, now| {
+            r.pointer_on_bar(false, now);
             r.pointer_at_edge(false, now);
             r.set_fullscreen(on, now);
+            if on_bar {
+                r.pointer_on_bar(true, now);
+            }
         });
     }
 
@@ -164,6 +171,9 @@ impl ViewerWindow {
         session_section.append(Some("Reconnect"), Some("win.reconnect"));
         session_section.append(Some("Trust new certificate…"), Some("win.trust-certificate"));
         system_menu.append_section(None, &session_section);
+        let quit_section = gio::Menu::new();
+        quit_section.append(Some("Quit"), Some("app.quit"));
+        system_menu.append_section(None, &quit_section);
         let bar = CommandBar::new(title, &system_menu);
 
         let picture = gtk::Picture::for_paintable(paintable);

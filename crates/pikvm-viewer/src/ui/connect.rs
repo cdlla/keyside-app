@@ -139,7 +139,7 @@ impl Viewer {
         }
     }
 
-    /// Menu → Trust new certificate…  Leaves the overlay alone: a live session keeps working until trusted.
+    /// System → Trust new certificate…  Leaves the overlay alone: a live session keeps working until trusted.
     pub(crate) async fn trust_new_certificate(self: &Rc<Self>) {
         let previous = self.profile().pin();
         match self.pin_new_certificate(previous.as_ref()).await {

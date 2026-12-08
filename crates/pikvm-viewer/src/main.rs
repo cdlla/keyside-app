@@ -96,7 +96,7 @@ fn main() -> ExitCode {
     }
     app.add_action(&quit);
     // GTK's macOS backend binds Cmd+Q to `app.quit` at startup, which would steal the key from the remote.
-    // The menu's Quit item stays.
+    // The System menu's Quit item stays.
     app.connect_startup(|app| app.set_accels_for_action("app.quit", &[]));
 
     let handle = rt.handle().clone();
