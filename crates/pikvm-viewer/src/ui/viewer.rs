@@ -12,20 +12,23 @@ use kvmd_client::hid::event::InputEvent;
 use kvmd_client::hid::tracker::PressedTracker;
 use kvmd_client::proto::kvmd::HidState;
 use kvmd_client::session::{SessionConfig, SessionEvent, SessionHandle, SessionStatus, spawn_session};
-use kvmd_client::stream::{LocalSupport, StreamMode};
+use kvmd_client::stream::{LocalSupport, StreamKind, StreamMode};
 use kvmd_client::timing::Timing;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::profiles::{Profile, ProfileStore};
 use crate::secrets::SecretStore;
-use crate::ui::status::status_text;
+use crate::ui::status::{banner_text, status_text, subtitle_text};
 use crate::ui::window::ViewerWindow;
-use crate::video::{SinkMode, VideoPipeline};
+use crate::video::{SinkMode, VideoPipeline, local_support};
+use crate::webrtc::{WebRtcSignal, on_session_event};
 
 /// Messages delivered to the GTK main thread.
 enum UiMsg {
     /// An event from the session of the given generation.
     Session(u64, SessionEvent),
+    /// Local WebRTC signalling (answer, candidates) for the session of the given generation.
+    WebRtc(u64, WebRtcSignal),
     PipelineError(String),
 }
 
@@ -38,7 +41,14 @@ pub(crate) struct PendingLogin {
 }
 
 pub struct Viewer {
+    /// The saved profile. `stream` below is what this run uses, which a `--stream` override can change.
     pub(crate) profile: RefCell<Profile>,
+    stream: Cell<StreamMode>,
+    /// What this machine's GStreamer can play.
+    local: LocalSupport,
+    /// The stream that is showing frames, if any.
+    active: Cell<Option<StreamKind>>,
+    live: Cell<bool>,
     pub(crate) store: ProfileStore,
     pub(crate) secrets: Arc<dyn SecretStore>,
     pub(crate) rt: tokio::runtime::Handle,
@@ -60,6 +70,7 @@ impl Viewer {
     pub fn new(
         app: &adw::Application,
         profile: Profile,
+        stream_override: Option<StreamMode>,
         store: ProfileStore,
         secrets: Arc<dyn SecretStore>,
         rt: tokio::runtime::Handle,
@@ -72,7 +83,9 @@ impl Viewer {
                     (None, gdk::Paintable::new_empty(0, 0), Some(format!("Video is unavailable: {e}")))
                 }
             };
-        let win = ViewerWindow::new(app, &profile.name, &paintable);
+        let local = local_support();
+        let stream = stream_override.unwrap_or(profile.stream);
+        let win = ViewerWindow::new(app, &profile.name, &paintable, local, stream);
         let (tx, rx) = async_channel::unbounded::<UiMsg>();
 
         let last_size = Cell::new((0, 0));
@@ -95,6 +108,10 @@ impl Viewer {
 
         let viewer = Rc::new(Viewer {
             profile: RefCell::new(profile),
+            stream: Cell::new(stream),
+            local,
+            active: Cell::new(None),
+            live: Cell::new(false),
             store,
             secrets,
             rt,
@@ -118,6 +135,19 @@ impl Viewer {
             while let Ok(msg) = rx.recv().await {
                 let Some(v) = weak.upgrade() else { break };
                 v.handle(msg);
+            }
+        });
+
+        let weak = Rc::downgrade(&viewer);
+        viewer.win.on_stream_chosen(move |mode| {
+            if let Some(v) = weak.upgrade() {
+                v.choose_stream(mode);
+            }
+        });
+        let weak = Rc::downgrade(&viewer);
+        viewer.win.on_use_auto(move || {
+            if let Some(v) = weak.upgrade() {
+                v.choose_stream(StreamMode::Auto);
             }
         });
 
@@ -157,6 +187,8 @@ impl Viewer {
             UiMsg::Session(generation, _) if generation != self.generation.get() => {}
             UiMsg::Session(_, SessionEvent::Status(status)) => {
                 info!("status {status:?}");
+                self.live.set(status == SessionStatus::Live);
+                self.update_subtitle();
                 let name = self.profile.borrow().name.clone();
                 self.win.show_status(status_text(&status, &name).as_deref());
                 if status == SessionStatus::LoginRefused {
@@ -170,11 +202,39 @@ impl Viewer {
                 *self.hid.borrow_mut() = Some(hid);
             }
             UiMsg::Session(_, SessionEvent::LoginSucceeded) => self.login_succeeded(),
-            UiMsg::Session(_, SessionEvent::StreamFailed { kind, reason, .. }) => {
-                self.win.show_status(Some(&format!("{} isn't working: {reason}", kind.label())));
+            UiMsg::Session(_, SessionEvent::StreamStarting { kind, leg }) => {
+                // The pipeline already switched its branch, on the session's thread, before this event.
+                info!("starting {} ({leg:?})", kind.label());
+                self.active.set(None);
+                self.update_subtitle();
             }
-            // Only Direct H.264 is played so far; the other stream events don't apply yet.
-            UiMsg::Session(_, _) => {}
+            UiMsg::Session(_, SessionEvent::StreamActive(kind)) => {
+                self.active.set(Some(kind));
+                self.win.show_stream_banner(None);
+                self.update_subtitle();
+            }
+            UiMsg::Session(_, SessionEvent::StreamFailed { kind, reason, offer_auto }) => {
+                if offer_auto {
+                    self.win.show_stream_banner(Some(&banner_text(kind, &reason)));
+                }
+            }
+            UiMsg::Session(
+                generation,
+                ev @ (SessionEvent::WebRtcOffer { .. } | SessionEvent::WebRtcCandidate { .. }),
+            ) => {
+                if let Some(pipeline) = &self.pipeline {
+                    let tx = self.tx.clone();
+                    on_session_event(pipeline, &ev, move |signal| {
+                        let _ = tx.send_blocking(UiMsg::WebRtc(generation, signal));
+                    });
+                }
+            }
+            UiMsg::WebRtc(generation, _) if generation != self.generation.get() => {}
+            UiMsg::WebRtc(_, signal) => {
+                if let Some(s) = self.session.borrow().as_ref() {
+                    signal.apply(s);
+                }
+            }
             UiMsg::PipelineError(text) => {
                 error!("pipeline error: {text}");
                 if let Some(s) = self.session.borrow().as_ref() {
@@ -182,6 +242,30 @@ impl Viewer {
                 }
             }
         }
+    }
+
+    fn update_subtitle(&self) {
+        let active = self.active.get().filter(|_| self.live.get());
+        self.win.set_subtitle(&subtitle_text(self.stream.get(), active));
+    }
+
+    /// The user picked `mode` (menu or "Use Auto"): switch the running session, remember it in the profile.
+    fn choose_stream(&self, mode: StreamMode) {
+        self.stream.set(mode);
+        self.win.set_stream_state(mode);
+        self.win.show_stream_banner(None);
+        if let Some(s) = self.session.borrow().as_ref() {
+            s.set_stream(mode);
+        }
+        let mut profile = self.profile.borrow_mut();
+        if profile.stream != mode {
+            profile.stream = mode;
+            if let Err(e) = self.store.upsert(&profile) {
+                warn!("saving the profile: {e:#}");
+            }
+        }
+        drop(profile);
+        self.update_subtitle();
     }
 
     /// Shows `text` on the status card (`None` hides it).
@@ -225,9 +309,8 @@ impl Viewer {
             pin,
             credentials: creds,
             timing: Timing::default(),
-            stream: StreamMode::Auto,
-            // The pipeline plays Direct H.264 only so far.
-            local: LocalSupport { webrtc: false, mjpeg: false },
+            stream: self.stream.get(),
+            local: self.local,
             audio: false,
         };
         let tx = self.tx.clone();

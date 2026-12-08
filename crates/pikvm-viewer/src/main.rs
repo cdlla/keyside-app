@@ -33,7 +33,7 @@ fn main() -> ExitCode {
     };
     let store_path = ProfileStore::default_path();
     let store = ProfileStore::new(store_path.clone());
-    let (profile, password_stdin) = match command {
+    let (profile, password_stdin, stream_override) = match command {
         Command::List => match store.list() {
             Ok(profiles) => {
                 for p in profiles {
@@ -52,10 +52,10 @@ fn main() -> ExitCode {
                 eprintln!("{e:#}");
                 return ExitCode::FAILURE;
             }
-            (profile, password_stdin)
+            (profile, password_stdin, None)
         }
-        Command::Open { name, password_stdin } => match store.get(&name) {
-            Ok(Some(p)) => (p, password_stdin),
+        Command::Open { name, password_stdin, stream } => match store.get(&name) {
+            Ok(Some(p)) => (p, password_stdin, stream),
             Ok(None) => {
                 let known = store.list().unwrap_or_default();
                 eprintln!("{}", unknown_profile_message(&name, &known));
@@ -101,8 +101,14 @@ fn main() -> ExitCode {
 
     let handle = rt.handle().clone();
     app.connect_activate(move |app| {
-        let viewer =
-            Viewer::new(app, profile.clone(), ProfileStore::new(store_path.clone()), secrets.clone(), handle.clone());
+        let viewer = Viewer::new(
+            app,
+            profile.clone(),
+            stream_override,
+            ProfileStore::new(store_path.clone()),
+            secrets.clone(),
+            handle.clone(),
+        );
         *holder.borrow_mut() = Some(viewer.clone());
         let stdin = stdin_password.clone();
         gtk::glib::spawn_future_local(async move { viewer.start(stdin).await });

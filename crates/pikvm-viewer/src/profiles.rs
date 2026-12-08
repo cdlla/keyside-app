@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use kvmd_client::stream::StreamMode;
 use kvmd_client::tls::{Endpoint, Fingerprint};
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +22,9 @@ pub struct Profile {
     /// Swap Command and Control when forwarding keys.
     #[serde(default)]
     pub swap_cmd_ctrl: bool,
+    /// Which video stream to use; `auto` tries Direct H.264, WebRTC H.264, then Legacy MJPEG.
+    #[serde(default)]
+    pub stream: StreamMode,
 }
 
 pub(crate) fn default_port() -> u16 {
@@ -131,7 +135,20 @@ mod tests {
             fingerprint: None,
             uses_2fa: false,
             swap_cmd_ctrl: false,
+            stream: StreamMode::Auto,
         }
+    }
+
+    #[test]
+    fn old_profile_defaults_to_auto() {
+        let f: ProfilesFile = toml::from_str("[[profile]]\nname = \"a\"\nhost = \"h\"\nuser = \"u\"\n").unwrap();
+        assert_eq!(f.profiles[0].stream, StreamMode::Auto);
+        let mut q = p("a");
+        q.stream = StreamMode::WebRtc;
+        let s = toml::to_string(&ProfilesFile { profiles: vec![q] }).unwrap();
+        assert!(s.contains("stream = \"webrtc\""), "{s}");
+        let back: ProfilesFile = toml::from_str(&s).unwrap();
+        assert_eq!(back.profiles[0].stream, StreamMode::WebRtc);
     }
 
     #[test]

@@ -3,7 +3,8 @@
 use std::rc::Rc;
 
 use adw::prelude::*;
-use gtk::{gdk, gio};
+use gtk::{gdk, gio, glib};
+use kvmd_client::stream::{LocalSupport, StreamMode};
 
 /// Spec section 6 copy.
 const RELATIVE_MOUSE_BANNER: &str = "The PiKVM mouse is in relative mode. Switch it to absolute mode in the PiKVM web UI (System menu) to control the pointer.";
@@ -11,12 +12,21 @@ const RELATIVE_MOUSE_BANNER: &str = "The PiKVM mouse is in relative mode. Switch
 const CSS: &str = ".video-area { background: black; }\n\
     .status-card { background: rgba(0, 0, 0, 0.75); color: white; border-radius: 12px; padding: 16px 24px; }";
 
+/// Hints for the Stream menu items this machine can't play (spec section 5.4).
+const NEEDS_WEBRTC: &str = "needs GStreamer WebRTC plugins (libnice)";
+const NEEDS_JPEG: &str = "needs GStreamer JPEG plugins";
+
+const STREAM_MODES: [StreamMode; 4] = [StreamMode::Auto, StreamMode::Direct, StreamMode::WebRtc, StreamMode::Mjpeg];
+
 pub struct ViewerWindow {
     window: adw::ApplicationWindow,
     toolbar: adw::ToolbarView,
     picture: gtk::Picture,
     card: gtk::Label,
     banner: adw::Banner,
+    stream_banner: adw::Banner,
+    title: adw::WindowTitle,
+    stream_action: gio::SimpleAction,
     float_button: gtk::MenuButton,
     fullscreen_action: gio::SimpleAction,
 }
@@ -34,8 +44,34 @@ fn apply_fullscreen(
     action.set_state(&on.to_variant());
 }
 
+/// The "Stream" menu section: radio items on `win.stream`; modes this machine can't play point at a disabled action.
+fn stream_section(local: LocalSupport) -> gio::Menu {
+    let section = gio::Menu::new();
+    for mode in STREAM_MODES {
+        let hint = match mode {
+            StreamMode::WebRtc if !local.webrtc => Some(NEEDS_WEBRTC),
+            StreamMode::Mjpeg if !local.mjpeg => Some(NEEDS_JPEG),
+            _ => None,
+        };
+        let action = if hint.is_some() { "win.stream-unavailable" } else { "win.stream" };
+        let item = gio::MenuItem::new(Some(mode.label()), None);
+        item.set_action_and_target_value(Some(action), Some(&mode.as_str().to_variant()));
+        if let Some(hint) = hint {
+            item.set_attribute_value("tooltip", Some(&hint.to_variant()));
+        }
+        section.append_item(&item);
+    }
+    section
+}
+
 impl ViewerWindow {
-    pub fn new(app: &adw::Application, title: &str, paintable: &gdk::Paintable) -> Rc<ViewerWindow> {
+    pub fn new(
+        app: &adw::Application,
+        title: &str,
+        paintable: &gdk::Paintable,
+        local: LocalSupport,
+        mode: StreamMode,
+    ) -> Rc<ViewerWindow> {
         let provider = gtk::CssProvider::new();
         provider.load_from_string(CSS);
         if let Some(display) = gdk::Display::default() {
@@ -43,6 +79,7 @@ impl ViewerWindow {
         }
 
         let menu = gio::Menu::new();
+        menu.append_section(Some("Stream"), &stream_section(local));
         menu.append(Some("Full screen"), Some("win.fullscreen"));
         menu.append(Some("Reconnect"), Some("win.reconnect"));
         menu.append(Some("Trust new certificate…"), Some("win.trust-certificate"));
@@ -81,6 +118,8 @@ impl ViewerWindow {
         overlay.add_overlay(&float_button);
 
         let header = adw::HeaderBar::new();
+        let window_title = adw::WindowTitle::new(title, "");
+        header.set_title_widget(Some(&window_title));
         let header_menu = gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&menu).build();
         header.pack_end(&header_menu);
 
@@ -89,6 +128,10 @@ impl ViewerWindow {
         banner.set_revealed(false);
         toolbar.add_top_bar(&header);
         toolbar.add_top_bar(&banner);
+        let stream_banner = adw::Banner::new("");
+        stream_banner.set_button_label(Some("Use Auto"));
+        stream_banner.set_revealed(false);
+        toolbar.add_top_bar(&stream_banner);
         toolbar.set_content(Some(&overlay));
 
         let window = adw::ApplicationWindow::builder()
@@ -109,7 +152,26 @@ impl ViewerWindow {
         }
         window.add_action(&fullscreen_action);
 
-        Rc::new(ViewerWindow { window, toolbar, picture, card, banner, float_button, fullscreen_action })
+        let stream_action =
+            gio::SimpleAction::new_stateful("stream", Some(glib::VariantTy::STRING), &mode.as_str().to_variant());
+        window.add_action(&stream_action);
+        // Targets of the items this machine can't play; never enabled.
+        let unavailable = gio::SimpleAction::new("stream-unavailable", Some(glib::VariantTy::STRING));
+        unavailable.set_enabled(false);
+        window.add_action(&unavailable);
+
+        Rc::new(ViewerWindow {
+            window,
+            toolbar,
+            picture,
+            card,
+            banner,
+            stream_banner,
+            title: window_title,
+            stream_action,
+            float_button,
+            fullscreen_action,
+        })
     }
 
     /// Shows the status card with `text`, or hides it for `None`.
@@ -126,6 +188,38 @@ impl ViewerWindow {
     /// Shows or hides the relative-mouse banner.
     pub fn set_relative_mouse_banner(&self, on: bool) {
         self.banner.set_revealed(on);
+    }
+
+    /// Calls `f` with the mode picked in the Stream menu. The radio state doesn't change until `set_stream_state`.
+    pub fn on_stream_chosen(&self, f: impl Fn(StreamMode) + 'static) {
+        self.stream_action.connect_activate(move |_, target| {
+            if let Some(mode) = target.and_then(|t| t.str()).and_then(|s| s.parse().ok()) {
+                f(mode);
+            }
+        });
+    }
+
+    /// Selects `mode` in the Stream menu.
+    pub fn set_stream_state(&self, mode: StreamMode) {
+        self.stream_action.set_state(&mode.as_str().to_variant());
+    }
+
+    /// The subtitle under the window title (empty clears it).
+    pub fn set_subtitle(&self, text: &str) {
+        self.title.set_subtitle(text);
+    }
+
+    /// Shows the failed-stream banner with `text`, or hides it for `None`.
+    pub fn show_stream_banner(&self, text: Option<&str>) {
+        if let Some(t) = text {
+            self.stream_banner.set_title(t);
+        }
+        self.stream_banner.set_revealed(text.is_some());
+    }
+
+    /// Calls `f` when the banner's "Use Auto" button is pressed.
+    pub fn on_use_auto(&self, f: impl Fn() + 'static) {
+        self.stream_banner.connect_button_clicked(move |_| f());
     }
 
     pub fn picture(&self) -> &gtk::Picture {

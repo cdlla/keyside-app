@@ -1,6 +1,7 @@
 //! Overlay copy for each session status (spec section 6).
 
 use kvmd_client::session::SessionStatus;
+use kvmd_client::stream::{StreamKind, StreamMode};
 
 /// The text of the centred status card, or `None` when no overlay is shown.
 pub fn status_text(status: &SessionStatus, profile_name: &str) -> Option<String> {
@@ -24,13 +25,45 @@ pub fn status_text(status: &SessionStatus, profile_name: &str) -> Option<String>
     })
 }
 
+/// The window subtitle: the active stream's label (`Auto: <label>` in Auto), empty when nothing is live.
+pub fn subtitle_text(mode: StreamMode, active: Option<StreamKind>) -> String {
+    match (mode, active) {
+        (_, None) => String::new(),
+        (StreamMode::Auto, Some(kind)) => format!("Auto: {}", kind.label()),
+        (_, Some(kind)) => kind.label().to_owned(),
+    }
+}
+
+/// The banner for a fixed stream choice that doesn't work.
+pub fn banner_text(kind: StreamKind, reason: &str) -> String {
+    format!("{} isn't working: {reason}", kind.label())
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
+    use kvmd_client::stream::{StreamKind, StreamMode};
     use kvmd_client::tls::Fingerprint;
 
     use super::*;
+
+    #[test]
+    fn subtitle_text_copy() {
+        assert_eq!(subtitle_text(StreamMode::Auto, Some(StreamKind::Mjpeg)), "Auto: Legacy MJPEG");
+        assert_eq!(subtitle_text(StreamMode::Direct, Some(StreamKind::Direct)), "Direct H.264");
+        assert_eq!(subtitle_text(StreamMode::WebRtc, Some(StreamKind::WebRtc)), "WebRTC H.264");
+        assert_eq!(subtitle_text(StreamMode::Auto, None), "");
+        assert_eq!(subtitle_text(StreamMode::Direct, None), "");
+    }
+
+    #[test]
+    fn banner_text_copy() {
+        assert_eq!(
+            banner_text(StreamKind::WebRtc, "no video received"),
+            "WebRTC H.264 isn't working: no video received"
+        );
+    }
 
     #[test]
     fn overlay_copy() {

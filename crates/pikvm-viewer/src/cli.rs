@@ -1,14 +1,23 @@
 //! Command-line interface: `--profile NAME`, `--add NAME ...` or `--list`.
 
 use clap::{ArgGroup, Parser};
+use kvmd_client::stream::StreamMode;
 use kvmd_client::tls::Fingerprint;
 
 use crate::profiles::{Profile, default_port};
 
 #[derive(Debug, PartialEq)]
 pub enum Command {
-    Open { name: String, password_stdin: bool },
-    Add { profile: Profile, password_stdin: bool },
+    /// `stream` overrides the profile's stream mode for this run only.
+    Open {
+        name: String,
+        password_stdin: bool,
+        stream: Option<StreamMode>,
+    },
+    Add {
+        profile: Profile,
+        password_stdin: bool,
+    },
     List,
 }
 
@@ -43,6 +52,9 @@ struct Cli {
     /// Swap Command and Control when forwarding keys (with --add).
     #[arg(long, requires = "add")]
     swap_cmd_ctrl: bool,
+    /// Video stream: auto, direct, webrtc or mjpeg. With --add it is saved; with --profile it applies to this run only.
+    #[arg(long, value_name = "MODE", value_parser = parse_stream, conflicts_with = "list")]
+    stream: Option<StreamMode>,
     /// Read the password from stdin instead of prompting.
     #[arg(long, conflicts_with = "list")]
     password_stdin: bool,
@@ -50,6 +62,10 @@ struct Cli {
 
 fn parse_fingerprint(s: &str) -> Result<String, String> {
     Fingerprint::from_hex(s).map(|f| f.to_hex()).map_err(|e| e.to_string())
+}
+
+fn parse_stream(s: &str) -> Result<StreamMode, String> {
+    s.parse().map_err(|_| format!("unknown stream mode {s:?}; use one of: auto, direct, webrtc, mjpeg"))
 }
 
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String> {
@@ -66,6 +82,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, St
             fingerprint: cli.fingerprint,
             uses_2fa: false,
             swap_cmd_ctrl: cli.swap_cmd_ctrl,
+            stream: cli.stream.unwrap_or_default(),
         };
         return Ok(Command::Add { profile, password_stdin: cli.password_stdin });
     }
@@ -74,7 +91,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, St
         return Err("--swap-cmd-ctrl requires --add".into());
     }
     let name = cli.profile.ok_or("one of --profile, --add or --list is required")?;
-    Ok(Command::Open { name, password_stdin: cli.password_stdin })
+    Ok(Command::Open { name, password_stdin: cli.password_stdin, stream: cli.stream })
 }
 
 /// User-facing copy for an unknown profile name (spec §6).
@@ -99,7 +116,7 @@ mod tests {
     fn parses_commands() {
         assert_eq!(
             parse_args(args(&["--profile", "work"])),
-            Ok(Command::Open { name: "work".into(), password_stdin: false })
+            Ok(Command::Open { name: "work".into(), password_stdin: false, stream: None })
         );
         assert_eq!(parse_args(args(&["--list"])), Ok(Command::List));
         let fp = "AB:".repeat(31) + "AB";
@@ -125,7 +142,8 @@ mod tests {
                     user: "admin".into(),
                     fingerprint: Some("ab".repeat(32)),
                     uses_2fa: false,
-                    swap_cmd_ctrl: false
+                    swap_cmd_ctrl: false,
+                    stream: StreamMode::Auto
                 },
                 password_stdin: true
             })
@@ -142,6 +160,39 @@ mod tests {
         assert!(swap(&["--swap-cmd-ctrl"]));
         assert!(!swap(&[]));
         assert!(parse_args(args(&["--profile", "a", "--swap-cmd-ctrl"])).unwrap_err().contains("--add"));
+    }
+
+    #[test]
+    fn add_with_stream() {
+        let base = ["--add", "w", "--host", "kvm.example", "--user", "u"];
+        let stream = |extra: &[&str]| match parse_args(args(&[&base[..], extra].concat())) {
+            Ok(Command::Add { profile, .. }) => profile.stream,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(stream(&["--stream", "mjpeg"]), StreamMode::Mjpeg);
+        assert_eq!(stream(&["--stream", "webrtc"]), StreamMode::WebRtc);
+        assert_eq!(stream(&[]), StreamMode::Auto);
+    }
+
+    #[test]
+    fn profile_stream_override_not_saved() {
+        assert_eq!(
+            parse_args(args(&["--profile", "work", "--stream", "direct"])),
+            Ok(Command::Open { name: "work".into(), password_stdin: false, stream: Some(StreamMode::Direct) })
+        );
+        assert_eq!(
+            parse_args(args(&["--profile", "work"])),
+            Ok(Command::Open { name: "work".into(), password_stdin: false, stream: None })
+        );
+        assert!(parse_args(args(&["--list", "--stream", "direct"])).is_err());
+    }
+
+    #[test]
+    fn bad_stream_value_rejected() {
+        let e = parse_args(args(&["--profile", "work", "--stream", "udp"])).unwrap_err();
+        for v in ["auto", "direct", "webrtc", "mjpeg"] {
+            assert!(e.contains(v), "{e}");
+        }
     }
 
     #[test]
@@ -162,6 +213,7 @@ mod tests {
             fingerprint: None,
             uses_2fa: false,
             swap_cmd_ctrl: false,
+            stream: StreamMode::Auto,
         }];
         assert_eq!(unknown_profile_message("x", &known), "No profile named 'x'. Known profiles: a");
         assert_eq!(unknown_profile_message("x", &[]), "No profile named 'x'. Known profiles: (none)");
