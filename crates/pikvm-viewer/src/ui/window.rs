@@ -58,6 +58,8 @@ struct BarPlacement {
     timer: RefCell<Option<glib::SourceId>>,
     /// Last pointer-at-edge value fed to `reveal`, to skip repeated motion events.
     at_edge: Cell<bool>,
+    /// Last pointer-on-bar value fed to `reveal`, to skip repeated motion events over the bar.
+    on_bar: Cell<bool>,
 }
 
 /// Whether the pointer at (`x`, `y`) in a `w`×`h` area is within `EDGE_PX` of the edge a `pos` bar sits on.
@@ -140,26 +142,13 @@ impl BarPlacement {
     fn relocate(self: &Rc<Self>, f: impl FnOnce(&mut BarReveal, Instant)) {
         self.place();
         self.at_edge.set(false);
+        self.on_bar.set(false);
         self.update(|r, now| {
             r.pointer_on_bar(false, now);
             r.pointer_at_edge(false, now);
             f(r, now);
         });
-        let Some(clock) = self.overlay.frame_clock() else { return };
-        let handler: Rc<RefCell<Option<glib::SignalHandlerId>>> = Rc::default();
-        let (weak, once) = (Rc::downgrade(self), handler.clone());
-        let id = clock.connect_after_paint(move |clock| {
-            if let Some(id) = once.take() {
-                clock.disconnect(id);
-            }
-            if let Some(this) = weak.upgrade()
-                && this.bar.contains_pointer()
-            {
-                this.update(|r, now| r.pointer_on_bar(true, now));
-            }
-        });
-        handler.replace(Some(id));
-        self.overlay.queue_draw();
+        self.recheck_pointer_after_paint();
     }
 
     fn set_fullscreen(self: &Rc<Self>, on: bool) {
@@ -175,6 +164,39 @@ impl BarPlacement {
         }
         self.bar.set_position(pos);
         self.relocate(|_, _| {});
+    }
+
+    fn set_pointer_on_bar(self: &Rc<Self>, on: bool) {
+        if self.on_bar.replace(on) != on {
+            self.update(|r, now| r.pointer_on_bar(on, now));
+        }
+    }
+
+    /// When a bar popover closes, GTK may go on counting the pointer as over the bar (it was over the popover,
+    /// which belongs to the bar) with no leave to follow, so the bar would never hide: take the pointer's actual
+    /// position once the next frame is drawn.
+    fn set_menu_open(self: &Rc<Self>, open: bool) {
+        self.update(|r, now| r.menu_open(open, now));
+        if !open {
+            self.recheck_pointer_after_paint();
+        }
+    }
+
+    /// After the next frame has been laid out and drawn, feeds whether the pointer is really over the bar.
+    fn recheck_pointer_after_paint(self: &Rc<Self>) {
+        let Some(clock) = self.overlay.frame_clock() else { return };
+        let handler: Rc<RefCell<Option<glib::SignalHandlerId>>> = Rc::default();
+        let (weak, once) = (Rc::downgrade(self), handler.clone());
+        let id = clock.connect_after_paint(move |clock| {
+            if let Some(id) = once.take() {
+                clock.disconnect(id);
+            }
+            if let Some(this) = weak.upgrade() {
+                this.set_pointer_on_bar(this.bar.contains_pointer());
+            }
+        });
+        handler.replace(Some(id));
+        self.overlay.queue_draw();
     }
 
     fn set_pointer_at_edge(self: &Rc<Self>, at_edge: bool) {
@@ -324,6 +346,7 @@ impl ViewerWindow {
             reveal: RefCell::new(BarReveal::new()),
             timer: RefCell::new(None),
             at_edge: Cell::new(false),
+            on_bar: Cell::new(false),
         });
         let motion = gtk::EventControllerMotion::new();
         {
@@ -348,7 +371,7 @@ impl ViewerWindow {
             let weak = Rc::downgrade(&placement);
             placement.bar.on_pointer_on_bar(move |on| {
                 if let Some(p) = weak.upgrade() {
-                    p.update(|r, now| r.pointer_on_bar(on, now));
+                    p.set_pointer_on_bar(on);
                 }
             });
         }
@@ -356,7 +379,7 @@ impl ViewerWindow {
             let weak = Rc::downgrade(&placement);
             placement.bar.on_menu_open_changed(move |open| {
                 if let Some(p) = weak.upgrade() {
-                    p.update(|r, now| r.menu_open(open, now));
+                    p.set_menu_open(open);
                 }
             });
         }
@@ -459,11 +482,17 @@ impl ViewerWindow {
     /// Calls `f` with the side picked in System → Bar position. Nothing moves until `set_bar_position`.
     pub fn on_bar_position_chosen(&self, f: impl Fn(BarPosition) + 'static) {
         let f = Rc::new(f);
+        let window = self.window.downgrade();
         self.bar_position_action.connect_activate(move |_, target| {
             let Some(pos) = target.and_then(|t| t.str()).and_then(|s| s.parse().ok()) else { return };
             // After the popover that picked it has closed: moving the bar reparents the menu button under it.
-            let f = f.clone();
-            glib::idle_add_local_once(move || f(pos));
+            let (f, window) = (f.clone(), window.clone());
+            glib::idle_add_local_once(move || {
+                // Unless the window was closed in the meantime.
+                if window.upgrade().is_some_and(|w| w.is_realized()) {
+                    f(pos);
+                }
+            });
         });
     }
 

@@ -53,10 +53,13 @@ impl FromStr for BarPosition {
     }
 }
 
-/// An unknown position loads as the default (top) instead of failing the whole file.
+/// An unknown position, or a value that isn't a string at all, loads as the default (top) instead of failing the
+/// whole file.
 fn lenient_bar_position<'de, D: Deserializer<'de>>(d: D) -> Result<BarPosition, D::Error> {
-    let s = String::deserialize(d)?;
-    Ok(s.parse().unwrap_or_default())
+    Ok(match toml::Value::deserialize(d)? {
+        toml::Value::String(s) => s.parse().unwrap_or_default(),
+        _ => BarPosition::default(),
+    })
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -215,6 +218,10 @@ mod tests {
         assert_eq!(f.profiles[0].bar_position, BarPosition::Left);
         let f: ProfilesFile = toml::from_str(&format!("{base}bar_position = \"diagonal\"\n")).unwrap();
         assert_eq!(f.profiles[0].bar_position, BarPosition::Top);
+        for odd in ["5", "true", "[\"left\"]", "{ side = \"left\" }"] {
+            let f: ProfilesFile = toml::from_str(&format!("{base}bar_position = {odd}\n")).unwrap();
+            assert_eq!(f.profiles[0].bar_position, BarPosition::Top, "{odd}");
+        }
         let mut q = p("a");
         q.bar_position = BarPosition::Right;
         let s = toml::to_string(&ProfilesFile { profiles: vec![q] }).unwrap();

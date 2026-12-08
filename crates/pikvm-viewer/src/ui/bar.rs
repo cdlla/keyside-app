@@ -302,6 +302,12 @@ impl CommandBar {
             motion.connect_enter(move |_, _, _| emit(&callbacks, true));
         }
         {
+            // Motion too, not only enter: if GTK's crossing state went stale (it can still count the pointer as
+            // inside after a reparent or a popover closing), a real entry sends no enter, but motion still comes.
+            let callbacks = this.pointer_on_bar.clone();
+            motion.connect_motion(move |_, _, _| emit(&callbacks, true));
+        }
+        {
             let callbacks = this.pointer_on_bar.clone();
             motion.connect_leave(move |_| emit(&callbacks, false));
         }
@@ -440,7 +446,8 @@ impl CommandBar {
         self.menu_open.borrow_mut().push(Box::new(f));
     }
 
-    /// Fires true when the pointer enters the bar and false when it leaves.
+    /// Fires true when the pointer enters or moves over the bar (repeatedly, while it moves) and false when it
+    /// leaves.
     pub fn on_pointer_on_bar(&self, f: impl Fn(bool) + 'static) {
         self.pointer_on_bar.borrow_mut().push(Box::new(f));
     }
