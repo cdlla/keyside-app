@@ -267,6 +267,24 @@ async fn shutdown_flushes_queued_releases() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn reconnect_now_sends_queued_releases_first() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let (h, rec, _sink) = spawn(cfg(&ep, &pin, admin()));
+    rec.wait_for(live, secs(5)).await;
+    common::wait_until(|| f.stream_clients() == 1, secs(2)).await;
+    tokio::time::sleep(ms(50)).await;
+    // What System → Reconnect does while a macro holds keys: queue the releases, then reconnect at once.
+    for code in ["ControlLeft", "AltLeft", "KeyA"] {
+        h.send(InputEvent::Key { code, pressed: false });
+    }
+    h.reconnect_now();
+    common::wait_until(|| f.input_messages().len() >= 3, secs(2)).await;
+    let seen: Vec<String> = f.input_messages().iter().map(|m| fake_kvmd::describe_input(m)).collect();
+    assert_eq!(seen, vec!["key ControlLeft up", "key AltLeft up", "key KeyA up"]);
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn discards_input_queued_while_disconnected() {
     let addr = closed_port();
     let ep = Endpoint::new("127.0.0.1", addr.port());

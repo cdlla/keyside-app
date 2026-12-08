@@ -28,6 +28,10 @@ use crate::tls::{Endpoint, Fingerprint};
 
 /// How long shutdown waits for queued input to be flushed to the server.
 const SHUTDOWN_FLUSH: Duration = Duration::from_millis(500);
+/// How long a `reconnect_now` keeps the input connection running before tearing it down, so input queued just
+/// before it (key and button releases) still reaches the server. Always waited in full: the input channel stays
+/// open across the reconnect.
+const RECONNECT_FLUSH: Duration = Duration::from_millis(100);
 
 /// When a leg's task ends, how long `/api/ws` gets to show that the whole connection was closed. If `/api/ws`
 /// ends within it, this is a connection drop: the session reconnects and keeps the sticky leg. Otherwise the
@@ -219,7 +223,8 @@ impl SessionHandle {
         }
     }
 
-    /// Skips a pending back-off sleep, or tears down the current connection and connects again.
+    /// Skips a pending back-off sleep, or tears down the current connection and connects again. Input already
+    /// queued (key and button releases) is sent on the current connection first.
     pub fn reconnect_now(&self) {
         let _ = self.reconnect.send(());
     }
@@ -493,7 +498,10 @@ impl Supervisor {
                     let _ = tokio::time::timeout(SHUTDOWN_FLUSH, &mut input).await;
                     break End::Shutdown;
                 }
-                Some(()) = self.reconnect.recv() => break End::ReconnectNow,
+                Some(()) = self.reconnect.recv() => {
+                    let _ = tokio::time::timeout(RECONNECT_FLUSH, &mut input).await;
+                    break End::ReconnectNow;
+                }
                 Some(cmd) = self.cmds.recv() => match cmd {
                     Cmd::Keyframe => video.keyframe(),
                     Cmd::SetStream(mode) => video.set_stream(mode, &env).await,
