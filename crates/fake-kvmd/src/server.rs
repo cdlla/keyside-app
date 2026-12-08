@@ -53,6 +53,8 @@ pub struct FakeOptions {
     pub source_online: bool,
     /// Delay before the `/api/ws` upgrade is answered (a slow handshake). Default zero.
     pub ws_delay: std::time::Duration,
+    /// Whether `/streamer/stream` parts carry `Content-Length`. Default true.
+    pub mjpeg_content_length: bool,
 }
 
 impl Default for FakeOptions {
@@ -68,6 +70,7 @@ impl Default for FakeOptions {
             mouse_absolute: true,
             source_online: true,
             ws_delay: std::time::Duration::ZERO,
+            mjpeg_content_length: true,
         }
     }
 }
@@ -90,6 +93,9 @@ struct Shared {
     mouse_absolute: AtomicBool,
     source_online: AtomicBool,
     ws_delay: std::time::Duration,
+    jpegs: Vec<Vec<u8>>,
+    mjpeg_content_length: bool,
+    mjpeg_clients: AtomicUsize,
     state_tx: tokio::sync::broadcast::Sender<String>,
 }
 
@@ -310,6 +316,53 @@ async fn ws_media(State(sh): State<Arc<Shared>>, headers: HeaderMap, ws: WebSock
     })
 }
 
+/// `testdata/mjpeg/*.jpg`, sorted by name.
+fn load_jpegs() -> anyhow::Result<Vec<Vec<u8>>> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(crate::testdata("mjpeg"))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "jpg"))
+        .collect();
+    paths.sort();
+    anyhow::ensure!(!paths.is_empty(), "no testdata/mjpeg/*.jpg");
+    Ok(paths.iter().map(std::fs::read).collect::<Result<_, _>>()?)
+}
+
+struct MjpegGuard(Arc<Shared>);
+
+impl Drop for MjpegGuard {
+    fn drop(&mut self) {
+        self.0.mjpeg_clients.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+const MJPEG_BOUNDARY: &str = "boundarydonotcross";
+
+async fn mjpeg_stream(State(sh): State<Arc<Shared>>, headers: HeaderMap) -> Response {
+    if sh.auth.is_some() && !sh.cookie_valid(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    sh.mjpeg_clients.fetch_add(1, Ordering::SeqCst);
+    let guard = MjpegGuard(sh.clone());
+    let mut tick = tokio::time::interval(Duration::from_millis(1000 / u64::from(sh.fps)));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The guard lives in the stream state, so dropping the response body releases it.
+    let stream = futures_util::stream::unfold((guard, tick, 0usize), |(guard, mut tick, n)| async move {
+        tick.tick().await;
+        let sh = &guard.0;
+        let jpeg = &sh.jpegs[n % sh.jpegs.len()];
+        let mut part = format!("--{MJPEG_BOUNDARY}\r\nContent-Type: image/jpeg\r\n").into_bytes();
+        if sh.mjpeg_content_length {
+            part.extend_from_slice(format!("Content-Length: {}\r\n", jpeg.len()).as_bytes());
+        }
+        part.extend_from_slice(format!("X-Timestamp: {n}.0\r\n\r\n").as_bytes());
+        part.extend_from_slice(jpeg);
+        part.extend_from_slice(b"\r\n");
+        Some((Ok::<_, std::convert::Infallible>(Bytes::from(part)), (guard, tick, n + 1)))
+    });
+    let ct = format!("multipart/x-mixed-replace;boundary={MJPEG_BOUNDARY}");
+    ([(header::CONTENT_TYPE, ct)], axum::body::Body::from_stream(stream)).into_response()
+}
+
 pub struct FakeKvmd {
     addr: SocketAddr,
     fingerprint: [u8; 32],
@@ -376,6 +429,9 @@ impl FakeKvmd {
             mouse_absolute: AtomicBool::new(opts.mouse_absolute),
             source_online: AtomicBool::new(opts.source_online),
             ws_delay: opts.ws_delay,
+            jpegs: load_jpegs()?,
+            mjpeg_content_length: opts.mjpeg_content_length,
+            mjpeg_clients: AtomicUsize::new(0),
             state_tx: tokio::sync::broadcast::channel(16).0,
         });
         let app = Router::new()
@@ -383,6 +439,7 @@ impl FakeKvmd {
             .route("/api/auth/login", post(login))
             .route("/api/ws", get(ws_events))
             .route("/api/media/ws", get(ws_media))
+            .route("/streamer/stream", get(mjpeg_stream))
             .with_state(shared.clone());
         let handle = Handle::new();
         let listen = opts.listen.unwrap_or_else(|| ([127, 0, 0, 1], 0).into());
@@ -416,6 +473,11 @@ impl FakeKvmd {
     /// Raw query string of every `/api/ws` connection so far.
     pub fn ws_queries(&self) -> Vec<String> {
         self.shared.ws_queries.lock().unwrap().clone()
+    }
+
+    /// Number of `/streamer/stream` responses currently open.
+    pub fn mjpeg_clients(&self) -> usize {
+        self.shared.mjpeg_clients.load(Ordering::SeqCst)
     }
 
     /// Number of keyframe requests (`[1]`) received on `/api/media/ws`.

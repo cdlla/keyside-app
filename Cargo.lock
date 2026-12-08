@@ -827,6 +827,7 @@ dependencies = [
  "bytes",
  "clap",
  "form_urlencoded",
+ "futures-util",
  "rcgen",
  "rustls",
  "sha2 0.10.9",

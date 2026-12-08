@@ -84,6 +84,38 @@ pub async fn https_request(
     timeout(EXCHANGE_TIMEOUT, exchange).await.map_err(|_| Error::Unreachable("timed out".into()))?
 }
 
+/// GET on a fresh connection whose body is returned unread and unlimited, for long-lived streams.
+/// Only the response headers are read under `EXCHANGE_TIMEOUT`. The connection closes when the body is dropped.
+pub async fn https_stream(
+    ep: &Endpoint,
+    pin: &Fingerprint,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> Result<(u16, header::HeaderMap, hyper::body::Incoming), Error> {
+    let tls = connect_pinned(ep, pin).await?;
+    let exchange = async {
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .map_err(|e| Error::Unreachable(e.to_string()))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut req = hyper::Request::builder()
+            .method(Method::GET)
+            .uri(path)
+            .header(header::HOST, ep.authority())
+            .header(header::CONNECTION, "close");
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let req = req.body(Full::new(Bytes::new())).map_err(proto)?;
+        let resp = sender.send_request(req).await.map_err(|e| Error::Unreachable(e.to_string()))?;
+        let (parts, body) = resp.into_parts();
+        Ok((parts.status.as_u16(), parts.headers, body))
+    };
+    timeout(EXCHANGE_TIMEOUT, exchange).await.map_err(|_| Error::Unreachable("timed out".into()))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

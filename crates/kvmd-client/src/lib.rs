@@ -6,6 +6,7 @@ pub mod hid;
 pub mod http;
 pub mod input;
 pub mod media;
+pub mod mjpeg;
 pub mod proto;
 pub mod session;
 pub mod stream;
