@@ -30,6 +30,11 @@ impl PressedTracker {
         }
     }
 
+    /// Whether the key is currently held.
+    pub fn is_held(&self, code: &'static str) -> bool {
+        self.keys.contains(&code)
+    }
+
     /// Returns the event to send, or `None` for auto-repeat presses and unmatched releases.
     pub fn button(&mut self, b: MouseButton, pressed: bool) -> Option<InputEvent> {
         let held = self.buttons.iter().position(|x| *x == b);
@@ -94,6 +99,7 @@ mod tests {
         assert_eq!(t.key("KeyA", false), Some(InputEvent::Key { code: "KeyA", pressed: false }));
         assert_eq!(t.key("KeyA", false), None);
     }
+
     #[test]
     fn clear_forgets_without_events() {
         let mut t = PressedTracker::new();
@@ -136,6 +142,16 @@ mod tests {
         assert_eq!(t.release_all(), vec![]);
     }
     #[test]
+    fn is_held_reports_state() {
+        let mut t = PressedTracker::new();
+        assert!(!t.is_held("KeyA"));
+        t.key("KeyA", true);
+        assert!(t.is_held("KeyA"));
+        t.key("KeyA", false);
+        assert!(!t.is_held("KeyA"));
+    }
+
+    #[test]
     fn release_non_modifier_keys_keeps_modifiers() {
         let mut t = PressedTracker::new();
         t.key("ShiftLeft", true);
@@ -144,7 +160,7 @@ mod tests {
         t.key("KeyB", true);
         assert_eq!(
             t.release_non_modifier_keys(),
-            vec![InputEvent::Key { code: "KeyB", pressed: false }, InputEvent::Key { code: "KeyA", pressed: false },]
+            vec![InputEvent::Key { code: "KeyB", pressed: false }, InputEvent::Key { code: "KeyA", pressed: false }]
         );
         assert_eq!(
             t.release_all(),

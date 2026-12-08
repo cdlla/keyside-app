@@ -141,7 +141,7 @@ mod tests {
         };
         assert!(swap(&["--swap-cmd-ctrl"]));
         assert!(!swap(&[]));
-        assert!(parse_args(args(&["--profile", "a", "--swap-cmd-ctrl"])).is_err());
+        assert!(parse_args(args(&["--profile", "a", "--swap-cmd-ctrl"])).unwrap_err().contains("--add"));
     }
 
     #[test]

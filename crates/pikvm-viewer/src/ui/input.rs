@@ -14,9 +14,6 @@ use kvmd_client::hid::tracker::PressedTracker;
 use crate::ui::viewer::Viewer;
 use crate::ui::window::ViewerWindow;
 
-/// macOS hardware keycode (kVK_CapsLock).
-const MAC_CAPS_LOCK: u32 = 0x39;
-
 /// Pointer events are sent unless the PiKVM reports a relative-only mouse.
 pub fn pointer_enabled(viewer: &Viewer) -> bool {
     viewer.hid().is_none_or(|h| h.mouse_absolute)
@@ -54,15 +51,11 @@ fn attach_keyboard(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<Ref
     let handle = {
         let (viewer, window, tracker) = (viewer.clone(), win.window().clone(), tracker.clone());
         move |keycode: u32, pressed: bool| -> glib::Propagation {
-            // Releases are always forwarded so a key held when a dialog opens cannot stick. A macOS Caps Lock
-            // event (press or release) is a separate physical tap, so it counts as a press here.
+            // While a dialog is visible the mapper drops presses but still releases held keys, and the key
+            // event is left to the dialog.
             let dialog = window.visible_dialog().is_some();
-            let caps_tap = platform == KeyPlatform::Mac && keycode == MAC_CAPS_LOCK;
-            if dialog && (pressed || caps_tap) {
-                return glib::Propagation::Proceed;
-            }
             let mapper = KeyMapper { platform, swap_cmd_ctrl: viewer.profile.borrow().swap_cmd_ctrl };
-            let Some(events) = mapper.handle(&mut tracker.borrow_mut(), keycode, pressed) else {
+            let Some(events) = mapper.handle(&mut tracker.borrow_mut(), keycode, pressed, !dialog) else {
                 return glib::Propagation::Proceed;
             };
             for ev in events {

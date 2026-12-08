@@ -256,6 +256,10 @@ impl Viewer {
     }
 
     fn shutdown(&self) {
+        // Release held keys on the live session first; its shutdown flushes queued input before closing.
+        for ev in self.tracker.borrow_mut().release_all() {
+            self.send(ev);
+        }
         self.stop_session();
         if let Some(p) = &self.pipeline {
             p.stop();
