@@ -1,6 +1,6 @@
 //! The swappable video leg of a session: one leg at a time, its timers and the Auto policy.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -10,7 +10,7 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
 
-use super::{OnEvent, SessionEvent, backoff_delay};
+use super::{LegId, OnEvent, SessionEvent, backoff_delay};
 use crate::Error;
 use crate::auth::AuthToken;
 use crate::janus::{WebRtcCtl, WebRtcEvent, run_webrtc};
@@ -25,7 +25,8 @@ const WEBRTC_STOP: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct FrameFlag {
-    seen: AtomicBool,
+    /// Id of the leg of the latest unconsumed report; 0 when there is none (leg ids start at 1).
+    seen: AtomicU64,
     notify: Notify,
 }
 
@@ -36,9 +37,11 @@ struct FrameFlag {
 pub struct FrameReporter(Arc<FrameFlag>);
 
 impl FrameReporter {
-    pub fn seen(&self) {
+    /// A frame of `leg` (from its `StreamStarting`) was shown. Reports for a leg that is no longer current
+    /// are ignored by the session.
+    pub fn seen(&self, leg: LegId) {
         let flag = &self.0;
-        if !flag.seen.load(Ordering::Relaxed) && !flag.seen.swap(true, Ordering::AcqRel) {
+        if flag.seen.load(Ordering::Relaxed) != leg.0 && flag.seen.swap(leg.0, Ordering::AcqRel) != leg.0 {
             flag.notify.notify_one();
         }
     }
@@ -53,18 +56,15 @@ impl Frames {
         FrameReporter(self.0.clone())
     }
 
-    /// Resolves once a frame has been reported since the last call (or `clear`).
-    pub async fn wait(&self) {
+    /// Resolves with the leg of a frame reported since the last call.
+    pub async fn wait(&self) -> LegId {
         loop {
-            if self.0.seen.swap(false, Ordering::AcqRel) {
-                return;
+            let id = self.0.seen.swap(0, Ordering::AcqRel);
+            if id != 0 {
+                return LegId(id);
             }
             self.0.notify.notified().await;
         }
-    }
-
-    fn clear(&self) {
-        self.0.seen.store(false, Ordering::Release);
     }
 }
 
@@ -101,6 +101,7 @@ enum LegCtl {
 
 /// One running leg: a spawned task plus its timers.
 struct Leg {
+    id: LegId,
     kind: StreamKind,
     ctl: LegCtl,
     task: JoinHandle<Result<(), Error>>,
@@ -113,7 +114,7 @@ struct Leg {
 }
 
 impl Leg {
-    fn spawn(kind: StreamKind, env: &LegEnv, sink: &SharedSink, emit: &OnEvent) -> Leg {
+    fn spawn(id: LegId, kind: StreamKind, env: &LegEnv, sink: &SharedSink, emit: &OnEvent) -> Leg {
         let (ep, pin, token, timing, audio) = (env.ep.clone(), env.pin, env.token.clone(), env.timing, env.audio);
         let events_on = Arc::new(AtomicBool::new(true));
         let mut sink = sink.clone();
@@ -141,10 +142,10 @@ impl Leg {
                         match ev {
                             WebRtcEvent::Offer { sdp, stun, audio_available } => {
                                 tracing::debug!("webrtc offer (audio {audio_available}): {sdp}");
-                                emit(SessionEvent::WebRtcOffer { sdp, stun });
+                                emit(SessionEvent::WebRtcOffer { leg: id, sdp, stun });
                             }
                             WebRtcEvent::Candidate { mline, candidate } => {
-                                emit(SessionEvent::WebRtcCandidate { mline, candidate });
+                                emit(SessionEvent::WebRtcCandidate { leg: id, mline, candidate });
                             }
                             WebRtcEvent::Started => tracing::debug!("webrtc started"),
                         }
@@ -155,7 +156,7 @@ impl Leg {
             }
         };
         let now = Instant::now();
-        Leg { kind, ctl, task, events_on, started: now, live: false, last_frame: now, nudged: false }
+        Leg { id, kind, ctl, task, events_on, started: now, live: false, last_frame: now, nudged: false }
     }
 
     fn keyframe(&self) {
@@ -218,15 +219,16 @@ pub(super) struct Video {
     retry: Option<(Instant, StreamKind)>,
     /// Consecutive failed attempts, for the back-off.
     failures: u32,
-    frames: Frames,
+    /// The id of the last leg started.
+    last_id: u64,
     sink: SharedSink,
     emit: OnEvent,
     timing: Timing,
 }
 
 impl Video {
-    pub fn new(policy: StreamPolicy, frames: Frames, sink: SharedSink, emit: OnEvent, timing: Timing) -> Self {
-        Video { policy, leg: None, retry: None, failures: 0, frames, sink, emit, timing }
+    pub fn new(policy: StreamPolicy, sink: SharedSink, emit: OnEvent, timing: Timing) -> Self {
+        Video { policy, leg: None, retry: None, failures: 0, last_id: 0, sink, emit, timing }
     }
 
     /// Changes the mode while no connection runs; it takes effect on the next connection.
@@ -263,9 +265,10 @@ impl Video {
     }
 
     fn start(&mut self, kind: StreamKind, env: &LegEnv) {
-        (self.emit)(SessionEvent::StreamStarting(kind));
-        self.frames.clear();
-        self.leg = Some(Leg::spawn(kind, env, &self.sink, &self.emit));
+        self.last_id += 1;
+        let id = LegId(self.last_id);
+        (self.emit)(SessionEvent::StreamStarting { kind, leg: id });
+        self.leg = Some(Leg::spawn(id, kind, env, &self.sink, &self.emit));
     }
 
     /// Stops the running leg and cancels a pending retry.
@@ -285,9 +288,9 @@ impl Video {
         (kind, r.unwrap_or_else(|e| Err(Error::Unreachable(e.to_string()))))
     }
 
-    /// A frame was reported. Returns true when this made the leg live.
-    pub fn on_frame(&mut self) -> bool {
-        let Some(leg) = &mut self.leg else { return false };
+    /// A frame of leg `id` was reported. Returns true when this made the current leg live.
+    pub fn on_frame(&mut self, id: LegId) -> bool {
+        let Some(leg) = self.leg.as_mut().filter(|l| l.id == id) else { return false };
         leg.last_frame = Instant::now();
         leg.nudged = false;
         if leg.live {
@@ -356,15 +359,17 @@ impl Video {
         }
     }
 
-    pub fn webrtc(&self, msg: WebRtcCtl) {
-        if let Some(Leg { ctl: LegCtl::WebRtc(tx), .. }) = &self.leg {
+    /// Forwards `msg` to the WebRTC leg `id`; dropped when `id` isn't the current leg.
+    pub fn webrtc(&self, id: LegId, msg: WebRtcCtl) {
+        if let Some(Leg { ctl: LegCtl::WebRtc(tx), .. }) = self.leg.as_ref().filter(|l| l.id == id) {
             let _ = tx.send(msg);
         }
     }
 
     /// The viewer's `webrtcbin` gave up (ICE/DTLS).
-    pub async fn webrtc_failed(&mut self, reason: String, env: &LegEnv) {
-        if self.leg.as_ref().is_some_and(|l| l.kind == StreamKind::WebRtc) {
+    /// Ignored unless `id` is the current leg and it is WebRTC.
+    pub async fn webrtc_failed(&mut self, id: LegId, reason: String, env: &LegEnv) {
+        if self.leg.as_ref().is_some_and(|l| l.id == id && l.kind == StreamKind::WebRtc) {
             self.fail(StreamKind::WebRtc, reason, env).await;
         }
     }

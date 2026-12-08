@@ -58,13 +58,14 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use kvmd_client::media::FrameSink;
-use kvmd_client::session::{FrameReporter, SessionHandle};
+use kvmd_client::session::{FrameReporter, LegId, SessionHandle};
 use kvmd_client::stream::FrameKind;
 
-/// A frame sink that reports every frame to the session's `FrameReporter`, standing in for the
-/// viewer's video-sink pad probe. Fill it with [`ReportingSink::attach`] once the session is spawned.
+/// A frame sink that reports every frame to the session's `FrameReporter`, tagged with the current leg,
+/// standing in for the viewer's video-sink pad probe. Fill it with [`ReportingSink::attach`] once the session
+/// is spawned, and tell it each new leg with [`ReportingSink::set_leg`] (from `StreamStarting`).
 #[derive(Clone, Default)]
-pub struct ReportingSink(Arc<Mutex<Option<FrameReporter>>>);
+pub struct ReportingSink(Arc<Mutex<(Option<FrameReporter>, Option<LegId>)>>);
 
 impl ReportingSink {
     pub fn boxed(&self) -> Box<dyn FrameSink> {
@@ -72,13 +73,25 @@ impl ReportingSink {
     }
 
     pub fn attach(&self, h: &SessionHandle) {
-        *self.0.lock().unwrap() = Some(h.frame_reporter());
+        self.0.lock().unwrap().0 = Some(h.frame_reporter());
     }
 
-    /// Reports a frame by hand (a WebRTC frame in tests, where the fake sends no media).
+    pub fn set_leg(&self, leg: LegId) {
+        self.0.lock().unwrap().1 = Some(leg);
+    }
+
+    /// Reports a frame of the current leg by hand (a WebRTC frame in tests, where the fake sends no media).
     pub fn seen(&self) {
-        if let Some(r) = self.0.lock().unwrap().as_ref() {
-            r.seen();
+        let g = self.0.lock().unwrap();
+        if let (Some(r), Some(leg)) = (&g.0, g.1) {
+            r.seen(leg);
+        }
+    }
+
+    /// Reports a frame of `leg`, current or not.
+    pub fn seen_leg(&self, leg: LegId) {
+        if let Some(r) = &self.0.lock().unwrap().0 {
+            r.seen(leg);
         }
     }
 }

@@ -2,7 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use adw::prelude::*;
 use gtk::gdk;
@@ -233,11 +233,16 @@ impl Viewer {
         };
         let tx = self.tx.clone();
         let reporter = Arc::new(OnceLock::new());
+        let leg = Arc::new(Mutex::new(None));
         let handle = spawn_session(
             &self.rt,
             cfg,
-            Box::new(ReportingPusher::new(pipeline.frame_pusher(), reporter.clone())),
+            Box::new(ReportingPusher::new(pipeline.frame_pusher(), reporter.clone(), leg.clone())),
             Box::new(move |ev| {
+                // Set before the leg starts, so its first frame is already tagged with it.
+                if let SessionEvent::StreamStarting { leg: id, .. } = ev {
+                    *leg.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(id);
+                }
                 let _ = tx.send_blocking(UiMsg::Session(generation, ev));
             }),
         );

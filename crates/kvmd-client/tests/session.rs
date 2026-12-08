@@ -7,7 +7,9 @@ use common::{ReportingSink, admin, ms, secs, wait_until};
 use fake_kvmd::{FakeKvmd, FakeOptions};
 use kvmd_client::auth::{Credentials, Password};
 use kvmd_client::hid::event::InputEvent;
-use kvmd_client::session::{SessionConfig, SessionEvent, SessionHandle, SessionStatus, backoff_delay, spawn_session};
+use kvmd_client::session::{
+    LegId, SessionConfig, SessionEvent, SessionHandle, SessionStatus, backoff_delay, spawn_session,
+};
 use kvmd_client::stream::{LocalSupport, StreamKind, StreamMode};
 use kvmd_client::timing::Timing;
 use kvmd_client::tls::{Endpoint, Fingerprint};
@@ -65,13 +67,35 @@ fn cfg(ep: &Endpoint, pin: &Fingerprint, creds: Credentials) -> SessionConfig {
 fn spawn(config: SessionConfig) -> (SessionHandle, Recorder, ReportingSink) {
     let rec = Recorder::new();
     let sink = ReportingSink::default();
-    let h = spawn_session(&Handle::current(), config, sink.boxed(), rec.callback());
+    let (record, tag) = (rec.callback(), sink.clone());
+    let on_event = Box::new(move |e: SessionEvent| {
+        if let SessionEvent::StreamStarting { leg, .. } = e {
+            tag.set_leg(leg);
+        }
+        record(e);
+    });
+    let h = spawn_session(&Handle::current(), config, sink.boxed(), on_event);
     sink.attach(&h);
     (h, rec, sink)
 }
 
 fn starting(kind: StreamKind) -> impl Fn(&SessionEvent) -> bool {
-    move |e| *e == SessionEvent::StreamStarting(kind)
+    move |e| matches!(e, SessionEvent::StreamStarting { kind: k, .. } if *k == kind)
+}
+
+/// Ids of the legs of `kind` started so far, in order.
+fn legs(rec: &Recorder, kind: StreamKind) -> Vec<LegId> {
+    let seen = rec.0.lock().unwrap();
+    seen.iter()
+        .filter_map(|e| match e {
+            SessionEvent::StreamStarting { kind: k, leg } if *k == kind => Some(*leg),
+            _ => None,
+        })
+        .collect()
+}
+
+fn offer_for(leg: LegId) -> impl Fn(&SessionEvent) -> bool {
+    move |e| matches!(e, SessionEvent::WebRtcOffer { leg: l, .. } if *l == leg)
 }
 
 fn active(kind: StreamKind) -> impl Fn(&SessionEvent) -> bool {
@@ -310,8 +334,10 @@ async fn auto_falls_to_webrtc_when_no_h264_media() {
     .await;
     rec.wait_for(starting(StreamKind::WebRtc), secs(2)).await;
     rec.wait_for(offer, secs(5)).await;
-    assert!(rec.count(|e| matches!(e, SessionEvent::WebRtcOffer { sdp, stun: Some(_) } if sdp.contains("H264"))) == 1);
-    h.webrtc_answer("v=0\r\nanswer".into());
+    assert!(
+        rec.count(|e| matches!(e, SessionEvent::WebRtcOffer { sdp, stun: Some(_), .. } if sdp.contains("H264"))) == 1
+    );
+    h.webrtc_answer(legs(&rec, StreamKind::WebRtc)[0], "v=0\r\nanswer".into());
     rec.wait_for(|e| matches!(e, SessionEvent::WebRtcCandidate { mline: 0, .. }), secs(5)).await;
     sink.seen();
     rec.wait_for(active(StreamKind::WebRtc), secs(2)).await;
@@ -348,7 +374,9 @@ async fn fixed_direct_banner_after_two_failures() {
     assert_eq!(fails.len(), 2, "{seen:#?}");
     assert!(failure(false)(fails[0]));
     assert_eq!(
-        seen.iter().filter(|e| matches!(e, SessionEvent::StreamStarting(k) if *k != StreamKind::Direct)).count(),
+        seen.iter()
+            .filter(|e| matches!(e, SessionEvent::StreamStarting { kind, .. } if *kind != StreamKind::Direct))
+            .count(),
         0
     );
 }
@@ -359,7 +387,7 @@ async fn webrtc_no_frames_fails_after_timeout() {
     let (h, rec, _sink) = spawn(with_mode(&ep, &pin, StreamMode::WebRtc));
     let started = std::time::Instant::now();
     rec.wait_for(offer, secs(5)).await;
-    h.webrtc_answer("v=0\r\nanswer".into());
+    h.webrtc_answer(legs(&rec, StreamKind::WebRtc)[0], "v=0\r\nanswer".into());
     rec.wait_for(failed, secs(5)).await;
     // webrtc_first_frame_timeout is 1 s in `fast()`.
     assert!(started.elapsed() >= ms(900), "failed too early: {:?}", started.elapsed());
@@ -457,4 +485,76 @@ async fn reconnect_keeps_sticky_leg() {
     assert_eq!(rec.count(starting(StreamKind::Direct)), 1);
     assert_eq!(f.login_attempts(), 1);
     wait_until(|| f.mjpeg_clients() == 1, secs(2)).await;
+}
+
+fn start_requests(f: &FakeKvmd) -> usize {
+    f.janus_requests().iter().filter(|r| r["body"]["request"] == "start").count()
+}
+
+/// Fixed WebRTC: the first leg times out (1 s in `fast()`) and the retry starts as a second leg.
+async fn webrtc_retry(ep: &Endpoint, pin: &Fingerprint) -> (SessionHandle, Recorder, LegId, LegId) {
+    let (h, rec, _sink) = spawn(with_mode(ep, pin, StreamMode::WebRtc));
+    rec.wait_for(failed, secs(5)).await;
+    rec.wait_for_count(starting(StreamKind::WebRtc), 2, secs(2)).await;
+    let ids = legs(&rec, StreamKind::WebRtc);
+    assert_ne!(ids[0], ids[1]);
+    rec.wait_for(offer_for(ids[1]), secs(5)).await;
+    (h, rec, ids[0], ids[1])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_webrtc_failed_is_ignored() {
+    let (_f, ep, pin) = common::start(Default::default()).await;
+    let (h, rec, old, new) = webrtc_retry(&ep, &pin).await;
+    h.webrtc_failed(old, "WebRTC couldn't connect (network)".into());
+    tokio::time::sleep(ms(300)).await;
+    assert_eq!(rec.count(failed), 1);
+    // The current leg's report does count, and it is the second failure in a row.
+    h.webrtc_failed(new, "WebRTC couldn't connect (network)".into());
+    rec.wait_for(
+        |e| {
+            *e == SessionEvent::StreamFailed {
+                kind: StreamKind::WebRtc,
+                reason: "WebRTC couldn't connect (network)".into(),
+                offer_auto: true,
+            }
+        },
+        ms(300),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_answer_is_ignored() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let (h, _rec, old, new) = webrtc_retry(&ep, &pin).await;
+    h.webrtc_answer(old, "v=0\r\nstale".into());
+    tokio::time::sleep(ms(300)).await;
+    assert_eq!(start_requests(&f), 0);
+    h.webrtc_answer(new, "v=0\r\nanswer".into());
+    wait_until(|| start_requests(&f) == 1, secs(2)).await;
+    let starts: Vec<_> = f.janus_requests().into_iter().filter(|r| r["body"]["request"] == "start").collect();
+    assert_eq!(starts[0]["jsep"]["sdp"], "v=0\r\nanswer");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_frame_report_is_ignored() {
+    let (_f, ep, pin) = common::start(Default::default()).await;
+    let (h, rec, sink) = spawn(cfg(&ep, &pin, admin()));
+    rec.wait_for(active(StreamKind::Direct), secs(5)).await;
+    let direct = legs(&rec, StreamKind::Direct)[0];
+    h.set_stream(StreamMode::WebRtc);
+    rec.wait_for(starting(StreamKind::WebRtc), secs(2)).await;
+    let started = std::time::Instant::now();
+    // Late frames of the old branch keep arriving while the WebRTC leg waits for its first frame.
+    while started.elapsed() < ms(800) {
+        sink.seen_leg(direct);
+        tokio::time::sleep(ms(20)).await;
+    }
+    assert_eq!(rec.count(active(StreamKind::WebRtc)), 0);
+    rec.wait_for(
+        |e| matches!(e, SessionEvent::StreamFailed { kind: StreamKind::WebRtc, reason, .. } if reason == "WebRTC couldn't connect (network)"),
+        secs(2),
+    )
+    .await;
 }

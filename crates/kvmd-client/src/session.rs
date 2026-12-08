@@ -27,8 +27,10 @@ use crate::tls::{Endpoint, Fingerprint};
 /// How long shutdown waits for queued input to be flushed to the server.
 const SHUTDOWN_FLUSH: Duration = Duration::from_millis(500);
 
-/// When a leg dies, how long `/api/ws` gets to show that the whole connection went (a drop), before the
-/// end counts as a failure of the leg alone.
+/// When a leg's task ends, how long `/api/ws` gets to show that the whole connection went. If `/api/ws` ends
+/// within it, this is a connection drop: the session reconnects and keeps the sticky leg. Otherwise the leg
+/// alone failed and the policy picks the next one (after applying queued `/api/ws` events). While it runs only
+/// `/api/ws` is polled, so commands, frame reports and shutdown wait up to this long.
 const LEG_FAIL_GRACE: Duration = Duration::from_millis(250);
 
 /// Back-off before reconnect `attempt` (1-based): unit × 1, 2, 4, 8, 15, then 15 repeating.
@@ -77,8 +79,11 @@ pub enum SessionEvent {
     Status(SessionStatus),
     Hid(HidState),
     LoginSucceeded,
-    /// A leg of this kind is about to start; build its video branch now.
-    StreamStarting(StreamKind),
+    /// A leg of this kind is about to start; build its video branch now and tag its frame reports with `leg`.
+    StreamStarting {
+        kind: StreamKind,
+        leg: LegId,
+    },
     /// The leg delivered its first frame.
     StreamActive(StreamKind),
     /// An attempt failed. `offer_auto` asks for the fixed-choice banner.
@@ -89,15 +94,21 @@ pub enum SessionEvent {
     },
     /// The device's WebRTC offer; answer with `SessionHandle::webrtc_answer`.
     WebRtcOffer {
+        leg: LegId,
         sdp: String,
         stun: Option<String>,
     },
     /// A remote ICE candidate.
     WebRtcCandidate {
+        leg: LegId,
         mline: u32,
         candidate: String,
     },
 }
+
+/// Identifies one started leg. Commands and frame reports carrying a leg that is no longer current are ignored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LegId(u64);
 
 type OnEvent = Arc<dyn Fn(SessionEvent) + Send + Sync>;
 
@@ -105,8 +116,8 @@ type OnEvent = Arc<dyn Fn(SessionEvent) + Send + Sync>;
 enum Cmd {
     Keyframe,
     SetStream(StreamMode),
-    WebRtc(WebRtcCtl),
-    WebRtcFailed(String),
+    WebRtc(LegId, WebRtcCtl),
+    WebRtcFailed(LegId, String),
 }
 
 pub struct SessionHandle {
@@ -139,22 +150,23 @@ impl SessionHandle {
         self.frames.clone()
     }
 
-    /// The local SDP answer to the last `WebRtcOffer`.
-    pub fn webrtc_answer(&self, sdp: String) {
-        let _ = self.cmds.send(Cmd::WebRtc(WebRtcCtl::Answer(sdp)));
+    /// The local SDP answer to leg `leg`'s `WebRtcOffer`. The `webrtc_*` calls are ignored unless `leg` is the
+    /// current leg.
+    pub fn webrtc_answer(&self, leg: LegId, sdp: String) {
+        let _ = self.cmds.send(Cmd::WebRtc(leg, WebRtcCtl::Answer(sdp)));
     }
 
-    pub fn webrtc_candidate(&self, mline: u32, candidate: String) {
-        let _ = self.cmds.send(Cmd::WebRtc(WebRtcCtl::Candidate { mline, candidate }));
+    pub fn webrtc_candidate(&self, leg: LegId, mline: u32, candidate: String) {
+        let _ = self.cmds.send(Cmd::WebRtc(leg, WebRtcCtl::Candidate { mline, candidate }));
     }
 
-    pub fn webrtc_candidates_done(&self) {
-        let _ = self.cmds.send(Cmd::WebRtc(WebRtcCtl::CandidatesDone));
+    pub fn webrtc_candidates_done(&self, leg: LegId) {
+        let _ = self.cmds.send(Cmd::WebRtc(leg, WebRtcCtl::CandidatesDone));
     }
 
-    /// The local WebRTC peer gave up (ICE/DTLS failure); the leg fails with `reason`.
-    pub fn webrtc_failed(&self, reason: String) {
-        let _ = self.cmds.send(Cmd::WebRtcFailed(reason));
+    /// The local WebRTC peer of `leg` gave up (ICE/DTLS failure); that leg fails with `reason`.
+    pub fn webrtc_failed(&self, leg: LegId, reason: String) {
+        let _ = self.cmds.send(Cmd::WebRtcFailed(leg, reason));
     }
 
     /// Skips a pending back-off sleep, or tears down the current connection and connects again.
@@ -187,7 +199,7 @@ pub fn spawn_session(
     let frames = Frames::default();
     let reporter = frames.reporter();
     let policy = StreamPolicy::new(cfg.stream, cfg.local);
-    let video = Video::new(policy, frames.clone(), SharedSink::new(sink), on_event.clone(), cfg.timing);
+    let video = Video::new(policy, SharedSink::new(sink), on_event.clone(), cfg.timing);
     let sup = Supervisor {
         cfg,
         emit: on_event.clone(),
@@ -287,7 +299,8 @@ impl Supervisor {
         (self.emit)(SessionEvent::Status(s));
     }
 
-    /// Applies commands queued while no connection runs: only a stream change matters then.
+    /// Applies commands queued while no connection runs: only a stream change matters then. Keyframe and WebRTC
+    /// commands are dropped on purpose: they belong to a leg that no longer exists.
     fn absorb_commands(&mut self) {
         while let Ok(cmd) = self.cmds.try_recv() {
             if let Cmd::SetStream(mode) = cmd {
@@ -394,11 +407,11 @@ impl Supervisor {
                 Some(cmd) = self.cmds.recv() => match cmd {
                     Cmd::Keyframe => video.keyframe(),
                     Cmd::SetStream(mode) => video.set_stream(mode, &env).await,
-                    Cmd::WebRtc(msg) => video.webrtc(msg),
-                    Cmd::WebRtcFailed(reason) => video.webrtc_failed(reason, &env).await,
+                    Cmd::WebRtc(leg, msg) => video.webrtc(leg, msg),
+                    Cmd::WebRtcFailed(leg, reason) => video.webrtc_failed(leg, reason, &env).await,
                 },
-                () = frames.wait() => {
-                    if video.on_frame() {
+                leg = frames.wait() => {
+                    if video.on_frame(leg) {
                         live_since.get_or_insert_with(Instant::now);
                     }
                 }
