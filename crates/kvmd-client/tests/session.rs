@@ -558,3 +558,30 @@ async fn stale_frame_report_is_ignored() {
     )
     .await;
 }
+
+/// Logs `begin_leg` calls and frames in the order the session makes them.
+struct LegLog(Arc<Mutex<Vec<String>>>);
+
+impl kvmd_client::media::FrameSink for LegLog {
+    fn begin_leg(&mut self, kind: StreamKind, leg: LegId) {
+        self.0.lock().unwrap().push(format!("begin {kind:?} {leg:?}"));
+    }
+
+    fn frame(&mut self, _kind: kvmd_client::stream::FrameKind, _data: bytes::Bytes) {
+        self.0.lock().unwrap().push("frame".into());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sink_is_told_each_leg_before_its_first_frame() {
+    let (_f, ep, pin) = common::start(Default::default()).await;
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let rec = Recorder::new();
+    let h = spawn_session(&Handle::current(), cfg(&ep, &pin, admin()), Box::new(LegLog(log.clone())), rec.callback());
+    rec.wait_for(starting(StreamKind::Direct), secs(5)).await;
+    let leg = legs(&rec, StreamKind::Direct)[0];
+    wait_until(|| log.lock().unwrap().iter().any(|l| l == "frame"), secs(5)).await;
+    let log = log.lock().unwrap().clone();
+    assert_eq!(log[0], format!("begin Direct {leg:?}"), "{log:?}");
+    h.shutdown().await;
+}

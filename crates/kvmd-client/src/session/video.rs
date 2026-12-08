@@ -79,6 +79,10 @@ impl SharedSink {
 }
 
 impl FrameSink for SharedSink {
+    fn begin_leg(&mut self, kind: StreamKind, leg: LegId) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).begin_leg(kind, leg);
+    }
+
     fn frame(&mut self, kind: FrameKind, data: Bytes) {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).frame(kind, data);
     }
@@ -267,6 +271,7 @@ impl Video {
     fn start(&mut self, kind: StreamKind, env: &LegEnv) {
         self.last_id += 1;
         let id = LegId(self.last_id);
+        self.sink.begin_leg(kind, id);
         (self.emit)(SessionEvent::StreamStarting { kind, leg: id });
         self.leg = Some(Leg::spawn(id, kind, env, &self.sink, &self.emit));
     }

@@ -9,12 +9,17 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::Error;
 use crate::auth::AuthToken;
 use crate::proto::media::{MediaMsg, PING, REQUEST_KEYFRAME, START_H264, parse_media_binary, parse_media_text};
-use crate::stream::FrameKind;
+use crate::session::LegId;
+use crate::stream::{FrameKind, StreamKind};
 use crate::timing::Timing;
 use crate::tls::{EXCHANGE_TIMEOUT, Endpoint, Fingerprint};
 use crate::ws::connect_ws;
 
 pub trait FrameSink: Send + 'static {
+    /// The session is about to start a leg of `kind`, identified by `leg` (the same as in its `StreamStarting`).
+    /// Called synchronously, before the leg can deliver any frame; frames that follow belong to this leg.
+    fn begin_leg(&mut self, _kind: StreamKind, _leg: LegId) {}
+
     fn frame(&mut self, kind: FrameKind, data: Bytes);
 }
 

@@ -1,10 +1,14 @@
-//! GStreamer H.264 pipeline: appsrc -> h264parse -> decoder -> sink.
+//! GStreamer video output: one sink for the pipeline's whole life, with swappable front-end branches
+//! (Direct H.264: appsrc -> h264parse -> decoder; Legacy MJPEG: appsrc -> jpegdec -> videoconvert).
 
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use gst::prelude::*;
 use gtk::gdk;
+use kvmd_client::session::{FrameReporter, LegId};
+use kvmd_client::stream::{LocalSupport, StreamKind};
 use tracing::{debug, error, info, warn};
 
 /// Decoders in order of preference (hardware first).
@@ -48,30 +52,165 @@ impl SinkMode {
     }
 }
 
-pub struct VideoPipeline {
-    pipeline: gst::Pipeline,
+/// What this GStreamer install can play beyond Direct H.264.
+pub fn local_support() -> LocalSupport {
+    let has = |n: &str| gst::ElementFactory::find(n).is_some();
+    LocalSupport { webrtc: has("webrtcbin") && has("nicesrc") && has("rtph264depay"), mjpeg: has("jpegdec") }
+}
+
+type BufferProbe = Arc<RwLock<Option<Arc<dyn Fn(LegId) + Send + Sync>>>>;
+
+/// One front end in front of the sink: an appsrc and the elements that turn its buffers into raw video.
+struct Branch {
+    kind: StreamKind,
     appsrc: gst_app::AppSrc,
+    elements: Vec<gst::Element>,
+}
+
+/// The pipeline's parts, shared by the `VideoPipeline` and its `FramePusher`s.
+struct Shared {
+    pipeline: gst::Pipeline,
+    /// The one sink, kept for the pipeline's whole life; branches come and go in front of it.
+    sink: gst::Element,
     decoder: String,
+    probe: BufferProbe,
+    current: Mutex<Option<Branch>>,
+}
+
+impl Shared {
+    /// Makes the branch for `kind` the current one, replacing a previous branch. Buffers leaving the new branch
+    /// are reported with `leg` (none: not reported), fixed here, so frames of an old branch can't carry a newer
+    /// leg's id.
+    fn set_branch(&self, kind: StreamKind, leg: Option<LegId>) -> Result<gst_app::AppSrc> {
+        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        let branch = self.build(kind, leg)?;
+        if let Some(old) = current.take() {
+            self.remove(old);
+        }
+        let last = branch.elements.last().expect("a branch has elements");
+        last.link(&self.sink).context("linking the branch to the sink")?;
+        for e in branch.elements.iter().rev() {
+            e.sync_state_with_parent().context("starting the branch")?;
+        }
+        let appsrc = branch.appsrc.clone();
+        *current = Some(branch);
+        Ok(appsrc)
+    }
+
+    fn build(&self, kind: StreamKind, leg: Option<LegId>) -> Result<Branch> {
+        let (caps, middle): (gst::Caps, Vec<gst::Element>) = match kind {
+            StreamKind::Direct => (
+                gst::Caps::builder("video/x-h264")
+                    .field("stream-format", "byte-stream")
+                    .field("alignment", "au")
+                    .build(),
+                vec![
+                    gst::ElementFactory::make("h264parse").build()?,
+                    gst::ElementFactory::make(&self.decoder).build()?,
+                ],
+            ),
+            StreamKind::Mjpeg => (
+                gst::Caps::builder("image/jpeg").build(),
+                vec![
+                    gst::ElementFactory::make("jpegdec")
+                        .build()
+                        .map_err(|_| anyhow!("needs GStreamer JPEG plugins"))?,
+                    gst::ElementFactory::make("videoconvert").build()?,
+                ],
+            ),
+            StreamKind::WebRtc => bail!("WebRTC isn't supported yet"),
+        };
+        let appsrc =
+            gst_app::AppSrc::builder().is_live(true).do_timestamp(true).format(gst::Format::Time).caps(&caps).build();
+        let mut elements = vec![appsrc.clone().upcast::<gst::Element>()];
+        elements.extend(middle);
+        self.pipeline.add_many(&elements)?;
+        let linked = gst::Element::link_many(&elements);
+        let branch = Branch { kind, appsrc, elements };
+        if let Err(e) = linked {
+            self.remove(branch);
+            return Err(e.into());
+        }
+        if let Some(leg) = leg {
+            let last = branch.elements.last().expect("a branch has elements");
+            let pad = last.static_pad("src").ok_or_else(|| anyhow!("{} has no src pad", last.name()))?;
+            let probe = self.probe.clone();
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                if let Some(f) = probe.read().unwrap_or_else(PoisonError::into_inner).as_ref() {
+                    f(leg);
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
+        Ok(branch)
+    }
+
+    fn remove(&self, branch: Branch) {
+        if let Some(last) = branch.elements.last() {
+            last.unlink(&self.sink);
+        }
+        for e in &branch.elements {
+            let _ = e.set_state(gst::State::Null);
+        }
+        let _ = self.pipeline.remove_many(&branch.elements);
+    }
+
+    /// The appsrc feeding `kind`, switching to that branch first when it isn't the current one.
+    fn appsrc_for(&self, kind: StreamKind) -> Option<gst_app::AppSrc> {
+        let current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(b) = current.as_ref().filter(|b| b.kind == kind) {
+            return Some(b.appsrc.clone());
+        }
+        drop(current);
+        match self.set_branch(kind, None) {
+            Ok(appsrc) => Some(appsrc),
+            Err(e) => {
+                debug!("dropping {kind:?} frame: {e}");
+                None
+            }
+        }
+    }
+
+    fn current_appsrc(&self) -> Option<gst_app::AppSrc> {
+        self.current.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|b| b.appsrc.clone())
+    }
+}
+
+pub struct VideoPipeline {
+    shared: Arc<Shared>,
     sink_mode: Option<SinkMode>,
 }
 
-/// Cheap, cloneable handle used to feed access units into the pipeline.
+/// Cheap, cloneable handle used to feed frames into the pipeline. A frame whose branch isn't the current one
+/// switches the branch on the calling thread before it is pushed.
 #[derive(Clone)]
 pub struct FramePusher {
-    appsrc: gst_app::AppSrc,
+    shared: Arc<Shared>,
 }
 
 impl FramePusher {
+    /// Pushes an H.264 access unit.
     pub fn push(&self, key: bool, data: bytes::Bytes) {
-        self.push_buffer(key, data, None);
+        self.push_buffer(StreamKind::Direct, key, data, None);
     }
 
     /// Like `push`, with an explicit presentation time (the appsrc only stamps buffers that have none).
     pub fn push_at(&self, key: bool, data: bytes::Bytes, pts: Duration) {
-        self.push_buffer(key, data, Some(gst::ClockTime::from_nseconds(pts.as_nanos() as u64)));
+        self.push_buffer(StreamKind::Direct, key, data, Some(gst::ClockTime::from_nseconds(pts.as_nanos() as u64)));
     }
 
-    fn push_buffer(&self, key: bool, data: bytes::Bytes, pts: Option<gst::ClockTime>) {
+    /// Pushes one JPEG image.
+    pub fn push_jpeg(&self, data: bytes::Bytes) {
+        self.push_buffer(StreamKind::Mjpeg, true, data, None);
+    }
+
+    /// Makes the branch for `kind` the current one; its buffers are reported with `leg`.
+    pub fn set_branch(&self, kind: StreamKind, leg: LegId) -> Result<()> {
+        self.shared.set_branch(kind, Some(leg)).map(drop)
+    }
+
+    fn push_buffer(&self, kind: StreamKind, key: bool, data: bytes::Bytes, pts: Option<gst::ClockTime>) {
+        let Some(appsrc) = self.shared.appsrc_for(kind) else { return };
         let mut buffer = gst::Buffer::from_slice(data);
         if let Some(pts) = pts {
             buffer.get_mut().expect("fresh buffer is writable").set_pts(pts);
@@ -79,7 +218,7 @@ impl FramePusher {
         if !key {
             buffer.get_mut().expect("fresh buffer is writable").set_flags(gst::BufferFlags::DELTA_UNIT);
         }
-        match self.appsrc.push_buffer(buffer) {
+        match appsrc.push_buffer(buffer) {
             Ok(_) | Err(gst::FlowError::Flushing) => {}
             Err(e) => warn!("push_buffer failed: {e:?}"),
         }
@@ -132,45 +271,56 @@ impl VideoPipeline {
         let decoder = pick_decoder(decoder_override, |n| gst::ElementFactory::find(n).is_some())
             .ok_or_else(|| anyhow!("no H.264 decoder available"))?;
         info!("using decoder {decoder}");
-        let caps =
-            gst::Caps::builder("video/x-h264").field("stream-format", "byte-stream").field("alignment", "au").build();
-        let appsrc =
-            gst_app::AppSrc::builder().is_live(true).do_timestamp(true).format(gst::Format::Time).caps(&caps).build();
-        let parse = gst::ElementFactory::make("h264parse").build()?;
-        let dec = gst::ElementFactory::make(&decoder).build()?;
         let pipeline = gst::Pipeline::new();
-        pipeline.add_many([appsrc.upcast_ref(), &parse, &dec, &sink])?;
-        gst::Element::link_many([appsrc.upcast_ref(), &parse, &dec, &sink])?;
-        Ok(Self { pipeline, appsrc, decoder, sink_mode: None })
+        pipeline.add(&sink)?;
+        let shared = Shared { pipeline, sink, decoder, probe: Arc::default(), current: Mutex::new(None) };
+        Ok(Self { shared: Arc::new(shared), sink_mode: None })
     }
 
     pub fn decoder_name(&self) -> &str {
-        &self.decoder
+        &self.shared.decoder
     }
 
     pub fn sink_mode(&self) -> Option<SinkMode> {
         self.sink_mode
     }
 
+    /// Makes the branch for `kind` the current one, replacing the previous branch; the sink and its paintable
+    /// stay. Buffers leaving the branch are reported to the probe with `leg`. `WebRtc` isn't supported yet.
+    pub fn set_branch(&self, kind: StreamKind, leg: LegId) -> Result<()> {
+        self.shared.set_branch(kind, Some(leg)).map(drop)
+    }
+
+    /// Calls `f(leg)` for every buffer leaving a branch, with the leg that branch was set for (from a streaming
+    /// thread). Replaces the previous probe.
+    pub fn set_buffer_probe(&self, f: impl Fn(LegId) + Send + Sync + 'static) {
+        *self.shared.probe.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(f));
+    }
+
+    /// Reports every decoded frame to the session, tagged with the leg of the branch it came from.
+    pub fn set_frame_reporter(&self, reporter: FrameReporter) {
+        self.set_buffer_probe(move |leg| reporter.seen(leg));
+    }
+
     pub fn play(&self) -> Result<()> {
-        self.pipeline.set_state(gst::State::Playing).context("set Playing")?;
+        self.shared.pipeline.set_state(gst::State::Playing).context("set Playing")?;
         Ok(())
     }
 
     pub fn stop(&self) {
-        if let Err(e) = self.pipeline.set_state(gst::State::Null) {
+        if let Err(e) = self.shared.pipeline.set_state(gst::State::Null) {
             error!("failed to stop pipeline: {e}");
         }
     }
 
     pub fn end_of_stream(&self) {
-        if let Err(e) = self.appsrc.end_of_stream() {
+        if let Some(Err(e)) = self.shared.current_appsrc().map(|a| a.end_of_stream()) {
             debug!("end_of_stream failed: {e:?}");
         }
     }
 
     pub fn bus(&self) -> gst::Bus {
-        self.pipeline.bus().expect("pipeline has a bus")
+        self.shared.pipeline.bus().expect("pipeline has a bus")
     }
 
     /// Calls `f` with the error text of every `ERROR` bus message (from a streaming thread).
@@ -185,12 +335,12 @@ impl VideoPipeline {
     }
 
     pub fn frame_pusher(&self) -> FramePusher {
-        FramePusher { appsrc: self.appsrc.clone() }
+        FramePusher { shared: self.shared.clone() }
     }
 }
 
 impl Drop for VideoPipeline {
     fn drop(&mut self) {
-        let _ = self.pipeline.set_state(gst::State::Null);
+        let _ = self.shared.pipeline.set_state(gst::State::Null);
     }
 }

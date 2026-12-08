@@ -110,6 +110,14 @@ pub enum SessionEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LegId(u64);
 
+impl LegId {
+    /// A leg id with a chosen number, for tests of sinks and reporters (the session numbers legs from 1).
+    #[doc(hidden)]
+    pub fn for_test(n: u64) -> Self {
+        Self(n)
+    }
+}
+
 type OnEvent = Arc<dyn Fn(SessionEvent) + Send + Sync>;
 
 /// Commands from the handle to the running session.

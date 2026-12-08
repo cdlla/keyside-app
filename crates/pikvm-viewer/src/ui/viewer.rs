@@ -2,7 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use adw::prelude::*;
 use gtk::gdk;
@@ -18,7 +18,6 @@ use tracing::{error, info};
 
 use crate::profiles::{Profile, ProfileStore};
 use crate::secrets::SecretStore;
-use crate::sink::ReportingPusher;
 use crate::ui::status::status_text;
 use crate::ui::window::ViewerWindow;
 use crate::video::{SinkMode, VideoPipeline};
@@ -232,21 +231,16 @@ impl Viewer {
             audio: false,
         };
         let tx = self.tx.clone();
-        let reporter = Arc::new(OnceLock::new());
-        let leg = Arc::new(Mutex::new(None));
         let handle = spawn_session(
             &self.rt,
             cfg,
-            Box::new(ReportingPusher::new(pipeline.frame_pusher(), reporter.clone(), leg.clone())),
+            Box::new(pipeline.frame_pusher()),
             Box::new(move |ev| {
-                // Set before the leg starts, so its first frame is already tagged with it.
-                if let SessionEvent::StreamStarting { leg: id, .. } = ev {
-                    *leg.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(id);
-                }
                 let _ = tx.send_blocking(UiMsg::Session(generation, ev));
             }),
         );
-        let _ = reporter.set(handle.frame_reporter());
+        // The pipeline's branches report frames, each tagged with the leg it was built for.
+        pipeline.set_frame_reporter(handle.frame_reporter());
         *self.session.borrow_mut() = Some(handle);
     }
 

@@ -1,44 +1,26 @@
 //! Bridges session frames into the GStreamer pipeline.
 
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-
 use bytes::Bytes;
 use kvmd_client::media::FrameSink;
-use kvmd_client::session::{FrameReporter, LegId};
-use kvmd_client::stream::FrameKind;
+use kvmd_client::session::LegId;
+use kvmd_client::stream::{FrameKind, StreamKind};
+use tracing::warn;
 
 use crate::video::FramePusher;
 
 impl FrameSink for FramePusher {
+    /// Switches the video branch on the session's thread, before the leg's first frame. Frames are reported
+    /// to the session (see `VideoPipeline::set_frame_reporter`) by the branch built here.
+    fn begin_leg(&mut self, kind: StreamKind, leg: LegId) {
+        if let Err(e) = self.set_branch(kind, leg) {
+            warn!("can't show {kind:?} video: {e}");
+        }
+    }
+
     fn frame(&mut self, kind: FrameKind, data: Bytes) {
         match kind {
             FrameKind::H264 { key } => self.push(key, data),
-            FrameKind::Jpeg => tracing::debug!("dropping JPEG frame (not supported yet)"),
-        }
-    }
-}
-
-/// Pushes frames and reports each one to the session as seen, for the leg last announced by
-/// `StreamStarting`. Both are set from outside once known. Stands in for a probe on the video sink until the
-/// pipeline reports frames itself.
-pub struct ReportingPusher {
-    pusher: FramePusher,
-    reporter: Arc<OnceLock<FrameReporter>>,
-    leg: Arc<Mutex<Option<LegId>>>,
-}
-
-impl ReportingPusher {
-    pub fn new(pusher: FramePusher, reporter: Arc<OnceLock<FrameReporter>>, leg: Arc<Mutex<Option<LegId>>>) -> Self {
-        Self { pusher, reporter, leg }
-    }
-}
-
-impl FrameSink for ReportingPusher {
-    fn frame(&mut self, kind: FrameKind, data: Bytes) {
-        self.pusher.frame(kind, data);
-        let leg = *self.leg.lock().unwrap_or_else(PoisonError::into_inner);
-        if let (Some(r), Some(leg)) = (self.reporter.get(), leg) {
-            r.seen(leg);
+            FrameKind::Jpeg => self.push_jpeg(data),
         }
     }
 }
