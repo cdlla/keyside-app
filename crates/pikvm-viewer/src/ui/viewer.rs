@@ -571,10 +571,13 @@ impl Viewer {
 
     /// Shows the current activity in the bar, and keeps the bar revealed while a notice shows.
     fn refresh_activity(&self) {
-        let activity = self.activity.borrow();
-        let shown = activity.shown();
-        self.win.bar().set_activity(shown.map(|(t, _)| t), shown.is_some_and(|(_, stop)| stop));
-        self.win.reveal_bar_for_notice(activity.has_notice());
+        // Copied out, so no borrow is held while GTK runs.
+        let (shown, notice) = {
+            let activity = self.activity.borrow();
+            (activity.shown().map(|(t, stop)| (t.to_owned(), stop)), activity.has_notice())
+        };
+        self.win.bar().set_activity(shown.as_ref().map(|(t, _)| t.as_str()), shown.as_ref().is_some_and(|(_, s)| *s));
+        self.win.reveal_bar_for_notice(notice);
     }
 
     /// Shows the one-line `text` in the bar's activity slot for 5 s, without a Stop button, in place of any other
