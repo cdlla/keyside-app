@@ -205,3 +205,36 @@ async fn closing_ctl_tears_down() {
         assert_eq!(requests_of(&f, kind).len(), 1, "{kind}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_ctl_during_stalled_setup_returns_promptly() {
+    let opts = FakeOptions { janus: JanusOptions { stall_watch: true, ..Default::default() }, ..Default::default() };
+    let (f, ep, pin, t) = setup(opts).await;
+    let (_events, ctl, task) = spawn_webrtc(&ep, &pin, Some(t), false);
+    wait_until(|| body_requests(&f, "watch").len() == 1, secs(5)).await;
+    let started = std::time::Instant::now();
+    drop(ctl);
+    assert!(task.await.unwrap().is_ok());
+    assert!(started.elapsed() < common::ms(1500), "took {:?}", started.elapsed());
+    wait_until(|| f.janus_sessions() == 0, secs(5)).await;
+    assert_eq!(requests_of(&f, "destroy").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_ctl_during_stalled_setup_ends_with_error() {
+    let opts = FakeOptions { janus: JanusOptions { stall_watch: true, ..Default::default() }, ..Default::default() };
+    let (f, ep, pin, t) = setup(opts).await;
+    let (_events, ctl, task) = spawn_webrtc(&ep, &pin, Some(t), false);
+    wait_until(|| body_requests(&f, "watch").len() == 1, secs(5)).await;
+    ctl.send(WebRtcCtl::Failed("gave up".into())).unwrap();
+    assert!(matches!(task.await.unwrap(), Err(Error::Unreachable(m)) if m == "gave up"));
+    wait_until(|| f.janus_sessions() == 0, secs(5)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_subprotocol_is_protocol_error() {
+    let opts = FakeOptions { janus: JanusOptions { no_subprotocol: true, ..Default::default() }, ..Default::default() };
+    let (_f, ep, pin, t) = setup(opts).await;
+    let (_events, _ctl, task) = spawn_webrtc(&ep, &pin, Some(t), false);
+    assert!(matches!(task.await.unwrap(), Err(Error::Protocol(_))));
+}

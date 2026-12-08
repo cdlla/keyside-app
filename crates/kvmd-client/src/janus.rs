@@ -19,6 +19,8 @@ use crate::ws::{WsStream, connect_ws_protocol};
 
 const PLUGIN: &str = "janus.plugin.ustreamer";
 const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+/// A peer that stops reading must not wedge the loop.
+const SEND_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// What the caller tells the signalling task.
 #[derive(Debug)]
@@ -67,7 +69,10 @@ struct Janus {
 
 impl Janus {
     async fn send(&mut self, v: Value) -> Result<(), Error> {
-        self.ws.send(Message::text(v.to_string())).await.map_err(|e| Error::Unreachable(e.to_string()))
+        match timeout(SEND_TIMEOUT, self.ws.send(Message::text(v.to_string()))).await {
+            Ok(r) => r.map_err(|e| Error::Unreachable(e.to_string())),
+            Err(_) => Err(connection_failed()),
+        }
     }
 
     /// Next JSON frame; `None` when the socket is closed.
@@ -145,29 +150,28 @@ struct Offer {
 }
 
 /// create, attach, features, watch: ends with the device's offer.
-async fn open(ws: WsStream, want_audio: bool) -> Result<(Janus, Offer), Error> {
-    let mut j = Janus { ws, session: 0, handle: 0 };
-    let v = request(&mut j, json!({"janus": "create"}), false).await?;
+async fn open(j: &mut Janus, want_audio: bool) -> Result<Offer, Error> {
+    let v = request(j, json!({"janus": "create"}), false).await?;
     j.session = v["data"]["id"].as_u64().ok_or_else(connection_failed)?;
     let attach = json!({"janus": "attach", "plugin": PLUGIN, "opaque_id": format!("oid-{}", random_id(12)),
                         "session_id": j.session});
-    let v = request(&mut j, attach, false).await?;
+    let v = request(j, attach, false).await?;
     j.handle = v["data"]["id"].as_u64().ok_or_else(connection_failed)?;
 
     let req = j.ids(json!({"janus": "message", "body": {"request": "features"}}));
-    let v = request(&mut j, req, true).await?;
+    let v = request(j, req, true).await?;
     let features = &v["plugindata"]["data"]["result"]["features"];
     let stun = features["ice"]["url"].as_str().map(str::to_string);
     let audio = want_audio && features["audio"].as_bool().unwrap_or(false);
 
     let body = json!({"request": "watch", "params": {"orientation": 0, "audio": audio, "mic": false, "camera": false}});
     let req = j.ids(json!({"janus": "message", "body": body}));
-    let v = request(&mut j, req, true).await?;
+    let v = request(j, req, true).await?;
     let sdp = match (v["jsep"]["type"].as_str(), v["jsep"]["sdp"].as_str()) {
         (Some("offer"), Some(sdp)) => sdp.to_string(),
         _ => return Err(connection_failed()),
     };
-    Ok((j, Offer { audio: audio && sdp.contains("m=audio"), sdp, stun }))
+    Ok(Offer { audio: audio && sdp.contains("m=audio"), sdp, stun })
 }
 
 /// Best effort: stop, hangup, detach, destroy, then close the socket.
@@ -188,6 +192,17 @@ async fn teardown(mut j: Janus) {
     .await;
 }
 
+/// Resolves when `ctl` closes (`Ok`) or delivers `Failed` (`Err`); other messages are dropped.
+async fn until_stop(ctl: &mut UnboundedReceiver<WebRtcCtl>) -> Result<(), Error> {
+    loop {
+        match ctl.recv().await {
+            None => return Ok(()),
+            Some(WebRtcCtl::Failed(reason)) => return Err(Error::Unreachable(reason)),
+            Some(_) => {}
+        }
+    }
+}
+
 /// Runs the Janus signalling of spec 4.2 until `ctl` closes (`Ok`), the caller reports `Failed`, or the
 /// device or socket fails. `audio` asks for audio; it is used only when the device has it.
 pub async fn run_webrtc(
@@ -199,8 +214,25 @@ pub async fn run_webrtc(
     ctl: &mut UnboundedReceiver<WebRtcCtl>,
     on_event: &mut (dyn FnMut(WebRtcEvent) + Send),
 ) -> Result<(), Error> {
-    let ws = connect_ws_protocol(ep, pin, "/janus/ws", token, Some("janus-protocol")).await?;
-    let (mut j, offer) = open(ws, audio).await?;
+    // Setup races `ctl` so that stopping a leg never waits for a stalling server.
+    let connect = connect_ws_protocol(ep, pin, "/janus/ws", token, Some("janus-protocol"));
+    let ws = tokio::select! {
+        r = connect => r?,
+        r = until_stop(ctl) => return r,
+    };
+    let mut j = Janus { ws, session: 0, handle: 0 };
+    let setup = tokio::select! {
+        r = open(&mut j, audio) => Ok(r),
+        r = until_stop(ctl) => Err(r),
+    };
+    let offer = match setup {
+        Ok(Ok(offer)) => offer,
+        Ok(Err(e)) => return Err(e),
+        Err(stopped) => {
+            teardown(j).await;
+            return stopped;
+        }
+    };
     on_event(WebRtcEvent::Offer { sdp: offer.sdp, stun: offer.stun, audio_available: offer.audio });
 
     let result = signalling(&mut j, timing, ctl, on_event).await;

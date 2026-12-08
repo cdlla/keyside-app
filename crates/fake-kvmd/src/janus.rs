@@ -25,6 +25,10 @@ pub struct JanusOptions {
     pub fail_attach: bool,
     /// Report `features.audio` and add an Opus m-line to the canned offer.
     pub audio: bool,
+    /// Acknowledge `watch` but never send the offer.
+    pub stall_watch: bool,
+    /// Accept the upgrade without selecting the `janus-protocol` subprotocol.
+    pub no_subprotocol: bool,
 }
 
 /// What the fake Janus records and the options it serves with.
@@ -205,6 +209,7 @@ fn plugin_request(st: &JanusState, c: &mut Conn, req: &Value, tx: &str, (s, h): 
             }}}),
             None,
         )),
+        "watch" if st.opts.stall_watch => {}
         "watch" => {
             c.watched = true;
             let sdp = st.offer_sdp.clone().unwrap_or_else(|| canned_offer(st.opts.audio));

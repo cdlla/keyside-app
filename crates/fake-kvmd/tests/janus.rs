@@ -243,10 +243,12 @@ async fn janus_requires_cookie() {
 
 #[tokio::test]
 async fn janus_attach_failure() {
-    let fake =
-        FakeKvmd::start(FakeOptions { janus: JanusOptions { fail_attach: true, audio: false }, ..Default::default() })
-            .await
-            .unwrap();
+    let fake = FakeKvmd::start(FakeOptions {
+        janus: JanusOptions { fail_attach: true, ..Default::default() },
+        ..Default::default()
+    })
+    .await
+    .unwrap();
     let cookie = login(&fake).await;
     let mut ws = connect(&fake, Some(&cookie), true).await.unwrap();
     send(&mut ws, json!({"janus":"create","transaction":"t1"})).await;
@@ -343,7 +345,7 @@ async fn janus_records_answer_and_trickle() {
 #[tokio::test]
 async fn janus_audio_offer() {
     let (_fake, mut ws, h) =
-        start(FakeOptions { janus: JanusOptions { fail_attach: false, audio: true }, ..Default::default() }).await;
+        start(FakeOptions { janus: JanusOptions { audio: true, ..Default::default() }, ..Default::default() }).await;
     let f = plugin(&mut ws, &h, "t3", json!({"request":"features"})).await;
     assert_eq!(f["plugindata"]["data"]["result"]["features"]["audio"], true);
     let w =

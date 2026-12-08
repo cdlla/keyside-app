@@ -341,7 +341,8 @@ async fn ws_janus(State(sh): State<Arc<Shared>>, headers: HeaderMap, ws: WebSock
     if !offers_janus {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    ws.protocols(["janus-protocol"]).on_upgrade(move |socket| async move { janus::serve(socket, &sh.janus).await })
+    let ws = if sh.janus.opts.no_subprotocol { ws } else { ws.protocols(["janus-protocol"]) };
+    ws.on_upgrade(move |socket| async move { janus::serve(socket, &sh.janus).await })
 }
 
 /// `testdata/mjpeg/*.jpg`, sorted by name.
