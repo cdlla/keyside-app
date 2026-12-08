@@ -1,15 +1,18 @@
 //! GStreamer video output: one sink for the pipeline's whole life, with swappable front-end branches
-//! (Direct H.264: appsrc -> h264parse -> decoder; Legacy MJPEG: appsrc -> jpegdec -> videoconvert).
+//! (Direct H.264: appsrc -> h264parse -> decoder; Legacy MJPEG: appsrc -> jpegdec -> videoconvert;
+//! WebRTC H.264: webrtcbin -> rtph264depay -> h264parse -> decoder, see `crate::webrtc`).
 
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use gst::prelude::*;
 use gtk::gdk;
 use kvmd_client::session::{FrameReporter, LegId};
 use kvmd_client::stream::{LocalSupport, StreamKind};
 use tracing::{debug, error, info, warn};
+
+use crate::webrtc::{self, WebRtcOut};
 
 /// Decoders in order of preference (hardware first).
 pub const DECODER_PREFERENCE: [&str; 5] = ["vah264dec", "vtdec_hw", "vtdec", "avdec_h264", "openh264dec"];
@@ -60,11 +63,15 @@ pub fn local_support() -> LocalSupport {
 
 type BufferProbe = Arc<RwLock<Option<Arc<dyn Fn(LegId) + Send + Sync>>>>;
 
-/// One front end in front of the sink: an appsrc and the elements that turn its buffers into raw video.
+/// One front end in front of the sink: a source (an appsrc, or `webrtcbin` for WebRTC) and the elements that
+/// turn its output into raw video, source first.
 struct Branch {
     kind: StreamKind,
-    appsrc: gst_app::AppSrc,
+    leg: Option<LegId>,
+    appsrc: Option<gst_app::AppSrc>,
     elements: Vec<gst::Element>,
+    /// WebRTC: the branch's `webrtcbin` and its signalling.
+    peer: Option<Arc<webrtc::Peer>>,
 }
 
 /// The pipeline's parts, shared by the `VideoPipeline` and its `FramePusher`s.
@@ -81,7 +88,7 @@ impl Shared {
     /// Makes the branch for `kind` the current one, replacing a previous branch. Buffers leaving the new branch
     /// are reported with `leg` (none: not reported), fixed here, so frames of an old branch can't carry a newer
     /// leg's id.
-    fn set_branch(&self, kind: StreamKind, leg: Option<LegId>) -> Result<gst_app::AppSrc> {
+    fn set_branch(&self, kind: StreamKind, leg: Option<LegId>) -> Result<Option<gst_app::AppSrc>> {
         let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
         let branch = self.build(kind, leg)?;
         if let Some(old) = current.take() {
@@ -89,8 +96,18 @@ impl Shared {
         }
         let last = branch.elements.last().expect("a branch has elements");
         last.link(&self.sink).context("linking the branch to the sink")?;
-        for e in branch.elements.iter().rev() {
-            e.sync_state_with_parent().context("starting the branch")?;
+        let unprerolled = matches!(self.pipeline.current_state(), gst::State::Null | gst::State::Ready)
+            && self.pipeline.pending_state() == gst::State::Playing;
+        if branch.appsrc.is_none() && unprerolled {
+            // The sink alone couldn't preroll, so the pipeline is still on its way to PLAYING, without a clock,
+            // and `webrtcbin`'s jitter buffer outputs nothing without one. Starting over from READY with the live
+            // branch in place lets it take the pipeline straight to PLAYING.
+            self.pipeline.set_state(gst::State::Ready).context("restarting the pipeline")?;
+            self.pipeline.set_state(gst::State::Playing).context("restarting the pipeline")?;
+        } else {
+            for e in branch.elements.iter().rev() {
+                e.sync_state_with_parent().context("starting the branch")?;
+            }
         }
         let appsrc = branch.appsrc.clone();
         *current = Some(branch);
@@ -98,19 +115,22 @@ impl Shared {
     }
 
     fn build(&self, kind: StreamKind, leg: Option<LegId>) -> Result<Branch> {
-        let (caps, middle): (gst::Caps, Vec<gst::Element>) = match kind {
+        let mut peer = None;
+        let (caps, middle): (Option<gst::Caps>, Vec<gst::Element>) = match kind {
             StreamKind::Direct => (
-                gst::Caps::builder("video/x-h264")
-                    .field("stream-format", "byte-stream")
-                    .field("alignment", "au")
-                    .build(),
+                Some(
+                    gst::Caps::builder("video/x-h264")
+                        .field("stream-format", "byte-stream")
+                        .field("alignment", "au")
+                        .build(),
+                ),
                 vec![
                     gst::ElementFactory::make("h264parse").build()?,
                     gst::ElementFactory::make(&self.decoder).build()?,
                 ],
             ),
             StreamKind::Mjpeg => (
-                gst::Caps::builder("image/jpeg").build(),
+                Some(gst::Caps::builder("image/jpeg").build()),
                 vec![
                     gst::ElementFactory::make("jpegdec")
                         .build()
@@ -118,15 +138,22 @@ impl Shared {
                     gst::ElementFactory::make("videoconvert").build()?,
                 ],
             ),
-            StreamKind::WebRtc => bail!("WebRTC isn't supported yet"),
+            StreamKind::WebRtc => {
+                let (p, elements) = webrtc::build(&self.decoder)?;
+                peer = Some(p);
+                (None, elements)
+            }
         };
-        let appsrc =
-            gst_app::AppSrc::builder().is_live(true).do_timestamp(true).format(gst::Format::Time).caps(&caps).build();
-        let mut elements = vec![appsrc.clone().upcast::<gst::Element>()];
+        let appsrc = caps.map(|caps| {
+            gst_app::AppSrc::builder().is_live(true).do_timestamp(true).format(gst::Format::Time).caps(&caps).build()
+        });
+        let mut elements: Vec<gst::Element> = appsrc.iter().map(|a| a.clone().upcast()).collect();
         elements.extend(middle);
         self.pipeline.add_many(&elements)?;
-        let linked = gst::Element::link_many(&elements);
-        let branch = Branch { kind, appsrc, elements };
+        // `webrtcbin` is linked when its video pad appears; the rest is linked now.
+        let skip = usize::from(appsrc.is_none());
+        let linked = gst::Element::link_many(&elements[skip..]);
+        let branch = Branch { kind, leg, appsrc, elements, peer };
         if let Err(e) = linked {
             self.remove(branch);
             return Err(e.into());
@@ -146,24 +173,31 @@ impl Shared {
     }
 
     fn remove(&self, branch: Branch) {
-        if let Some(last) = branch.elements.last() {
-            last.unlink(&self.sink);
-        }
+        // Stopped source first, and only then unlinked, so no element pushes into an unlinked pad.
         for e in &branch.elements {
             let _ = e.set_state(gst::State::Null);
         }
+        if let Some(last) = branch.elements.last() {
+            last.unlink(&self.sink);
+        }
         let _ = self.pipeline.remove_many(&branch.elements);
+    }
+
+    /// The WebRTC peer of the current branch if it is the WebRTC branch of `leg`.
+    fn peer(&self, leg: LegId) -> Option<Arc<webrtc::Peer>> {
+        let current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        current.as_ref().filter(|b| b.leg == Some(leg)).and_then(|b| b.peer.clone())
     }
 
     /// The appsrc feeding `kind`, switching to that branch first when it isn't the current one.
     fn appsrc_for(&self, kind: StreamKind) -> Option<gst_app::AppSrc> {
         let current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(b) = current.as_ref().filter(|b| b.kind == kind) {
-            return Some(b.appsrc.clone());
+            return b.appsrc.clone();
         }
         drop(current);
         match self.set_branch(kind, None) {
-            Ok(appsrc) => Some(appsrc),
+            Ok(appsrc) => appsrc,
             Err(e) => {
                 debug!("dropping {kind:?} frame: {e}");
                 None
@@ -172,7 +206,7 @@ impl Shared {
     }
 
     fn current_appsrc(&self) -> Option<gst_app::AppSrc> {
-        self.current.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|b| b.appsrc.clone())
+        self.current.lock().unwrap_or_else(PoisonError::into_inner).as_ref().and_then(|b| b.appsrc.clone())
     }
 }
 
@@ -286,9 +320,28 @@ impl VideoPipeline {
     }
 
     /// Makes the branch for `kind` the current one, replacing the previous branch; the sink and its paintable
-    /// stay. Buffers leaving the branch are reported to the probe with `leg`. `WebRtc` isn't supported yet.
+    /// stay. Buffers leaving the branch are reported to the probe with `leg`. A `WebRtc` branch shows video once
+    /// `webrtc_offer` is answered.
     pub fn set_branch(&self, kind: StreamKind, leg: LegId) -> Result<()> {
         self.shared.set_branch(kind, Some(leg)).map(drop)
+    }
+
+    /// Answers leg `leg`'s WebRTC offer on its branch: sets the remote offer (STUN server `stun`), creates and sets
+    /// the answer, and reports the answer, local candidates and failures through `out`. Ignored unless the
+    /// current branch is the WebRTC branch of `leg` and hasn't answered yet.
+    pub fn webrtc_offer(&self, leg: LegId, sdp: &str, stun: Option<&str>, out: WebRtcOut) {
+        match self.shared.peer(leg) {
+            Some(peer) => peer.offer(sdp, stun, out),
+            None => debug!("ignoring a WebRTC offer for {leg:?}: not the current WebRTC branch"),
+        }
+    }
+
+    /// Adds a remote ICE candidate of leg `leg`; ignored unless the current branch is that leg's WebRTC branch.
+    pub fn webrtc_remote_candidate(&self, leg: LegId, mline: u32, candidate: &str) {
+        match self.shared.peer(leg) {
+            Some(peer) => peer.add_remote_candidate(mline, candidate),
+            None => debug!("ignoring a WebRTC candidate for {leg:?}: not the current WebRTC branch"),
+        }
     }
 
     /// Calls `f(leg)` for every buffer leaving a branch, with the leg that branch was set for (from a streaming

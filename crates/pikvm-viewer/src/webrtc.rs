@@ -1,0 +1,284 @@
+//! The WebRTC branch's front end (`webrtcbin`, bundle-policy max-bundle, feeding `rtph264depay ! h264parse !
+//! <decoder>`) and the signalling glue between it and the session.
+//!
+//! `webrtcbin` signals fire on GStreamer threads; their handlers only call the [`WebRtcOut`] closures.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use anyhow::{Result, anyhow};
+use gst::prelude::*;
+use kvmd_client::session::{LegId, SessionEvent, SessionHandle};
+use tracing::{debug, warn};
+
+use crate::video::VideoPipeline;
+
+/// The reason reported when the WebRTC peer gives up.
+const NETWORK_FAILED: &str = "WebRTC couldn't connect (network)";
+
+/// Where the local peer's signalling goes, all bound to the leg of the offer being answered. Called from
+/// GStreamer threads.
+pub struct WebRtcOut {
+    pub answer: Box<dyn Fn(String) + Send + Sync>,
+    pub candidate: Box<dyn Fn(u32, String) + Send + Sync>,
+    pub done: Box<dyn Fn() + Send + Sync>,
+    pub failed: Box<dyn Fn(String) + Send + Sync>,
+}
+
+/// One piece of local signalling for the session, as a message (for marshalling to the thread that owns the
+/// `SessionHandle`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum WebRtcSignal {
+    Answer(LegId, String),
+    Candidate(LegId, u32, String),
+    Done(LegId),
+    Failed(LegId, String),
+}
+
+impl WebRtcSignal {
+    /// Hands the signal to the session.
+    pub fn apply(self, h: &SessionHandle) {
+        match self {
+            WebRtcSignal::Answer(leg, sdp) => h.webrtc_answer(leg, sdp),
+            WebRtcSignal::Candidate(leg, mline, c) => h.webrtc_candidate(leg, mline, c),
+            WebRtcSignal::Done(leg) => h.webrtc_candidates_done(leg),
+            WebRtcSignal::Failed(leg, reason) => h.webrtc_failed(leg, reason),
+        }
+    }
+}
+
+impl WebRtcOut {
+    /// Outputs that turn everything into [`WebRtcSignal`]s for `leg` and pass them to `send`.
+    pub fn signals(leg: LegId, send: impl Fn(WebRtcSignal) + Clone + Send + Sync + 'static) -> WebRtcOut {
+        let (s1, s2, s3, s4) = (send.clone(), send.clone(), send.clone(), send);
+        WebRtcOut {
+            answer: Box::new(move |sdp| s1(WebRtcSignal::Answer(leg, sdp))),
+            candidate: Box::new(move |mline, c| s2(WebRtcSignal::Candidate(leg, mline, c))),
+            done: Box::new(move || s3(WebRtcSignal::Done(leg))),
+            failed: Box::new(move |reason| s4(WebRtcSignal::Failed(leg, reason))),
+        }
+    }
+}
+
+/// Routes the session's WebRTC events into the pipeline; the local signalling comes back through `send`.
+/// Other events are ignored.
+pub fn on_session_event(
+    pipeline: &VideoPipeline,
+    ev: &SessionEvent,
+    send: impl Fn(WebRtcSignal) + Clone + Send + Sync + 'static,
+) {
+    match ev {
+        SessionEvent::WebRtcOffer { leg, sdp, stun } => {
+            debug!("WebRTC offer: {sdp}");
+            pipeline.webrtc_offer(*leg, sdp, stun.as_deref(), WebRtcOut::signals(*leg, send));
+        }
+        SessionEvent::WebRtcCandidate { leg, mline, candidate } => {
+            pipeline.webrtc_remote_candidate(*leg, *mline, candidate);
+        }
+        _ => {}
+    }
+}
+
+/// `stun:host:port` (as kvmd sends it) in `webrtcbin`'s `stun://host:port` form.
+fn stun_server(url: &str) -> String {
+    match url.strip_prefix("stun:") {
+        Some(rest) if !rest.starts_with("//") => format!("stun://{rest}"),
+        _ => url.to_owned(),
+    }
+}
+
+/// The branch's `webrtcbin`, which answers one offer.
+pub(crate) struct Peer {
+    webrtcbin: gst::Element,
+    answered: AtomicBool,
+}
+
+/// The branch's elements, source first: `webrtcbin`, then `rtph264depay ! h264parse ! decoder` linked
+/// together. `webrtcbin`'s H.264 pad is linked to the depayloader when it appears; other pads (audio) aren't.
+pub(crate) fn build(decoder: &str) -> Result<(Arc<Peer>, Vec<gst::Element>)> {
+    let missing = |_| anyhow!("needs GStreamer WebRTC plugins (libnice)");
+    let webrtcbin = gst::ElementFactory::make("webrtcbin")
+        .property_from_str("bundle-policy", "max-bundle")
+        .build()
+        .map_err(missing)?;
+    let depay = gst::ElementFactory::make("rtph264depay").build().map_err(missing)?;
+    let parse = gst::ElementFactory::make("h264parse").build()?;
+    let decoder = gst::ElementFactory::make(decoder).build()?;
+    let depay_sink = depay.static_pad("sink").ok_or_else(|| anyhow!("rtph264depay has no sink pad"))?;
+    let h264 = gst::Caps::builder("application/x-rtp").field("encoding-name", "H264").build();
+    webrtcbin.connect_pad_added(move |_, pad| {
+        if pad.direction() != gst::PadDirection::Src || depay_sink.is_linked() {
+            return;
+        }
+        let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
+        if !caps.can_intersect(&h264) {
+            debug!("ignoring WebRTC pad {} ({caps})", pad.name());
+            return;
+        }
+        if let Err(e) = pad.link(&depay_sink) {
+            warn!("can't link the WebRTC video pad: {e:?}");
+        }
+    });
+    let peer = Arc::new(Peer { webrtcbin: webrtcbin.clone(), answered: false.into() });
+    Ok((peer, vec![webrtcbin, depay, parse, decoder]))
+}
+
+impl Peer {
+    /// Answers `sdp`; only the first offer is answered (a branch serves one leg).
+    pub(crate) fn offer(&self, sdp: &str, stun: Option<&str>, out: WebRtcOut) {
+        if self.answered.swap(true, Ordering::SeqCst) {
+            debug!("ignoring a second WebRTC offer on one branch");
+            return;
+        }
+        answer(&self.webrtcbin, sdp, stun, out);
+    }
+
+    /// Applies a candidate trickled by the device. Valid as soon as the offer is set, also before the answer
+    /// is. The empty end-of-candidates marker isn't needed.
+    pub(crate) fn add_remote_candidate(&self, mline: u32, candidate: &str) {
+        if !candidate.is_empty() {
+            self.webrtcbin.emit_by_name::<()>("add-ice-candidate", &[&mline, &candidate]);
+        }
+    }
+}
+
+/// Answers `sdp` on `webrtcbin`: sets the remote offer, creates and sets the answer (handed to `out.answer`
+/// before it is set, so it precedes every local candidate), and forwards local candidates and failures.
+fn answer(webrtcbin: &gst::Element, sdp: &str, stun: Option<&str>, out: WebRtcOut) {
+    let out = Arc::new(out);
+    let failed = Arc::new(AtomicBool::new(false));
+    let fail = {
+        let (out, failed) = (out.clone(), failed.clone());
+        move |why: &str| {
+            warn!("WebRTC failed: {why}");
+            if !failed.swap(true, Ordering::SeqCst) {
+                (out.failed)(NETWORK_FAILED.to_owned());
+            }
+        }
+    };
+    let offer = match gst_sdp::SDPMessage::parse_buffer(sdp.as_bytes()) {
+        Ok(m) => gst_webrtc::WebRTCSessionDescription::new(gst_webrtc::WebRTCSDPType::Offer, m),
+        Err(_) => return fail("unparsable offer SDP"),
+    };
+    if let Some(stun) = stun {
+        webrtcbin.set_property("stun-server", stun_server(stun));
+    }
+
+    let done = Arc::new(AtomicBool::new(false));
+    let finish = {
+        let (out, done) = (out.clone(), done.clone());
+        move || {
+            if !done.swap(true, Ordering::SeqCst) {
+                (out.done)();
+            }
+        }
+    };
+    {
+        let (out, finish) = (out.clone(), finish.clone());
+        webrtcbin.connect("on-ice-candidate", false, move |args| {
+            let mline = args[1].get::<u32>().ok()?;
+            let candidate = args[2].get::<String>().ok()?;
+            if candidate.is_empty() {
+                finish();
+            } else {
+                (out.candidate)(mline, candidate);
+            }
+            None
+        });
+    }
+    webrtcbin.connect_notify(Some("ice-gathering-state"), move |e, _| {
+        if e.property::<gst_webrtc::WebRTCICEGatheringState>("ice-gathering-state")
+            == gst_webrtc::WebRTCICEGatheringState::Complete
+        {
+            finish();
+        }
+    });
+    {
+        let fail = fail.clone();
+        webrtcbin.connect_notify(Some("ice-connection-state"), move |e, _| {
+            let state = e.property::<gst_webrtc::WebRTCICEConnectionState>("ice-connection-state");
+            if state == gst_webrtc::WebRTCICEConnectionState::Failed {
+                fail("ICE failed");
+            }
+        });
+    }
+    {
+        // DTLS failures end the peer connection.
+        let fail = fail.clone();
+        webrtcbin.connect_notify(Some("connection-state"), move |e, _| {
+            let state = e.property::<gst_webrtc::WebRTCPeerConnectionState>("connection-state");
+            if state == gst_webrtc::WebRTCPeerConnectionState::Failed {
+                fail("peer connection failed (DTLS)");
+            }
+        });
+    }
+
+    let wb = webrtcbin.downgrade();
+    let on_remote_set = gst::Promise::with_change_func(move |reply| {
+        if let Err(why) = reply_ok(reply) {
+            return fail(&format!("setting the offer: {why}"));
+        }
+        let Some(wb) = wb.upgrade() else { return };
+        let weak = wb.downgrade();
+        let on_answer = gst::Promise::with_change_func(move |reply| {
+            let answer = reply_ok(reply).and_then(|s| {
+                s.and_then(|s| s.get::<gst_webrtc::WebRTCSessionDescription>("answer").ok())
+                    .ok_or_else(|| "no answer in the reply".to_owned())
+            });
+            let answer = match answer {
+                Ok(a) => a,
+                Err(why) => return fail(&format!("creating the answer: {why}")),
+            };
+            let Some(wb) = weak.upgrade() else { return };
+            let text = answer.sdp().to_string();
+            debug!("WebRTC answer: {text}");
+            (out.answer)(text);
+            wb.emit_by_name::<()>("set-local-description", &[&answer, &None::<gst::Promise>]);
+        });
+        wb.emit_by_name::<()>("create-answer", &[&None::<gst::Structure>, &on_answer]);
+    });
+    webrtcbin.emit_by_name::<()>("set-remote-description", &[&offer, &on_remote_set]);
+}
+
+/// The reply of a successful promise (none for some), or why it failed.
+fn reply_ok(
+    reply: Result<Option<&gst::StructureRef>, gst::PromiseError>,
+) -> Result<Option<&gst::StructureRef>, String> {
+    match reply {
+        Ok(Some(s)) if s.has_field("error") => Err(format!("{:?}", s.value("error"))),
+        Ok(s) => Ok(s),
+        Err(e) => Err(format!("{e:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stun_url_gets_webrtcbin_form() {
+        assert_eq!(stun_server("stun:stun.l.google.com:19302"), "stun://stun.l.google.com:19302");
+        assert_eq!(stun_server("stun://host:3478"), "stun://host:3478");
+    }
+
+    #[test]
+    fn signals_carry_the_bound_leg() {
+        let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let g = got.clone();
+        let out = WebRtcOut::signals(LegId::for_test(7), move |s| g.lock().unwrap().push(s));
+        (out.answer)("v=0".into());
+        (out.candidate)(0, "candidate:1".into());
+        (out.done)();
+        (out.failed)("x".into());
+        let leg = LegId::for_test(7);
+        assert_eq!(
+            *got.lock().unwrap(),
+            vec![
+                WebRtcSignal::Answer(leg, "v=0".into()),
+                WebRtcSignal::Candidate(leg, 0, "candidate:1".into()),
+                WebRtcSignal::Done(leg),
+                WebRtcSignal::Failed(leg, "x".into()),
+            ]
+        );
+    }
+}

@@ -5,3 +5,4 @@ pub mod secrets;
 pub mod sink;
 pub mod ui;
 pub mod video;
+pub mod webrtc;
