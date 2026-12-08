@@ -104,6 +104,7 @@ struct Shared {
     answer_pings: AtomicBool,
     drop_tx: tokio::sync::broadcast::Sender<()>,
     input_msgs: Mutex<Vec<Vec<u8>>>,
+    print_requests: Mutex<Vec<(String, String)>>,
     mouse_absolute: AtomicBool,
     source_online: AtomicBool,
     ws_delay: std::time::Duration,
@@ -184,6 +185,20 @@ async fn check(State(sh): State<Arc<Shared>>, headers: HeaderMap) -> Response {
     } else {
         StatusCode::UNAUTHORIZED.into_response()
     }
+}
+
+async fn hid_print(
+    State(sh): State<Arc<Shared>>,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+    body: Bytes,
+) -> Response {
+    if sh.auth.is_some() && !sh.cookie_valid(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let text = String::from_utf8_lossy(&body).into_owned();
+    sh.print_requests.lock().unwrap().push((query.unwrap_or_default(), text));
+    (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], r#"{"ok":true,"result":{}}"#).into_response()
 }
 
 struct StreamGuard(Option<Arc<Shared>>);
@@ -471,6 +486,7 @@ impl FakeKvmd {
             answer_pings: AtomicBool::new(true),
             drop_tx: tokio::sync::broadcast::channel(1).0,
             input_msgs: Mutex::new(Vec::new()),
+            print_requests: Mutex::new(Vec::new()),
             mouse_absolute: AtomicBool::new(opts.mouse_absolute),
             source_online: AtomicBool::new(opts.source_online),
             ws_delay: opts.ws_delay,
@@ -490,6 +506,7 @@ impl FakeKvmd {
         let app = Router::new()
             .route("/api/auth/check", get(check))
             .route("/api/auth/login", post(login))
+            .route("/api/hid/print", post(hid_print))
             .route("/api/ws", get(ws_events))
             .route("/api/media/ws", get(ws_media))
             .route("/streamer/stream", get(mjpeg_stream))
@@ -567,6 +584,11 @@ impl FakeKvmd {
     /// Every binary `/api/ws` message received so far, except pings (`[0]`).
     pub fn input_messages(&self) -> Vec<Vec<u8>> {
         self.shared.input_msgs.lock().unwrap().clone()
+    }
+
+    /// `(query, body)` of every `POST /api/hid/print` accepted so far.
+    pub fn print_requests(&self) -> Vec<(String, String)> {
+        self.shared.print_requests.lock().unwrap().clone()
     }
 
     /// Changes the video source state and broadcasts `streamer` and `hid` events.

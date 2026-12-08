@@ -696,3 +696,44 @@ async fn webrtc_key_requests_repeat_until_live() {
     tokio::time::sleep(ms(800)).await;
     assert_eq!(f.janus_key_requests(), live);
 }
+
+/// Calls `print_text` and returns the receiver for the result passed to `done`.
+fn print(h: &SessionHandle, text: &str) -> tokio::sync::oneshot::Receiver<Result<(), kvmd_client::Error>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    h.print_text(
+        text.to_string(),
+        Box::new(move |r| {
+            let _ = tx.send(r);
+        }),
+    );
+    rx
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn print_text_posts_body_with_cookie() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let (h, rec, _sink) = spawn(cfg(&ep, &pin, admin()));
+    rec.wait_for(live, secs(5)).await;
+    let r = tokio::time::timeout(secs(2), print(&h, "héllo\nworld")).await.unwrap().unwrap();
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(f.print_requests(), vec![("limit=0".to_string(), "héllo\nworld".to_string())]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn print_text_while_disconnected_errors() {
+    let ep = Endpoint::new("127.0.0.1", closed_port().port());
+    let (h, rec, _sink) = spawn(cfg(&ep, &Fingerprint([0; 32]), admin()));
+    rec.wait_for(|e| matches!(e, SessionEvent::Status(SessionStatus::Reconnecting { .. })), secs(3)).await;
+    let r = tokio::time::timeout(secs(1), print(&h, "x")).await.unwrap().unwrap();
+    assert!(matches!(r, Err(kvmd_client::Error::Unreachable(_))), "{r:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn print_text_auth_failure_maps_to_auth_required() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let (h, rec, _sink) = spawn(cfg(&ep, &pin, admin()));
+    rec.wait_for(live, secs(5)).await;
+    f.revoke_tokens();
+    let r = tokio::time::timeout(secs(2), print(&h, "x")).await.unwrap().unwrap();
+    assert!(matches!(r, Err(kvmd_client::Error::AuthRequired)), "{r:?}");
+}

@@ -6,6 +6,7 @@ mod video;
 use std::sync::Arc;
 use std::time::Duration;
 
+use http::Method;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -16,6 +17,7 @@ use self::video::{Frames, LegEnv, SharedSink, Video};
 use crate::Error;
 use crate::auth::{AuthToken, Credentials, login};
 use crate::hid::event::InputEvent;
+use crate::http::https_request;
 use crate::input::run_input;
 use crate::janus::WebRtcCtl;
 use crate::media::FrameSink;
@@ -121,12 +123,31 @@ impl LegId {
 
 type OnEvent = Arc<dyn Fn(SessionEvent) + Send + Sync>;
 
+/// Receives the outcome of `SessionHandle::print_text`, exactly once.
+pub type PrintDone = Box<dyn FnOnce(Result<(), Error>) + Send>;
+
 /// Commands from the handle to the running session.
 enum Cmd {
     Keyframe,
     SetStream(StreamMode),
     WebRtc(LegId, WebRtcCtl),
     WebRtcFailed(LegId, String),
+    PrintText(String, PrintDone),
+}
+
+/// Types `text` on the remote machine through `/api/hid/print`. The text is never logged above debug level.
+async fn print_text(ep: Endpoint, pin: Fingerprint, token: Option<AuthToken>, text: String) -> Result<(), Error> {
+    let cookie = token.map(|t| t.cookie_header());
+    let mut headers = vec![("Content-Type", "text/plain; charset=utf-8")];
+    if let Some(c) = &cookie {
+        headers.push(("Cookie", c));
+    }
+    let reply = https_request(&ep, &pin, Method::POST, "/api/hid/print?limit=0", &headers, text.into_bytes()).await?;
+    match reply.status {
+        200 => Ok(()),
+        401 | 403 => Err(Error::AuthRequired),
+        status => Err(Error::Protocol(format!("print: HTTP {status}"))),
+    }
 }
 
 pub struct SessionHandle {
@@ -176,6 +197,16 @@ impl SessionHandle {
     /// The local WebRTC peer of `leg` gave up (ICE/DTLS failure); that leg fails with `reason`.
     pub fn webrtc_failed(&self, leg: LegId, reason: String) {
         let _ = self.cmds.send(Cmd::WebRtcFailed(leg, reason));
+    }
+
+    /// Types `text` on the remote machine. `done` is called exactly once: with the outcome while connected, or
+    /// at once with `Error::Unreachable` when the session is not connected. Never blocks input or video.
+    pub fn print_text(&self, text: String, done: PrintDone) {
+        if let Err(e) = self.cmds.send(Cmd::PrintText(text, done))
+            && let Cmd::PrintText(_, done) = e.0
+        {
+            done(Err(Error::Unreachable("session closed".into())));
+        }
     }
 
     /// Skips a pending back-off sleep, or tears down the current connection and connects again.
@@ -323,11 +354,13 @@ impl Supervisor {
     }
 
     /// Applies commands queued while no connection runs: only a stream change matters then. Keyframe and WebRTC
-    /// commands are dropped on purpose: they belong to a leg that no longer exists.
+    /// commands are dropped on purpose: they belong to a leg that no longer exists. A print fails at once.
     fn absorb_commands(&mut self) {
         while let Ok(cmd) = self.cmds.try_recv() {
-            if let Cmd::SetStream(mode) = cmd {
-                self.video.set_mode(mode);
+            match cmd {
+                Cmd::SetStream(mode) => self.video.set_mode(mode),
+                Cmd::PrintText(_, done) => done(Err(Error::Unreachable("not connected".into()))),
+                _ => {}
             }
         }
     }
@@ -433,6 +466,10 @@ impl Supervisor {
                     Cmd::Keyframe => video.keyframe(),
                     Cmd::SetStream(mode) => video.set_stream(mode, &env).await,
                     Cmd::WebRtc(leg, msg) => video.webrtc(leg, msg),
+                    Cmd::PrintText(text, done) => {
+                        let (ep, pin, token) = (ep.clone(), *pin, token.cloned());
+                        tokio::spawn(async move { done(print_text(ep, pin, token, text).await) });
+                    }
                     Cmd::WebRtcFailed(leg, reason) => {
                         let alive = st.ws_alive(timing.ping_every);
                         video.webrtc_failed(leg, reason, alive, &env).await;
