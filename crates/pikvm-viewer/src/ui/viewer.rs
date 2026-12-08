@@ -12,13 +12,13 @@ use kvmd_client::hid::event::InputEvent;
 use kvmd_client::hid::tracker::PressedTracker;
 use kvmd_client::proto::kvmd::HidState;
 use kvmd_client::session::{SessionConfig, SessionEvent, SessionHandle, SessionStatus, spawn_session};
-use kvmd_client::stream::{LocalSupport, StreamKind, StreamMode};
+use kvmd_client::stream::{LocalSupport, StreamMode};
 use kvmd_client::timing::Timing;
 use tracing::{error, info, warn};
 
 use crate::profiles::{Profile, ProfileStore};
 use crate::secrets::SecretStore;
-use crate::ui::status::{banner_text, status_text, subtitle_text};
+use crate::ui::status::{StreamUiState, status_text};
 use crate::ui::window::ViewerWindow;
 use crate::video::{SinkMode, VideoPipeline, local_support};
 use crate::webrtc::{WebRtcSignal, on_session_event};
@@ -43,12 +43,9 @@ pub(crate) struct PendingLogin {
 pub struct Viewer {
     /// The saved profile. `stream` below is what this run uses, which a `--stream` override can change.
     pub(crate) profile: RefCell<Profile>,
-    stream: Cell<StreamMode>,
+    stream: RefCell<StreamUiState>,
     /// What this machine's GStreamer can play.
     local: LocalSupport,
-    /// The stream that is showing frames, if any.
-    active: Cell<Option<StreamKind>>,
-    live: Cell<bool>,
     pub(crate) store: ProfileStore,
     pub(crate) secrets: Arc<dyn SecretStore>,
     pub(crate) rt: tokio::runtime::Handle,
@@ -108,10 +105,8 @@ impl Viewer {
 
         let viewer = Rc::new(Viewer {
             profile: RefCell::new(profile),
-            stream: Cell::new(stream),
+            stream: RefCell::new(StreamUiState::new(stream)),
             local,
-            active: Cell::new(None),
-            live: Cell::new(false),
             store,
             secrets,
             rt,
@@ -187,8 +182,8 @@ impl Viewer {
             UiMsg::Session(generation, _) if generation != self.generation.get() => {}
             UiMsg::Session(_, SessionEvent::Status(status)) => {
                 info!("status {status:?}");
-                self.live.set(status == SessionStatus::Live);
-                self.update_subtitle();
+                self.stream.borrow_mut().on_live(status == SessionStatus::Live);
+                self.refresh_stream_ui();
                 let name = self.profile.borrow().name.clone();
                 self.win.show_status(status_text(&status, &name).as_deref());
                 if status == SessionStatus::LoginRefused {
@@ -205,18 +200,16 @@ impl Viewer {
             UiMsg::Session(_, SessionEvent::StreamStarting { kind, leg }) => {
                 // The pipeline already switched its branch, on the session's thread, before this event.
                 info!("starting {} ({leg:?})", kind.label());
-                self.active.set(None);
-                self.update_subtitle();
+                self.stream.borrow_mut().on_starting();
+                self.refresh_stream_ui();
             }
             UiMsg::Session(_, SessionEvent::StreamActive(kind)) => {
-                self.active.set(Some(kind));
-                self.win.show_stream_banner(None);
-                self.update_subtitle();
+                self.stream.borrow_mut().on_active(kind);
+                self.refresh_stream_ui();
             }
             UiMsg::Session(_, SessionEvent::StreamFailed { kind, reason, offer_auto }) => {
-                if offer_auto {
-                    self.win.show_stream_banner(Some(&banner_text(kind, &reason)));
-                }
+                self.stream.borrow_mut().on_failed(kind, &reason, offer_auto);
+                self.refresh_stream_ui();
             }
             UiMsg::Session(
                 generation,
@@ -244,16 +237,18 @@ impl Viewer {
         }
     }
 
-    fn update_subtitle(&self) {
-        let active = self.active.get().filter(|_| self.live.get());
-        self.win.set_subtitle(&subtitle_text(self.stream.get(), active));
+    /// Shows the stream state's subtitle and banner.
+    fn refresh_stream_ui(&self) {
+        let s = self.stream.borrow();
+        self.win.set_subtitle(&s.subtitle());
+        self.win.show_stream_banner(s.banner());
     }
 
     /// The user picked `mode` (menu or "Use Auto"): switch the running session, remember it in the profile.
     fn choose_stream(&self, mode: StreamMode) {
-        self.stream.set(mode);
+        self.stream.borrow_mut().on_choose(mode);
         self.win.set_stream_state(mode);
-        self.win.show_stream_banner(None);
+        self.refresh_stream_ui();
         if let Some(s) = self.session.borrow().as_ref() {
             s.set_stream(mode);
         }
@@ -264,8 +259,6 @@ impl Viewer {
                 warn!("saving the profile: {e:#}");
             }
         }
-        drop(profile);
-        self.update_subtitle();
     }
 
     /// Shows `text` on the status card (`None` hides it).
@@ -309,7 +302,7 @@ impl Viewer {
             pin,
             credentials: creds,
             timing: Timing::default(),
-            stream: self.stream.get(),
+            stream: self.stream.borrow().mode,
             local: self.local,
             audio: false,
         };
@@ -330,6 +323,8 @@ impl Viewer {
     /// Shuts the current session down and invalidates its pending events.
     pub(crate) fn stop_session(&self) {
         self.generation.set(self.generation.get() + 1);
+        self.stream.borrow_mut().on_connect();
+        self.refresh_stream_ui();
         if let Some(old) = self.session.borrow_mut().take() {
             self.rt.spawn(old.shutdown());
         }
