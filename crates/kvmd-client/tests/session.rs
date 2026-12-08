@@ -10,6 +10,7 @@ use kvmd_client::auth::{Credentials, Password};
 use kvmd_client::hid::event::InputEvent;
 use kvmd_client::media::FrameSink;
 use kvmd_client::session::{SessionConfig, SessionEvent, SessionStatus, backoff_delay, spawn_session};
+use kvmd_client::stream::FrameKind;
 use kvmd_client::timing::Timing;
 use kvmd_client::tls::{Endpoint, Fingerprint};
 use tokio::runtime::Handle;
@@ -52,7 +53,7 @@ impl Recorder {
 
 struct NullSink;
 impl FrameSink for NullSink {
-    fn frame(&mut self, _key: bool, _data: Bytes) {}
+    fn frame(&mut self, _kind: FrameKind, _data: Bytes) {}
 }
 
 fn cfg(ep: &Endpoint, pin: &Fingerprint, creds: Credentials) -> SessionConfig {

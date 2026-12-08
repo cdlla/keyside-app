@@ -32,6 +32,8 @@ pub struct HidPatch {
 #[derive(Debug, Default, PartialEq)]
 pub struct StreamerPatch {
     pub source_online: Option<bool>,
+    /// `features.h264`: whether the device offers H.264 (WebRTC).
+    pub h264: Option<bool>,
 }
 
 /// Merged HID state.
@@ -81,7 +83,10 @@ pub fn parse_kvmd_text(text: &str) -> Result<KvmdEvent, ProtoError> {
             mouse_online: opt_bool(event, "/mouse/online"),
             mouse_absolute: opt_bool(event, "/mouse/absolute"),
         }),
-        "streamer" => KvmdEvent::Streamer(StreamerPatch { source_online: opt_bool(event, "/streamer/source/online") }),
+        "streamer" => KvmdEvent::Streamer(StreamerPatch {
+            source_online: opt_bool(event, "/streamer/source/online"),
+            h264: opt_bool(event, "/features/h264"),
+        }),
         "pong" => KvmdEvent::Pong,
         _ => KvmdEvent::Unknown,
     })
@@ -127,7 +132,7 @@ mod tests {
                    KvmdEvent::Hid(HidPatch { online: Some(true), keyboard_online: Some(true), mouse_online: Some(true), mouse_absolute: Some(true) }));
         assert_eq!(
             parse_kvmd_text(r#"{"event_type":"streamer","event":{"streamer":{"source":{"online":false}}}}"#).unwrap(),
-            KvmdEvent::Streamer(StreamerPatch { source_online: Some(false) })
+            KvmdEvent::Streamer(StreamerPatch { source_online: Some(false), h264: None })
         );
         assert_eq!(
             parse_kvmd_text(r#"{"event_type":"streamer","event":{"streamer":null}}"#).unwrap(),
@@ -136,6 +141,20 @@ mod tests {
         assert_eq!(parse_kvmd_text(r#"{"event_type":"pong","event":{}}"#).unwrap(), KvmdEvent::Pong);
         assert_eq!(parse_kvmd_text(r#"{"event_type":"atx","event":{}}"#).unwrap(), KvmdEvent::Unknown);
         assert_eq!(parse_kvmd_binary(&[255]), KvmdEvent::Pong);
+    }
+
+    #[test]
+    fn streamer_features_h264() {
+        let p = |h: &str| {
+            parse_kvmd_text(&format!(
+                r#"{{"event_type":"streamer","event":{{{h}"streamer":{{"source":{{"online":true}}}}}}}}"#
+            ))
+            .unwrap()
+        };
+        let patch = |h264| KvmdEvent::Streamer(StreamerPatch { source_online: Some(true), h264 });
+        assert_eq!(p(r#""features":{"h264":true},"#), patch(Some(true)));
+        assert_eq!(p(r#""features":{"h264":false},"#), patch(Some(false)));
+        assert_eq!(p(""), patch(None));
     }
 
     #[test]

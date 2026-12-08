@@ -8,6 +8,7 @@ pub mod input;
 pub mod media;
 pub mod proto;
 pub mod session;
+pub mod stream;
 pub mod timing;
 pub mod tls;
 pub mod ws;

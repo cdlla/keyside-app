@@ -15,6 +15,7 @@ use crate::hid::event::InputEvent;
 use crate::input::run_input;
 use crate::media::{FrameSink, MediaCtl, run_media};
 use crate::proto::kvmd::{HidState, KvmdEvent};
+use crate::stream::FrameKind;
 use crate::timing::Timing;
 use crate::tls::{Endpoint, Fingerprint};
 
@@ -136,12 +137,12 @@ struct Tap {
 }
 
 impl FrameSink for Tap {
-    fn frame(&mut self, key: bool, data: Bytes) {
+    fn frame(&mut self, kind: FrameKind, data: Bytes) {
         if !self.reported {
             self.reported = true;
             let _ = self.first.send(());
         }
-        self.inner.frame(key, data);
+        self.inner.frame(kind, data);
     }
 }
 

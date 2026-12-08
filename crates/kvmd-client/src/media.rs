@@ -9,12 +9,13 @@ use tokio_tungstenite::tungstenite::Message;
 use crate::Error;
 use crate::auth::AuthToken;
 use crate::proto::media::{MediaMsg, PING, REQUEST_KEYFRAME, START_H264, parse_media_binary, parse_media_text};
+use crate::stream::FrameKind;
 use crate::timing::Timing;
 use crate::tls::{EXCHANGE_TIMEOUT, Endpoint, Fingerprint};
 use crate::ws::connect_ws;
 
 pub trait FrameSink: Send + 'static {
-    fn frame(&mut self, key: bool, data: Bytes);
+    fn frame(&mut self, kind: FrameKind, data: Bytes);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,7 +80,7 @@ pub async fn run_media(
                     MediaMsg::Frame { key, data } => {
                         seen_key |= key;
                         if seen_key {
-                            sink.frame(key, data);
+                            sink.frame(FrameKind::H264 { key }, data);
                         }
                     }
                     _ => {}

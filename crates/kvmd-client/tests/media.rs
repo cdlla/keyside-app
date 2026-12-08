@@ -8,6 +8,7 @@ use fake_kvmd::{FakeKvmd, FakeOptions};
 use kvmd_client::Error;
 use kvmd_client::auth::AuthToken;
 use kvmd_client::media::{FrameSink, MediaCtl, run_media};
+use kvmd_client::stream::FrameKind;
 use kvmd_client::tls::{Endpoint, Fingerprint};
 use kvmd_client::ws::{WsStream, connect_ws};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -17,7 +18,8 @@ type Frames = Arc<Mutex<Vec<(bool, Bytes)>>>;
 
 struct Collect(Frames);
 impl FrameSink for Collect {
-    fn frame(&mut self, key: bool, data: Bytes) {
+    fn frame(&mut self, kind: FrameKind, data: Bytes) {
+        let FrameKind::H264 { key } = kind else { panic!("unexpected jpeg") };
         self.0.lock().unwrap().push((key, data));
     }
 }
