@@ -53,9 +53,11 @@ impl BarUse {
         self.pointer_on_bar || self.menu_open
     }
 
-    /// Whether going from `prev` to `next` starts using the bar.
+    /// Whether going from `prev` to `next` starts a use of the bar that needs held input released: the pointer
+    /// arrives on it, or one of its popovers opens (keys still reach the remote with the pointer on the bar, so a
+    /// popover opening then must release them too). A flag falling releases nothing.
     pub fn entering_use(prev: BarUse, next: BarUse) -> bool {
-        !prev.in_use() && next.in_use()
+        (!prev.pointer_on_bar && next.pointer_on_bar) || (!prev.menu_open && next.menu_open)
     }
 }
 
@@ -397,8 +399,8 @@ impl Viewer {
         }
     }
 
-    /// Records whether the bar is in use. When its use begins, everything held on the remote machine is released,
-    /// since the presses and releases that follow go to the bar.
+    /// Records whether the bar is in use. When the pointer arrives on it or one of its popovers opens, everything
+    /// held on the remote machine is released, since the presses and releases that follow go to the bar.
     pub fn set_bar_use(&self, u: BarUse) {
         if BarUse::entering_use(self.bar_use.replace(u), u) {
             for ev in self.tracker.borrow_mut().release_all() {
@@ -442,9 +444,10 @@ mod tests {
     #[test]
     fn bar_use_entering_releases() {
         assert!(BarUse::entering_use(BarUse::default(), ON_BAR));
-        assert!(!BarUse::entering_use(ON_BAR, BOTH));
+        assert!(BarUse::entering_use(ON_BAR, BOTH));
         assert!(!BarUse::entering_use(BOTH, MENU));
         assert!(!BarUse::entering_use(BarUse::default(), BarUse::default()));
+        assert!(BarUse::entering_use(MENU, BOTH));
         assert!(BarUse::entering_use(BarUse::default(), MENU));
     }
 

@@ -297,6 +297,21 @@ mod tests {
     }
 
     #[test]
+    fn held_key_is_released_when_a_popover_opens_with_the_pointer_on_the_bar() {
+        let mut t = PressedTracker::new();
+        // Keys still reach the remote with the pointer on the bar.
+        let (events, _) = route_key(MAPPER, &mut t, CTRL, true, false, ON_BAR);
+        assert_eq!(events, vec![key("ControlLeft", true)]);
+        // A popover opens: what `Viewer::set_bar_use` does.
+        assert!(BarUse::entering_use(ON_BAR, MENU));
+        assert_eq!(t.release_all(), vec![key("ControlLeft", false)]);
+        // The physical release is not sent a second time.
+        let (events, prop) = route_key(MAPPER, &mut t, CTRL, false, false, MENU);
+        assert!(events.is_empty());
+        assert_eq!(prop, glib::Propagation::Proceed);
+    }
+
+    #[test]
     fn keys_go_to_an_open_popover() {
         let mut t = PressedTracker::new();
         for pressed in [true, false] {
