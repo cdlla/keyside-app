@@ -27,14 +27,12 @@ const STREAM_MODES: [StreamMode; 4] = [StreamMode::Auto, StreamMode::Direct, Str
 
 pub struct ViewerWindow {
     window: adw::ApplicationWindow,
-    toolbar: adw::ToolbarView,
     picture: gtk::Picture,
     card: gtk::Label,
     banner: adw::Banner,
     stream_banner: adw::Banner,
     title: adw::WindowTitle,
     stream_action: gio::SimpleAction,
-    fullscreen_action: gio::SimpleAction,
     bar_position_action: gio::SimpleAction,
     placement: Rc<BarPlacement>,
 }
@@ -206,14 +204,10 @@ impl BarPlacement {
     }
 }
 
-fn apply_fullscreen(
-    window: &adw::ApplicationWindow,
-    toolbar: &adw::ToolbarView,
-    placement: &Rc<BarPlacement>,
-    action: &gio::SimpleAction,
-    on: bool,
-) {
-    window.set_fullscreened(on);
+/// Lays the window out for its actual full-screen state. Driven by the window's `fullscreened` property, not by
+/// our own requests, so leaving full screen by other means (the title-bar button, a system shortcut or gesture,
+/// the window manager) restores the header and the docked bar too.
+fn apply_fullscreen(toolbar: &adw::ToolbarView, placement: &Rc<BarPlacement>, action: &gio::SimpleAction, on: bool) {
     toolbar.set_reveal_top_bars(!on);
     toolbar.set_reveal_bottom_bars(!on);
     placement.set_fullscreen(on);
@@ -393,12 +387,19 @@ impl ViewerWindow {
         }
 
         let fullscreen_action = gio::SimpleAction::new_stateful("fullscreen", None, &false.to_variant());
+        fullscreen_action.connect_activate({
+            let window = window.downgrade();
+            move |_, _| {
+                if let Some(window) = window.upgrade() {
+                    window.set_fullscreened(!window.is_fullscreen());
+                }
+            }
+        });
         {
-            let (window, toolbar, weak) = (window.clone(), toolbar.clone(), Rc::downgrade(&placement));
-            fullscreen_action.connect_activate(move |action, _| {
+            let (toolbar, action, weak) = (toolbar.clone(), fullscreen_action.clone(), Rc::downgrade(&placement));
+            window.connect_fullscreened_notify(move |window| {
                 let Some(placement) = weak.upgrade() else { return };
-                let on = !action.state().and_then(|s| s.get::<bool>()).unwrap_or(false);
-                apply_fullscreen(&window, &toolbar, &placement, action, on);
+                apply_fullscreen(&toolbar, &placement, &action, window.is_fullscreen());
             });
         }
         window.add_action(&fullscreen_action);
@@ -420,14 +421,12 @@ impl ViewerWindow {
 
         Rc::new(ViewerWindow {
             window,
-            toolbar,
             picture,
             card,
             banner,
             stream_banner,
             title: window_title,
             stream_action,
-            fullscreen_action,
             bar_position_action,
             placement,
         })
@@ -524,7 +523,7 @@ impl ViewerWindow {
     }
 
     pub fn set_fullscreen(&self, on: bool) {
-        apply_fullscreen(&self.window, &self.toolbar, &self.placement, &self.fullscreen_action, on);
+        self.window.set_fullscreened(on);
     }
 }
 
