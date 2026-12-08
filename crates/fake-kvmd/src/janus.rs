@@ -7,6 +7,15 @@ use axum::extract::ws::{Message, WebSocket};
 use serde_json::{Value, json};
 
 const PLUGIN: &str = "janus.plugin.ustreamer";
+// Error codes mirror janus-gateway's `apierror.h`.
+const ERR_UNKNOWN_REQUEST: u32 = 453;
+const ERR_JSON: u32 = 454;
+const ERR_MISSING_ELEMENT: u32 = 456;
+const ERR_SESSION_NOT_FOUND: u32 = 458;
+const ERR_HANDLE_NOT_FOUND: u32 = 459;
+const ERR_PLUGIN_NOT_FOUND: u32 = 460;
+const ERR_PLUGIN_ATTACH: u32 = 461;
+
 const STUN: &str = "stun:stun.l.google.com:19302";
 
 /// Error injection and feature switches for the fake Janus.
@@ -77,88 +86,174 @@ fn status(name: &str) -> Value {
     json!({"ustreamer": "event", "result": {"status": name}})
 }
 
+fn janus_error(tx: &str, code: u32, reason: &str) -> Value {
+    let mut v = json!({"janus": "error", "error": {"code": code, "reason": reason}});
+    if !tx.is_empty() {
+        v["transaction"] = json!(tx);
+    }
+    v
+}
+
+/// Per-socket protocol state.
+#[derive(Default)]
+struct Conn {
+    session: Option<u64>,
+    handle: Option<u64>,
+    destroyed: bool,
+    watched: bool,
+}
+
+impl Conn {
+    /// The session in the request must be the live one.
+    fn check_session(&self, req: &Value, tx: &str) -> Result<u64, Value> {
+        match (self.session, req["session_id"].as_u64()) {
+            (Some(s), Some(r)) if s == r && !self.destroyed => Ok(s),
+            _ => Err(janus_error(tx, ERR_SESSION_NOT_FOUND, "No such session")),
+        }
+    }
+
+    fn check_handle(&self, req: &Value, tx: &str) -> Result<u64, Value> {
+        match (self.handle, req["handle_id"].as_u64()) {
+            (Some(h), Some(r)) if h == r => Ok(h),
+            _ => Err(janus_error(tx, ERR_HANDLE_NOT_FOUND, "No such handle")),
+        }
+    }
+}
+
+fn handle_request(st: &JanusState, c: &mut Conn, req: &Value) -> Vec<Value> {
+    let tx = req["transaction"].as_str().unwrap_or("").to_string();
+    let Some(kind) = req["janus"].as_str() else {
+        return vec![janus_error(&tx, ERR_MISSING_ELEMENT, "Missing mandatory element (janus)")];
+    };
+    if tx.is_empty() {
+        return vec![janus_error("", ERR_MISSING_ELEMENT, "Missing mandatory element (transaction)")];
+    }
+    if c.destroyed {
+        return vec![janus_error(&tx, ERR_SESSION_NOT_FOUND, "Session was destroyed")];
+    }
+    let mut out = Vec::new();
+    let res: Result<(), Value> = (|| {
+        match kind {
+            "create" => {
+                let s = 1000 + st.ids.fetch_add(1, Ordering::SeqCst) as u64;
+                c.session = Some(s);
+                out.push(json!({"janus": "success", "transaction": tx, "data": {"id": s}}));
+            }
+            "attach" => {
+                let s = c.check_session(req, &tx)?;
+                if req["plugin"] != PLUGIN {
+                    return Err(janus_error(&tx, ERR_PLUGIN_NOT_FOUND, "No such plugin"));
+                }
+                if st.opts.fail_attach {
+                    return Err(janus_error(&tx, ERR_PLUGIN_ATTACH, "Couldn't attach to plugin (fake)"));
+                }
+                let h = 2000 + st.ids.fetch_add(1, Ordering::SeqCst) as u64;
+                c.handle = Some(h);
+                out.push(json!({"janus": "success", "session_id": s, "transaction": tx, "data": {"id": h}}));
+            }
+            "keepalive" => {
+                let s = c.check_session(req, &tx)?;
+                out.push(json!({"janus": "ack", "session_id": s, "transaction": tx}));
+            }
+            "trickle" => {
+                let s = c.check_session(req, &tx)?;
+                c.check_handle(req, &tx)?;
+                out.push(json!({"janus": "ack", "session_id": s, "transaction": tx}));
+            }
+            "message" => {
+                let s = c.check_session(req, &tx)?;
+                let h = c.check_handle(req, &tx)?;
+                out.push(json!({"janus": "ack", "session_id": s, "transaction": tx}));
+                plugin_request(st, c, req, &tx, (s, h), &mut out);
+            }
+            "hangup" => {
+                let s = c.check_session(req, &tx)?;
+                c.check_handle(req, &tx)?;
+                c.watched = false;
+                out.push(json!({"janus": "success", "session_id": s, "transaction": tx}));
+            }
+            "detach" => {
+                let s = c.check_session(req, &tx)?;
+                c.check_handle(req, &tx)?;
+                c.handle = None;
+                c.watched = false;
+                out.push(json!({"janus": "success", "session_id": s, "transaction": tx}));
+            }
+            "destroy" => {
+                let s = c.check_session(req, &tx)?;
+                c.destroyed = true;
+                out.push(json!({"janus": "success", "session_id": s, "transaction": tx}));
+            }
+            _ => return Err(janus_error(&tx, ERR_UNKNOWN_REQUEST, "Unknown request")),
+        }
+        Ok(())
+    })();
+    match res {
+        Ok(()) => out,
+        Err(e) => vec![e],
+    }
+}
+
+fn plugin_request(st: &JanusState, c: &mut Conn, req: &Value, tx: &str, (s, h): (u64, u64), out: &mut Vec<Value>) {
+    match req["body"]["request"].as_str().unwrap_or("") {
+        "features" => out.push(plugin_event(
+            tx,
+            s,
+            h,
+            json!({"ustreamer": "event", "result": {"status": "features", "features": {
+                "audio": st.opts.audio, "mic": false, "camera": {"enabled": false}, "ice": {"url": STUN},
+            }}}),
+            None,
+        )),
+        "watch" => {
+            c.watched = true;
+            let sdp = st.offer_sdp.clone().unwrap_or_else(|| canned_offer(st.opts.audio));
+            out.push(plugin_event(tx, s, h, status("started"), Some(json!({"type": "offer", "sdp": sdp}))));
+        }
+        "start" => {
+            if !c.watched {
+                out.push(plugin_error(tx, s, h, 400, "start without watch"));
+            } else if req["jsep"]["type"] != "answer" || !req["jsep"]["sdp"].is_string() {
+                out.push(plugin_error(tx, s, h, 400, "start needs an answer jsep"));
+            } else {
+                out.push(plugin_event(tx, s, h, status("started"), None));
+                let trickle =
+                    |cand: Value| json!({"janus": "trickle", "session_id": s, "sender": h, "candidate": cand});
+                out.push(trickle(json!({
+                    "candidate": "candidate:1 1 udp 2130706431 127.0.0.1 9 typ host",
+                    "sdpMid": "0", "sdpMLineIndex": 0,
+                })));
+                out.push(trickle(json!({"completed": true})));
+                // Unsolicited, no transaction: clients must tolerate these.
+                out.push(json!({"janus": "webrtcup", "session_id": s, "sender": h}));
+            }
+        }
+        "key_required" => {
+            st.key_requests.fetch_add(1, Ordering::SeqCst);
+        }
+        "stop" => {}
+        _ => out.push(plugin_error(tx, s, h, 405, "Unsupported request")),
+    }
+}
+
 /// Serves one `/janus/ws` socket until it closes.
 pub(crate) async fn serve(mut socket: WebSocket, st: &JanusState) {
     st.sessions.fetch_add(1, Ordering::SeqCst);
     let _guard = SessionGuard(st);
-    let (mut session, mut handle) = (0u64, 0u64);
+    let mut conn = Conn::default();
     while let Some(Ok(msg)) = socket.recv().await {
         let text = match msg {
             Message::Text(t) => t,
             Message::Close(_) => return,
             _ => continue,
         };
-        let Ok(req) = serde_json::from_str::<Value>(text.as_str()) else {
-            continue;
+        let out = match serde_json::from_str::<Value>(text.as_str()) {
+            Ok(req) => {
+                st.requests.lock().unwrap().push(req.clone());
+                handle_request(st, &mut conn, &req)
+            }
+            Err(_) => vec![janus_error("", ERR_JSON, "JSON error: not valid JSON")],
         };
-        st.requests.lock().unwrap().push(req.clone());
-        let tx = req["transaction"].as_str().unwrap_or("").to_string();
-        let ack = json!({"janus": "ack", "session_id": session, "transaction": tx});
-        let mut out: Vec<Value> = Vec::new();
-        match req["janus"].as_str().unwrap_or("") {
-            "create" => {
-                session = 1000 + st.ids.fetch_add(1, Ordering::SeqCst) as u64;
-                out.push(json!({"janus": "success", "transaction": tx, "data": {"id": session}}));
-            }
-            "attach" if st.opts.fail_attach => out.push(json!({
-                "janus": "error", "transaction": tx, "session_id": session,
-                "error": {"code": 450, "reason": "Plugin attach failed (fake)"},
-            })),
-            "attach" if req["plugin"] != PLUGIN => out.push(json!({
-                "janus": "error", "transaction": tx, "session_id": session,
-                "error": {"code": 451, "reason": "No such plugin"},
-            })),
-            "attach" => {
-                handle = 2000 + st.ids.fetch_add(1, Ordering::SeqCst) as u64;
-                out.push(json!({"janus": "success", "session_id": session, "transaction": tx, "data": {"id": handle}}));
-            }
-            "message" => {
-                out.push(ack);
-                match req["body"]["request"].as_str().unwrap_or("") {
-                    "features" => out.push(plugin_event(
-                        &tx,
-                        session,
-                        handle,
-                        json!({"ustreamer": "event", "result": {"status": "features", "features": {
-                            "audio": st.opts.audio, "mic": false, "camera": {"enabled": false}, "ice": {"url": STUN},
-                        }}}),
-                        None,
-                    )),
-                    "watch" => {
-                        let sdp = st.offer_sdp.clone().unwrap_or_else(|| canned_offer(st.opts.audio));
-                        out.push(plugin_event(
-                            &tx,
-                            session,
-                            handle,
-                            status("started"),
-                            Some(json!({"type": "offer", "sdp": sdp})),
-                        ));
-                    }
-                    "start" => {
-                        out.push(plugin_event(&tx, session, handle, status("started"), None));
-                        let trickle = |c: Value| json!({"janus": "trickle", "session_id": session, "sender": handle, "candidate": c});
-                        out.push(trickle(json!({
-                            "candidate": "candidate:1 1 udp 2130706431 127.0.0.1 9 typ host",
-                            "sdpMid": "0", "sdpMLineIndex": 0,
-                        })));
-                        out.push(trickle(json!({"completed": true})));
-                    }
-                    "key_required" => {
-                        st.key_requests.fetch_add(1, Ordering::SeqCst);
-                    }
-                    "stop" => {}
-                    _ => out.push(plugin_error(&tx, session, handle, 405, "Unsupported request")),
-                }
-            }
-            "trickle" | "keepalive" => out.push(ack),
-            "hangup" | "detach" | "destroy" => {
-                out.push(json!({"janus": "success", "session_id": session, "transaction": tx}));
-            }
-            _ => out.push(json!({
-                "janus": "error", "transaction": tx,
-                "error": {"code": 453, "reason": "Unknown request"},
-            })),
-        }
         for v in out {
             if socket.send(Message::text(v.to_string())).await.is_err() {
                 return;

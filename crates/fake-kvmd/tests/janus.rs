@@ -1,5 +1,7 @@
 //! Fake Janus signalling, exercised with a raw tungstenite client (no `kvmd-client`).
 
+// rustls deprecates `ring::default_provider()` in favour of post-quantum providers; the fake pins `ring`
+// explicitly (see server.rs), so the tests do the same.
 #![allow(deprecated)]
 
 use std::sync::Arc;
@@ -257,7 +259,7 @@ async fn janus_attach_failure() {
     let r = recv(&mut ws).await;
     assert_eq!(r["janus"], "error");
     assert_eq!(r["transaction"], "t2");
-    assert!(r["error"]["code"].is_number());
+    assert_eq!(r["error"]["code"], 461);
     assert!(r["error"]["reason"].is_string());
 }
 
@@ -269,7 +271,8 @@ async fn janus_attach_wrong_plugin_is_error() {
     send(&mut ws, json!({"janus":"create","transaction":"t1"})).await;
     let s = recv(&mut ws).await["data"]["id"].as_u64().unwrap();
     send(&mut ws, json!({"janus":"attach","plugin":"janus.plugin.other","session_id":s,"transaction":"t2"})).await;
-    assert_eq!(recv(&mut ws).await["janus"], "error");
+    let r = recv(&mut ws).await;
+    assert_eq!((r["janus"].as_str(), r["error"]["code"].as_u64()), (Some("error"), Some(460)));
 }
 
 #[tokio::test]
@@ -302,6 +305,12 @@ async fn janus_records_answer_and_trickle() {
     let done = recv(&mut ws).await;
     assert_eq!(done["janus"], "trickle");
     assert_eq!(done["candidate"]["completed"], true);
+    // Unsolicited event, no transaction.
+    let up = recv(&mut ws).await;
+    assert_eq!(up["janus"], "webrtcup");
+    assert_eq!(up["sender"], h.h);
+    assert_eq!(up["session_id"], h.s);
+    assert!(up.get("transaction").is_none());
 
     let cand = json!({"candidate":"candidate:1 1 udp 1 127.0.0.1 9 typ host","sdpMid":"0","sdpMLineIndex":0});
     send(&mut ws, json!({"janus":"trickle","session_id":h.s,"handle_id":h.h,"transaction":"t5","candidate":cand}))
@@ -351,4 +360,114 @@ async fn custom_offer_sdp_is_used() {
         start(FakeOptions { offer_sdp: Some("v=0\r\ncustom\r\n".into()), ..Default::default() }).await;
     let w = plugin(&mut ws, &h, "t3", json!({"request":"watch","params":{}})).await;
     assert_eq!(w["jsep"]["sdp"], "v=0\r\ncustom\r\n");
+}
+
+async fn expect_error(ws: &mut Ws, tx: &str, code: u64) {
+    let r = recv(ws).await;
+    assert_eq!(r["janus"], "error", "{r}");
+    assert_eq!(r["transaction"], tx);
+    assert_eq!(r["error"]["code"], code, "{r}");
+    assert!(r["error"]["reason"].is_string());
+}
+
+#[tokio::test]
+async fn janus_rejects_wrong_or_missing_handle() {
+    let (_fake, mut ws, h) = start(FakeOptions::default()).await;
+    let mut m = msg(&h, "e1", json!({"request":"features"}));
+    m["handle_id"] = json!(h.h + 1);
+    send(&mut ws, m).await;
+    expect_error(&mut ws, "e1", 459).await;
+    let mut m = msg(&h, "e2", json!({"request":"features"}));
+    m.as_object_mut().unwrap().remove("handle_id");
+    send(&mut ws, m).await;
+    expect_error(&mut ws, "e2", 459).await;
+    send(
+        &mut ws,
+        json!({"janus":"trickle","session_id":h.s,"handle_id":h.h+1,"transaction":"e3","candidate":{"completed":true}}),
+    )
+    .await;
+    expect_error(&mut ws, "e3", 459).await;
+    send(&mut ws, json!({"janus":"hangup","session_id":h.s,"transaction":"e4"})).await;
+    expect_error(&mut ws, "e4", 459).await;
+    // A wrong session is 458.
+    let mut m = msg(&h, "e5", json!({"request":"features"}));
+    m["session_id"] = json!(h.s + 1);
+    send(&mut ws, m).await;
+    expect_error(&mut ws, "e5", 458).await;
+    send(&mut ws, json!({"janus":"keepalive","session_id":h.s+1,"transaction":"e6"})).await;
+    expect_error(&mut ws, "e6", 458).await;
+    // The real ids still work.
+    plugin(&mut ws, &h, "ok", json!({"request":"features"})).await;
+}
+
+#[tokio::test]
+async fn janus_rejects_requests_before_create() {
+    let fake = FakeKvmd::start(FakeOptions::default()).await.unwrap();
+    let cookie = login(&fake).await;
+    let mut ws = connect(&fake, Some(&cookie), true).await.unwrap();
+    send(
+        &mut ws,
+        json!({"janus":"message","session_id":1,"handle_id":2,"transaction":"b1","body":{"request":"features"}}),
+    )
+    .await;
+    expect_error(&mut ws, "b1", 458).await;
+    send(&mut ws, json!({"janus":"attach","plugin":"janus.plugin.ustreamer","transaction":"b2"})).await;
+    expect_error(&mut ws, "b2", 458).await;
+}
+
+#[tokio::test]
+async fn janus_rejects_requests_after_detach_and_destroy() {
+    let (_fake, mut ws, h) = start(FakeOptions::default()).await;
+    send(&mut ws, json!({"janus":"detach","session_id":h.s,"handle_id":h.h,"transaction":"d1"})).await;
+    assert_eq!(recv(&mut ws).await["janus"], "success");
+    send(&mut ws, msg(&h, "d2", json!({"request":"features"}))).await;
+    expect_error(&mut ws, "d2", 459).await;
+    send(&mut ws, json!({"janus":"destroy","session_id":h.s,"transaction":"d3"})).await;
+    assert_eq!(recv(&mut ws).await["janus"], "success");
+    send(&mut ws, json!({"janus":"keepalive","session_id":h.s,"transaction":"d4"})).await;
+    expect_error(&mut ws, "d4", 458).await;
+    send(&mut ws, json!({"janus":"create","transaction":"d5"})).await;
+    expect_error(&mut ws, "d5", 458).await;
+}
+
+#[tokio::test]
+async fn janus_start_needs_answer_jsep_and_watch() {
+    let (_fake, mut ws, h) = start(FakeOptions::default()).await;
+    // No jsep.
+    let ev = plugin(&mut ws, &h, "s1", json!({"request":"start"})).await;
+    assert_eq!(ev["plugindata"]["data"]["error_code"], 400);
+    // Answer without a prior watch.
+    let mut m = msg(&h, "s2", json!({"request":"start"}));
+    m["jsep"] = json!({"type":"answer","sdp":"v=0\r\n"});
+    send(&mut ws, m).await;
+    assert_eq!(recv(&mut ws).await["janus"], "ack");
+    assert_eq!(recv(&mut ws).await["plugindata"]["data"]["error_code"], 400);
+    // After watch, a jsep of the wrong type is still refused.
+    plugin(&mut ws, &h, "s3", json!({"request":"watch","params":{}})).await;
+    let mut m = msg(&h, "s4", json!({"request":"start"}));
+    m["jsep"] = json!({"type":"offer","sdp":"v=0\r\n"});
+    send(&mut ws, m).await;
+    assert_eq!(recv(&mut ws).await["janus"], "ack");
+    assert_eq!(recv(&mut ws).await["plugindata"]["data"]["error_code"], 400);
+    // Nothing was accepted: the next frame is the reply to this keepalive, not a trickle.
+    send(&mut ws, json!({"janus":"keepalive","session_id":h.s,"transaction":"s5"})).await;
+    let r = recv(&mut ws).await;
+    assert_eq!((r["janus"].as_str(), r["transaction"].as_str()), (Some("ack"), Some("s5")));
+}
+
+#[tokio::test]
+async fn janus_malformed_frames() {
+    let fake = FakeKvmd::start(FakeOptions::default()).await.unwrap();
+    let cookie = login(&fake).await;
+    let mut ws = connect(&fake, Some(&cookie), true).await.unwrap();
+    ws.send(Message::text("not json")).await.unwrap();
+    let r = recv(&mut ws).await;
+    assert_eq!((r["janus"].as_str(), r["error"]["code"].as_u64()), (Some("error"), Some(454)));
+    send(&mut ws, json!({"janus":"create"})).await;
+    let r = recv(&mut ws).await;
+    assert_eq!((r["janus"].as_str(), r["error"]["code"].as_u64()), (Some("error"), Some(456)));
+    send(&mut ws, json!({"transaction":"m1"})).await;
+    expect_error(&mut ws, "m1", 456).await;
+    send(&mut ws, json!({"janus":"bogus","transaction":"m2"})).await;
+    expect_error(&mut ws, "m2", 453).await;
 }
