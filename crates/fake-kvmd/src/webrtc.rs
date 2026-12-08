@@ -129,8 +129,10 @@ impl Sender {
                 let _ = tx.send(RtcEvent::Failed("webrtcbin could not create an offer".into()));
                 return;
             };
-            wb.emit_by_name::<()>("set-local-description", &[&offer, &None::<gst::Promise>]);
+            // The offer goes first: gathering starts on another thread as soon as the description is set, and no
+            // candidate may reach the client before the offer.
             let _ = tx.send(RtcEvent::Offer(offer.sdp().to_string()));
+            wb.emit_by_name::<()>("set-local-description", &[&offer, &None::<gst::Promise>]);
         });
         webrtcbin.emit_by_name::<()>("create-offer", &[&None::<gst::Structure>, &promise]);
 

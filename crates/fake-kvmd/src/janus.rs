@@ -1,6 +1,5 @@
 //! Fake Janus signalling for `janus.plugin.ustreamer` (`/janus/ws`). A canned offer, or with the `webrtc` feature
 //! and `FakeOptions.webrtc_media` real media from `webrtcbin`.
-#![cfg_attr(not(feature = "webrtc"), allow(dead_code))]
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,6 +36,7 @@ pub struct JanusOptions {
 }
 
 /// What the real WebRTC sender needs from the server.
+#[cfg_attr(not(feature = "webrtc"), allow(dead_code))]
 pub(crate) struct MediaSource {
     pub aus: Arc<Vec<AccessUnit>>,
     pub fps: u32,
@@ -45,6 +45,7 @@ pub(crate) struct MediaSource {
 }
 
 /// What a sending pipeline reports back to its socket.
+#[cfg_attr(not(feature = "webrtc"), allow(dead_code))]
 pub(crate) enum RtcEvent {
     Offer(String),
     Candidate { mline: u32, candidate: String },
@@ -128,6 +129,7 @@ struct Conn {
     handle: Option<u64>,
     destroyed: bool,
     watched: bool,
+    #[cfg_attr(not(feature = "webrtc"), allow(dead_code))]
     /// Where the sending pipeline reports to this socket.
     events: UnboundedSender<RtcEvent>,
     /// Transaction of the pending `watch`, answered when the offer is ready.

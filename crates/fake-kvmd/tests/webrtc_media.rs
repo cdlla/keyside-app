@@ -249,6 +249,10 @@ async fn receiver_gets_h264_buffers_over_webrtc() {
     assert!(offer.contains("profile-level-id=42c0"), "constrained baseline: {offer}");
     assert!(!offer.contains("a=candidate"), "the offer carries no candidates: {offer}");
 
+    // The first message after `watch` was the offer, so no trickle preceded it.
+    let offer_mids: Vec<String> =
+        offer.lines().filter_map(|l| l.strip_prefix("a=mid:")).map(|m| m.trim().to_string()).collect();
+    assert!(!offer_mids.is_empty());
     let mut receiver = Receiver::new();
     let answer = receiver.answer(&offer);
     let mut start = msg(&h, "s", json!({"request":"start"}));
@@ -277,6 +281,10 @@ async fn receiver_gets_h264_buffers_over_webrtc() {
                         completed = true;
                     } else {
                         server_candidates += 1;
+                        assert!(
+                            offer_mids.iter().any(|m| c["sdpMid"] == m.as_str()),
+                            "sdpMid {} is not an m-line mid of the offer {offer_mids:?}", c["sdpMid"]
+                        );
                         let mline = c["sdpMLineIndex"].as_u64().unwrap() as u32;
                         receiver.rx.emit_by_name::<()>("add-ice-candidate", &[&mline, &c["candidate"].as_str().unwrap()]);
                     }
@@ -286,5 +294,5 @@ async fn receiver_gets_h264_buffers_over_webrtc() {
         }
     }
     assert!(server_candidates > 0, "no trickled candidates from the server");
-    let _ = completed;
+    assert!(completed, "no completed marker from the server");
 }
