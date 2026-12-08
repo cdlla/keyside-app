@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use adw::prelude::*;
 use gtk::gdk;
@@ -37,6 +38,80 @@ enum UiMsg {
 
 /// The bar's activity while text is being typed.
 const TYPING: &str = "Typing…";
+/// How long a notice (`Viewer::show_notice`) stays in the bar's activity slot.
+const NOTICE_FOR: Duration = Duration::from_secs(5);
+
+/// What the bar's activity slot shows: a passing notice, else the playing macro (with Stop), else "Typing…".
+/// A newer activity (a macro starting, more text to type) replaces the notice; an activity ending doesn't.
+#[derive(Default, Debug)]
+pub(crate) struct Activity {
+    /// "Playing <name>…" while a macro plays.
+    playing: Option<String>,
+    /// How many `print_text` calls have not reported back yet.
+    typing: u32,
+    /// The notice showing, with its id.
+    notice: Option<(u64, String)>,
+    /// The id of the latest notice.
+    last_notice: u64,
+}
+
+impl Activity {
+    pub fn macro_started(&mut self, name: &str) {
+        self.notice = None;
+        self.playing = Some(format!("Playing {name}…"));
+    }
+
+    pub fn macro_ended(&mut self) {
+        self.playing = None;
+    }
+
+    pub fn typing_started(&mut self) {
+        self.notice = None;
+        self.typing += 1;
+    }
+
+    pub fn typing_ended(&mut self) {
+        self.typing = self.typing.saturating_sub(1);
+    }
+
+    /// Whether text sent to kvmd's typer hasn't been accepted (or refused) yet.
+    pub fn typing(&self) -> bool {
+        self.typing > 0
+    }
+
+    /// Shows `text` in place of any other activity until `notice_ended` with the returned id, or until a newer
+    /// activity or notice replaces it.
+    pub fn notice(&mut self, text: String) -> u64 {
+        self.last_notice += 1;
+        self.notice = Some((self.last_notice, text));
+        self.last_notice
+    }
+
+    /// The time of notice `id` is up. Returns whether it was still showing; if it was replaced meanwhile, nothing
+    /// changes.
+    pub fn notice_ended(&mut self, id: u64) -> bool {
+        if self.notice.as_ref().is_some_and(|(n, _)| *n == id) {
+            self.notice = None;
+            return true;
+        }
+        false
+    }
+
+    pub fn has_notice(&self) -> bool {
+        self.notice.is_some()
+    }
+
+    /// The text to show, and whether it gets a Stop button.
+    pub fn shown(&self) -> Option<(&str, bool)> {
+        if let Some((_, text)) = &self.notice {
+            return Some((text, false));
+        }
+        if let Some(playing) = &self.playing {
+            return Some((playing, true));
+        }
+        self.typing().then_some((TYPING, false))
+    }
+}
 
 /// What to do once the session reports `LoginSucceeded` (set by the login dialog).
 pub(crate) struct PendingLogin {
@@ -107,8 +182,10 @@ pub struct Viewer {
     playback: RefCell<Playback>,
     /// The pending timeout of the playing macro's next step.
     macro_timer: RefCell<Option<glib::SourceId>>,
-    /// How many `print_text` calls have not reported back yet.
-    typing: Cell<u32>,
+    /// What the bar's activity slot shows.
+    activity: RefCell<Activity>,
+    /// Ends the notice in the bar's activity slot.
+    notice_timer: RefCell<Option<glib::SourceId>>,
     tx: async_channel::Sender<UiMsg>,
 }
 
@@ -171,7 +248,8 @@ impl Viewer {
             bar_use: Cell::new(BarUse::default()),
             playback: RefCell::default(),
             macro_timer: RefCell::new(None),
-            typing: Cell::new(0),
+            activity: RefCell::default(),
+            notice_timer: RefCell::new(None),
             tx,
         });
 
@@ -448,10 +526,12 @@ impl Viewer {
 
     /// Plays the profile's macro at `index`, stopping (and releasing) any macro already playing first. A macro that
     /// can't be played (unknown key, over the event limit) is ignored.
-    /// While text is being typed, macros don't play: their keys would mix into the text.
+    /// While "Typing…" shows (kvmd hasn't yet accepted text sent to its typer), macros don't play. kvmd queues HID
+    /// events in order, so this mainly keeps the bar's activity simple: it doesn't stop a macro's keys from following
+    /// text that kvmd accepted but is still typing.
     pub fn play_macro(self: &Rc<Self>, index: usize) {
-        if self.typing.get() > 0 {
-            debug!("not playing macro {index}: text is being typed");
+        if self.activity.borrow().typing() {
+            debug!("not playing macro {index}: text is being sent to the typer");
             return;
         }
         let Some(saved) = self.profile.borrow().macros.get(index).cloned() else { return };
@@ -462,7 +542,8 @@ impl Viewer {
         for ev in released {
             self.send(ev);
         }
-        self.win.bar().set_activity(Some(&format!("Playing {}…", saved.name)), true);
+        self.activity.borrow_mut().macro_started(&saved.name);
+        self.refresh_activity();
         self.schedule_macro_step();
     }
 
@@ -478,32 +559,58 @@ impl Viewer {
         self.playback.borrow().is_playing()
     }
 
-    /// After playback has stopped: cancels its timer, sends `released` and clears the bar's activity.
+    /// After playback has stopped: cancels its timer, sends `released` and takes "Playing…" off the bar.
     fn end_playback(&self, released: Vec<InputEvent>) {
         self.cancel_macro_timer();
         for ev in released {
             self.send(ev);
         }
-        self.show_typing_activity();
+        self.activity.borrow_mut().macro_ended();
+        self.refresh_activity();
     }
 
-    /// Shows "Typing…" in the bar while text is being typed, otherwise no activity. Not for use while a macro plays.
-    fn show_typing_activity(&self) {
-        self.win.bar().set_activity((self.typing.get() > 0).then_some(TYPING), false);
+    /// Shows the current activity in the bar, and keeps the bar revealed while a notice shows.
+    fn refresh_activity(&self) {
+        let activity = self.activity.borrow();
+        let shown = activity.shown();
+        self.win.bar().set_activity(shown.map(|(t, _)| t), shown.is_some_and(|(_, stop)| stop));
+        self.win.reveal_bar_for_notice(activity.has_notice());
+    }
+
+    /// Shows the one-line `text` in the bar's activity slot for 5 s, without a Stop button, in place of any other
+    /// activity. In unpinned full screen the bar is revealed meanwhile. A newer activity replaces it.
+    pub(crate) fn show_notice(self: &Rc<Self>, text: &str) {
+        if let Some(id) = self.notice_timer.borrow_mut().take() {
+            id.remove();
+        }
+        let id = self.activity.borrow_mut().notice(text.to_owned());
+        self.refresh_activity();
+        let weak = Rc::downgrade(self);
+        let source = glib::timeout_add_local_once(NOTICE_FOR, move || {
+            let Some(v) = weak.upgrade() else { return };
+            // The source is gone once it has fired: forget it without removing it.
+            v.notice_timer.borrow_mut().take();
+            let ended = v.activity.borrow_mut().notice_ended(id);
+            if ended {
+                v.refresh_activity();
+            }
+        });
+        *self.notice_timer.borrow_mut() = Some(source);
     }
 
     /// Types `text` on the remote machine with kvmd's typer. A playing macro is stopped first (its releases go out
-    /// before the text). The bar shows "Typing…" until kvmd answers; an error shows in the stream banner for 5 s.
-    pub fn type_text(&self, text: String) {
+    /// before the text). The bar shows "Typing…" until kvmd accepts the text, which can be before the remote has
+    /// finished typing it; an error shows in the bar's activity slot for 5 s.
+    pub fn type_text(self: &Rc<Self>, text: String) {
         self.stop_macro();
         debug!("typing {} characters", text.chars().count());
         let session = self.session.borrow();
         let Some(s) = session.as_ref() else {
-            self.win.show_notice(&type_error(&kvmd_client::Error::Unreachable("not connected".into())));
+            self.show_notice(&type_error(&kvmd_client::Error::Unreachable("not connected".into())));
             return;
         };
-        self.typing.set(self.typing.get() + 1);
-        self.show_typing_activity();
+        self.activity.borrow_mut().typing_started();
+        self.refresh_activity();
         let tx = self.tx.clone();
         s.print_text(
             text,
@@ -513,17 +620,17 @@ impl Viewer {
         );
     }
 
-    /// A `print_text` has reported back.
-    fn printed(&self, result: Result<(), kvmd_client::Error>) {
-        self.typing.set(self.typing.get().saturating_sub(1));
-        if !self.macro_playing() {
-            self.show_typing_activity();
-        }
+    /// A `print_text` has reported back: kvmd accepted the text (it may still be typing it) or refused it.
+    fn printed(self: &Rc<Self>, result: Result<(), kvmd_client::Error>) {
+        self.activity.borrow_mut().typing_ended();
         match result {
-            Ok(()) => debug!("text typed"),
+            Ok(()) => {
+                debug!("text accepted by the typer");
+                self.refresh_activity();
+            }
             Err(e) => {
                 warn!("typing text: {e}");
-                self.win.show_notice(&type_error(&e));
+                self.show_notice(&type_error(&e));
             }
         }
     }
@@ -593,7 +700,7 @@ impl Viewer {
     }
 }
 
-/// The banner line for a failed `print_text`.
+/// The bar's notice for a failed `print_text`.
 fn type_error(e: &kvmd_client::Error) -> String {
     format!("Couldn't type the text: {e}")
 }
@@ -606,6 +713,74 @@ mod tests {
     fn type_error_is_one_line() {
         let e = kvmd_client::Error::Unreachable("not connected".into());
         assert_eq!(type_error(&e), "Couldn't type the text: unreachable: not connected");
+    }
+
+    fn shown(a: &Activity) -> Option<(String, bool)> {
+        a.shown().map(|(t, stop)| (t.to_owned(), stop))
+    }
+
+    fn text(t: &str, stoppable: bool) -> Option<(String, bool)> {
+        Some((t.to_owned(), stoppable))
+    }
+
+    #[test]
+    fn notice_shows_until_its_time_is_up() {
+        let mut a = Activity::default();
+        assert_eq!(shown(&a), None);
+        let id = a.notice("Couldn't type the text: x".into());
+        assert!(a.has_notice());
+        assert_eq!(shown(&a), text("Couldn't type the text: x", false));
+        assert!(a.notice_ended(id));
+        assert!(!a.has_notice());
+        assert_eq!(shown(&a), None);
+    }
+
+    #[test]
+    fn newer_activity_replaces_the_notice_and_its_timer_leaves_it_alone() {
+        let mut a = Activity::default();
+        let id = a.notice("Couldn't type the text: x".into());
+        a.macro_started("Login");
+        assert!(!a.has_notice());
+        assert_eq!(shown(&a), text("Playing Login…", true));
+        assert!(!a.notice_ended(id), "the old notice's timer must not clear the macro");
+        assert_eq!(shown(&a), text("Playing Login…", true));
+        a.macro_ended();
+
+        let id = a.notice("Couldn't type the text: x".into());
+        a.typing_started();
+        assert_eq!(shown(&a), text(TYPING, false));
+        assert!(!a.notice_ended(id));
+        assert_eq!(shown(&a), text(TYPING, false));
+    }
+
+    #[test]
+    fn a_newer_notice_outlives_the_older_ones_timer() {
+        let mut a = Activity::default();
+        let old = a.notice("first".into());
+        let new = a.notice("second".into());
+        assert!(!a.notice_ended(old));
+        assert_eq!(shown(&a), text("second", false));
+        assert!(a.notice_ended(new));
+        assert_eq!(shown(&a), None);
+    }
+
+    #[test]
+    fn typing_that_ends_during_a_notice_leaves_it_and_other_typing_returns_after() {
+        let mut a = Activity::default();
+        a.typing_started();
+        a.typing_started();
+        // The first print fails: its error covers "Typing…" for the second.
+        a.typing_ended();
+        let id = a.notice("Couldn't type the text: x".into());
+        assert!(a.typing());
+        assert_eq!(shown(&a), text("Couldn't type the text: x", false));
+        assert!(a.notice_ended(id));
+        assert_eq!(shown(&a), text(TYPING, false));
+        a.typing_ended();
+        assert!(!a.typing());
+        assert_eq!(shown(&a), None);
+        a.typing_ended();
+        assert!(!a.typing(), "never below zero");
     }
 
     const ON_BAR: BarUse = BarUse { pointer_on_bar: true, menu_open: false };

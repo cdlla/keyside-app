@@ -23,6 +23,8 @@ pub struct BarReveal {
     menu: bool,
     /// A dialog opened from the bar is open.
     dialog: bool,
+    /// A notice is showing in the bar's activity slot.
+    notice: bool,
     /// Latched visibility while in unpinned full screen.
     shown: bool,
     /// Shown by a handle tap: stays until `tap_outside`.
@@ -47,6 +49,7 @@ impl BarReveal {
             on_bar: false,
             menu: false,
             dialog: false,
+            notice: false,
             shown: true,
             tapped: false,
             show_at: None,
@@ -116,8 +119,23 @@ impl BarReveal {
         self.held_open_changed(now);
     }
 
+    /// A notice (an error from the Text menu) started or ended. While it shows, the bar is shown and held like with
+    /// an open popover; afterwards the usual hiding rules apply.
+    pub fn notice(&mut self, on: bool, now: Instant) {
+        if on == self.notice {
+            return;
+        }
+        self.notice = on;
+        if on {
+            self.shown = true;
+            self.show_at = None;
+        }
+        self.held_open_changed(now);
+    }
+
+    /// Something keeps the bar up: an open popover or dialog from it, or a notice in it.
     fn held_open(&self) -> bool {
-        self.menu || self.dialog
+        self.menu || self.dialog || self.notice
     }
 
     fn held_open_changed(&mut self, now: Instant) {
@@ -367,6 +385,63 @@ mod tests {
         assert!(b.poll(u));
         assert!(b.poll(u + ms(999)));
         assert!(!b.poll(u + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn notice_reveals_a_hidden_bar_then_normal_hiding_resumes() {
+        let t = Instant::now();
+        let mut b = hidden_fullscreen(t);
+        b.notice(true, t);
+        assert!(b.poll(t));
+        assert_eq!(b.next_deadline(), None, "nothing hides it while the notice shows");
+        assert!(b.poll(t + ms(4999)));
+        let end = t + Duration::from_secs(5);
+        b.notice(false, end);
+        assert!(b.poll(end + ms(999)));
+        assert!(!b.poll(end + HIDE_AFTER));
+    }
+
+    #[test]
+    fn notice_ending_with_the_pointer_on_the_bar_keeps_it() {
+        let t = Instant::now();
+        let mut b = hidden_fullscreen(t);
+        b.notice(true, t);
+        b.pointer_on_bar(true, t + ms(100));
+        b.notice(false, t + Duration::from_secs(5));
+        assert!(b.poll(t + Duration::from_secs(30)));
+        let leave = t + Duration::from_secs(30);
+        b.pointer_on_bar(false, leave);
+        assert!(!b.poll(leave + HIDE_AFTER));
+    }
+
+    #[test]
+    fn notice_while_windowed_or_pinned_changes_nothing_visible() {
+        let t = Instant::now();
+        let mut b = BarReveal::new();
+        b.notice(true, t);
+        assert!(b.poll(t + Duration::from_secs(60)));
+        // Entering full screen during the notice doesn't flash-hide; it hides after the notice like any other.
+        b.set_fullscreen(true, t + Duration::from_secs(1));
+        assert_eq!(b.next_deadline(), None);
+        let end = t + Duration::from_secs(5);
+        b.notice(false, end);
+        assert!(!b.poll(end + HIDE_AFTER));
+        let mut p = BarReveal::new();
+        p.set_pinned(true, t);
+        p.set_fullscreen(true, t);
+        p.notice(true, t);
+        p.notice(false, t);
+        assert!(p.poll(t + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn tap_outside_leaves_the_bar_while_a_notice_shows() {
+        let t = Instant::now();
+        let mut b = hidden_fullscreen(t);
+        b.tap_handle(t);
+        b.notice(true, t);
+        b.tap_outside(t + ms(10));
+        assert!(b.visible());
     }
 
     #[test]
