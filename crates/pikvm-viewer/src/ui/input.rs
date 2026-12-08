@@ -35,6 +35,35 @@ pub(crate) fn stops_macro(playing: bool, pressed: bool) -> bool {
     playing && pressed
 }
 
+/// What one key event does with respect to macro playback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StopKey {
+    /// Route it as usual (`route_key`).
+    Route,
+    /// It stops the playing macro and is consumed.
+    StopMacro,
+    /// An auto-repeat or the release of the key that stopped a macro: consumed, since the remote never saw the
+    /// press.
+    Swallow,
+}
+
+/// Decides what a key event does while a macro may be `playing`. `stopper` remembers the key whose press stopped a
+/// macro until that key is released, so its auto-repeats (which arrive once nothing plays) and its release are
+/// consumed too.
+pub(crate) fn stop_key(stopper: &mut Option<u32>, playing: bool, keycode: u32, pressed: bool) -> StopKey {
+    if *stopper == Some(keycode) {
+        if !pressed {
+            *stopper = None;
+        }
+        return StopKey::Swallow;
+    }
+    if stops_macro(playing, pressed) {
+        *stopper = Some(keycode);
+        return StopKey::StopMacro;
+    }
+    StopKey::Route
+}
+
 /// Routes one key press or release. Presses reach the remote machine only when no dialog is visible and no bar
 /// popover is open; releases of held keys always do, so nothing sticks. With a dialog or popover up the key is
 /// left to it (arrows, Enter and Esc navigate or close the popover). Returns the events to send and whether
@@ -69,14 +98,21 @@ fn move_event(picture: &gtk::Picture, x: f64, y: f64) -> Option<InputEvent> {
 
 pub fn attach(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>) {
     let tracker = viewer.tracker.clone();
-    attach_keyboard(viewer, win, &tracker);
-    attach_focus(viewer, win, &tracker);
+    // The key that stopped a macro, while it is held (see `stop_key`).
+    let stopper: Rc<Cell<Option<u32>>> = Rc::default();
+    attach_keyboard(viewer, win, &tracker, &stopper);
+    attach_focus(viewer, win, &tracker, &stopper);
     attach_mouse(viewer, win, &tracker);
     attach_touch(viewer, win, &tracker);
     attach_scroll(viewer, win);
 }
 
-fn attach_keyboard(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<RefCell<PressedTracker>>) {
+fn attach_keyboard(
+    viewer: &Rc<Viewer>,
+    win: &Rc<ViewerWindow>,
+    tracker: &Rc<RefCell<PressedTracker>>,
+    stopper: &Rc<Cell<Option<u32>>>,
+) {
     let Some(platform) = KeyPlatform::current() else {
         tracing::warn!("keyboard forwarding is not supported on this platform; keys are not sent");
         return;
@@ -84,11 +120,19 @@ fn attach_keyboard(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<Ref
     let key = gtk::EventControllerKey::new();
     key.set_propagation_phase(gtk::PropagationPhase::Capture);
     let handle = {
-        let (viewer, window, tracker) = (viewer.clone(), win.window().clone(), tracker.clone());
+        let (viewer, window, tracker, stopper) =
+            (viewer.clone(), win.window().clone(), tracker.clone(), stopper.clone());
         move |keycode: u32, pressed: bool| -> glib::Propagation {
-            if stops_macro(viewer.macro_playing(), pressed) {
-                viewer.stop_macro();
-                return glib::Propagation::Stop;
+            let mut stop = stopper.get();
+            let action = stop_key(&mut stop, viewer.macro_playing(), keycode, pressed);
+            stopper.set(stop);
+            match action {
+                StopKey::StopMacro => {
+                    viewer.stop_macro();
+                    return glib::Propagation::Stop;
+                }
+                StopKey::Swallow => return glib::Propagation::Stop,
+                StopKey::Route => {}
             }
             let dialog = window.visible_dialog().is_some();
             let mapper = KeyMapper { platform, swap_cmd_ctrl: viewer.profile.borrow().swap_cmd_ctrl };
@@ -108,10 +152,17 @@ fn attach_keyboard(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<Ref
     win.window().add_controller(key);
 }
 
-fn attach_focus(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<RefCell<PressedTracker>>) {
-    let (viewer, tracker) = (viewer.clone(), tracker.clone());
+fn attach_focus(
+    viewer: &Rc<Viewer>,
+    win: &Rc<ViewerWindow>,
+    tracker: &Rc<RefCell<PressedTracker>>,
+    stopper: &Rc<Cell<Option<u32>>>,
+) {
+    let (viewer, tracker, stopper) = (viewer.clone(), tracker.clone(), stopper.clone());
     win.window().connect_is_active_notify(move |w| {
         if !w.is_active() {
+            // Its release may happen elsewhere; a later press of that key is a new one.
+            stopper.set(None);
             for ev in tracker.borrow_mut().release_all() {
                 viewer.send(ev);
             }
@@ -379,6 +430,30 @@ mod tests {
         let mut t = PressedTracker::new();
         let (events, _) = route_key(MAPPER, &mut t, KEY_A, false, false, IDLE);
         assert!(events.is_empty());
+    }
+
+    #[test]
+    fn the_key_that_stops_a_macro_is_swallowed_with_its_repeats_and_release() {
+        let mut stopper = None;
+        assert_eq!(stop_key(&mut stopper, true, KEY_A, true), StopKey::StopMacro);
+        // Auto-repeat presses arrive with no macro playing any more: still swallowed.
+        assert_eq!(stop_key(&mut stopper, false, KEY_A, true), StopKey::Swallow);
+        assert_eq!(stop_key(&mut stopper, false, KEY_A, true), StopKey::Swallow);
+        // Other keys go to the remote as usual meanwhile.
+        assert_eq!(stop_key(&mut stopper, false, CTRL, true), StopKey::Route);
+        assert_eq!(stop_key(&mut stopper, false, CTRL, false), StopKey::Route);
+        // Its release is swallowed too (the remote never saw the press), and ends the swallowing.
+        assert_eq!(stop_key(&mut stopper, false, KEY_A, false), StopKey::Swallow);
+        assert_eq!(stopper, None);
+        assert_eq!(stop_key(&mut stopper, false, KEY_A, true), StopKey::Route);
+        assert_eq!(stop_key(&mut stopper, false, KEY_A, false), StopKey::Route);
+    }
+
+    #[test]
+    fn releases_never_stop_a_macro() {
+        let mut stopper = None;
+        assert_eq!(stop_key(&mut stopper, true, KEY_A, false), StopKey::Route);
+        assert_eq!(stopper, None);
     }
 
     #[test]
