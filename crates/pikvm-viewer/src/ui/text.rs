@@ -18,6 +18,24 @@ pub fn needs_confirm(text: &str) -> bool {
     text.chars().count() > CONFIRM_ABOVE
 }
 
+/// The most text typed at once, in bytes of UTF-8. Bounds the memory held and the upload (kvmd's web server
+/// refuses request bodies over 1 MiB by default).
+pub const MAX_TEXT_BYTES: usize = 256 * 1024;
+
+/// The bar's notice for text over `MAX_TEXT_BYTES`.
+pub const TOO_LONG: &str = "Text is too long to type";
+
+/// Whether text of `bytes` bytes of UTF-8 is over the cap.
+pub fn too_long(bytes: usize) -> bool {
+    bytes > MAX_TEXT_BYTES
+}
+
+/// Whether text of `chars` characters is surely over the cap, before its bytes are known: a character is at least
+/// one byte.
+pub fn too_many_chars(chars: usize) -> bool {
+    chars > MAX_TEXT_BYTES
+}
+
 /// The confirmation asked before typing `n` characters.
 pub fn confirm_text(n: usize) -> String {
     format!("Type {} characters on the remote machine?", thousands(n))
@@ -55,6 +73,12 @@ pub(crate) fn install(viewer: &Rc<Viewer>) {
         let clipboard = gdk::Display::clipboard(&WidgetExt::display(v.window().window()));
         gtk::glib::spawn_future_local(async move {
             let text = match clipboard.read_text_future().await {
+                // Checked before it is copied or counted.
+                Ok(Some(text)) if too_long(text.len()) => {
+                    debug!("not pasting the clipboard: {} bytes is over the cap", text.len());
+                    v.show_notice(TOO_LONG);
+                    return;
+                }
                 Ok(Some(text)) => text.to_string(),
                 Ok(None) => return,
                 Err(e) => {
@@ -135,10 +159,18 @@ fn open_type_text(viewer: &Rc<Viewer>) {
         let (weak, dialog, buffer) = (Rc::downgrade(viewer), dialog.downgrade(), view.buffer());
         type_button.connect_clicked(move |_| {
             let Some(v) = weak.upgrade() else { return };
-            let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).to_string();
+            // Over the cap by its character count alone: not copied out at all.
+            let chars = usize::try_from(buffer.char_count()).unwrap_or(0);
+            let text = (!too_many_chars(chars))
+                .then(|| buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).to_string());
             if let Some(d) = dialog.upgrade() {
                 d.close();
             }
+            let Some(text) = text.filter(|t| !too_long(t.len())) else {
+                debug!("not typing entered text: over the cap");
+                v.show_notice(TOO_LONG);
+                return;
+            };
             if text.is_empty() {
                 return;
             }
@@ -160,6 +192,27 @@ mod tests {
         assert!(!needs_confirm(&"é".repeat(1024)));
         assert!(needs_confirm(&"é".repeat(1025)));
         assert!(!needs_confirm(""));
+    }
+
+    #[test]
+    fn text_cap_counts_utf8_bytes() {
+        assert_eq!(MAX_TEXT_BYTES, 256 * 1024);
+        assert!(!too_long(0));
+        assert!(!too_long("a".repeat(MAX_TEXT_BYTES).len()));
+        assert!(too_long("a".repeat(MAX_TEXT_BYTES + 1).len()));
+        // 2-byte characters: half as many fit.
+        assert!(!too_long("é".repeat(MAX_TEXT_BYTES / 2).len()));
+        assert!(too_long("é".repeat(MAX_TEXT_BYTES / 2 + 1).len()));
+    }
+
+    #[test]
+    fn text_cap_by_char_count_never_rejects_text_that_fits() {
+        // A buffer's character count is checked before its text is copied out: more characters than the cap
+        // always means more bytes, and fewer characters may still be too many bytes (checked after the copy).
+        assert!(!too_many_chars(MAX_TEXT_BYTES));
+        assert!(too_many_chars(MAX_TEXT_BYTES + 1));
+        let s = "€".repeat(MAX_TEXT_BYTES / 3 + 1);
+        assert!(!too_many_chars(s.chars().count()) && too_long(s.len()));
     }
 
     #[test]
