@@ -7,13 +7,15 @@ use adw::prelude::*;
 use gtk::gdk;
 use gtk::glib;
 use kvmd_client::hid::event::{InputEvent, MouseButton};
-#[cfg(target_os = "linux")]
-use kvmd_client::hid::keys::code_for_evdev;
+use kvmd_client::hid::keyboard::{KeyMapper, KeyPlatform};
 use kvmd_client::hid::pointer::{ScrollAccumulator, fit_rect, to_absolute};
 use kvmd_client::hid::tracker::PressedTracker;
 
 use crate::ui::viewer::Viewer;
 use crate::ui::window::ViewerWindow;
+
+/// macOS hardware keycode (kVK_CapsLock).
+const MAC_CAPS_LOCK: u32 = 0x39;
 
 /// Pointer events are sent unless the PiKVM reports a relative-only mouse.
 pub fn pointer_enabled(viewer: &Viewer) -> bool {
@@ -42,22 +44,28 @@ pub fn attach(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>) {
     attach_scroll(viewer, win);
 }
 
-#[cfg(target_os = "linux")]
 fn attach_keyboard(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<RefCell<PressedTracker>>) {
+    let Some(platform) = KeyPlatform::current() else {
+        tracing::warn!("keyboard forwarding is not supported on this platform; keys are not sent");
+        return;
+    };
     let key = gtk::EventControllerKey::new();
     key.set_propagation_phase(gtk::PropagationPhase::Capture);
     let handle = {
         let (viewer, window, tracker) = (viewer.clone(), win.window().clone(), tracker.clone());
         move |keycode: u32, pressed: bool| -> glib::Propagation {
-            // Releases are always forwarded so a key held when a dialog opens cannot stick.
+            // Releases are always forwarded so a key held when a dialog opens cannot stick. A macOS Caps Lock
+            // event (press or release) is a separate physical tap, so it counts as a press here.
             let dialog = window.visible_dialog().is_some();
-            if dialog && pressed {
+            let caps_tap = platform == KeyPlatform::Mac && keycode == MAC_CAPS_LOCK;
+            if dialog && (pressed || caps_tap) {
                 return glib::Propagation::Proceed;
             }
-            let Some(code) = keycode.checked_sub(8).and_then(|c| u16::try_from(c).ok()).and_then(code_for_evdev) else {
+            let mapper = KeyMapper { platform, swap_cmd_ctrl: viewer.profile.borrow().swap_cmd_ctrl };
+            let Some(events) = mapper.handle(&mut tracker.borrow_mut(), keycode, pressed) else {
                 return glib::Propagation::Proceed;
             };
-            if let Some(ev) = tracker.borrow_mut().key(code, pressed) {
+            for ev in events {
                 viewer.send(ev);
             }
             if dialog { glib::Propagation::Proceed } else { glib::Propagation::Stop }
@@ -69,11 +77,6 @@ fn attach_keyboard(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<Ref
         handle(keycode, false);
     });
     win.window().add_controller(key);
-}
-
-#[cfg(not(target_os = "linux"))]
-fn attach_keyboard(_: &Rc<Viewer>, _: &Rc<ViewerWindow>, _: &Rc<RefCell<PressedTracker>>) {
-    tracing::warn!("keyboard forwarding is only supported on Linux; keys are not sent");
 }
 
 fn attach_focus(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<RefCell<PressedTracker>>) {

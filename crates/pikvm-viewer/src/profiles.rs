@@ -18,6 +18,9 @@ pub struct Profile {
     pub fingerprint: Option<String>,
     #[serde(default)]
     pub uses_2fa: bool,
+    /// Swap Command and Control when forwarding keys.
+    #[serde(default)]
+    pub swap_cmd_ctrl: bool,
 }
 
 pub(crate) fn default_port() -> u16 {
@@ -127,7 +130,19 @@ mod tests {
             user: "admin".into(),
             fingerprint: None,
             uses_2fa: false,
+            swap_cmd_ctrl: false,
         }
+    }
+
+    #[test]
+    fn old_profile_without_swap_loads() {
+        let f: ProfilesFile = toml::from_str("[[profile]]\nname = \"a\"\nhost = \"h\"\nuser = \"u\"\n").unwrap();
+        assert!(!f.profiles[0].swap_cmd_ctrl);
+        let mut q = p("a");
+        q.swap_cmd_ctrl = true;
+        let s = toml::to_string(&ProfilesFile { profiles: vec![q] }).unwrap();
+        let back: ProfilesFile = toml::from_str(&s).unwrap();
+        assert!(back.profiles[0].swap_cmd_ctrl);
     }
 
     #[test]

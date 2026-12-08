@@ -40,6 +40,9 @@ struct Cli {
     /// Pinned leaf certificate SHA-256, 64 hex digits, optionally colon-separated.
     #[arg(long, requires = "add", value_parser = parse_fingerprint)]
     fingerprint: Option<String>,
+    /// Swap Command and Control when forwarding keys (with --add).
+    #[arg(long, requires = "add")]
+    swap_cmd_ctrl: bool,
     /// Read the password from stdin instead of prompting.
     #[arg(long, conflicts_with = "list")]
     password_stdin: bool,
@@ -62,8 +65,13 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, St
             user: cli.user.ok_or("--user is required with --add")?,
             fingerprint: cli.fingerprint,
             uses_2fa: false,
+            swap_cmd_ctrl: cli.swap_cmd_ctrl,
         };
         return Ok(Command::Add { profile, password_stdin: cli.password_stdin });
+    }
+    if cli.swap_cmd_ctrl {
+        // clap's `requires` ignores a defaulted bool flag, so enforce it here.
+        return Err("--swap-cmd-ctrl requires --add".into());
     }
     let name = cli.profile.ok_or("one of --profile, --add or --list is required")?;
     Ok(Command::Open { name, password_stdin: cli.password_stdin })
@@ -116,11 +124,24 @@ mod tests {
                     port: 8443,
                     user: "admin".into(),
                     fingerprint: Some("ab".repeat(32)),
-                    uses_2fa: false
+                    uses_2fa: false,
+                    swap_cmd_ctrl: false
                 },
                 password_stdin: true
             })
         );
+    }
+
+    #[test]
+    fn add_with_swap() {
+        let base = ["--add", "w", "--host", "kvm.example", "--user", "u"];
+        let swap = |extra: &[&str]| match parse_args(args(&[&base[..], extra].concat())) {
+            Ok(Command::Add { profile, .. }) => profile.swap_cmd_ctrl,
+            other => panic!("{other:?}"),
+        };
+        assert!(swap(&["--swap-cmd-ctrl"]));
+        assert!(!swap(&[]));
+        assert!(parse_args(args(&["--profile", "a", "--swap-cmd-ctrl"])).is_err());
     }
 
     #[test]
@@ -140,6 +161,7 @@ mod tests {
             user: "u".into(),
             fingerprint: None,
             uses_2fa: false,
+            swap_cmd_ctrl: false,
         }];
         assert_eq!(unknown_profile_message("x", &known), "No profile named 'x'. Known profiles: a");
         assert_eq!(unknown_profile_message("x", &[]), "No profile named 'x'. Known profiles: (none)");
