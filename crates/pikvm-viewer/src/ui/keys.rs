@@ -86,12 +86,28 @@ pub struct ComboCapture {
     held: Vec<&'static str>,
 }
 
+/// What a key event means to the capture dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureOutcome {
+    /// Keep capturing.
+    Continue,
+    /// A bare Esc (no other key held): close the dialog like Cancel.
+    Cancel,
+}
+
 impl ComboCapture {
-    /// Feeds one local key event, mapped to remote codes the way the session would map it.
-    pub fn key(&mut self, mapper: KeyMapper, keycode: u32, pressed: bool) {
-        let Some(events) = mapper.handle(&mut self.tracker, keycode, pressed, true) else { return };
+    /// Feeds one local key event, mapped to remote codes the way the session would map it. A bare Esc is not
+    /// recorded and asks for the dialog to close; Esc with another key held is captured like any key.
+    pub fn key(&mut self, mapper: KeyMapper, keycode: u32, pressed: bool) -> CaptureOutcome {
+        let Some(events) = mapper.handle(&mut self.tracker, keycode, pressed, true) else {
+            return CaptureOutcome::Continue;
+        };
         for ev in events {
             let InputEvent::Key { code, pressed } = ev else { continue };
+            if pressed && code == "Escape" && self.held.is_empty() {
+                self.tracker.key(code, false);
+                return CaptureOutcome::Cancel;
+            }
             if pressed {
                 if self.held.is_empty() {
                     self.codes.clear();
@@ -104,6 +120,7 @@ impl ComboCapture {
                 self.held.retain(|c| *c != code);
             }
         }
+        CaptureOutcome::Continue
     }
 
     /// The captured codes once every key is released; `None` while keys are held or nothing has been pressed.
@@ -212,9 +229,16 @@ fn open_send_combo(viewer: &Rc<Viewer>, platform: KeyPlatform) {
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let on_key = {
         let (capture, shown, send, save) = (capture.clone(), shown.clone(), send.clone(), save.clone());
+        let dialog = dialog.downgrade();
         move |keycode: u32, pressed: bool| {
             let mut c = capture.borrow_mut();
-            c.key(mapper, keycode, pressed);
+            if c.key(mapper, keycode, pressed) == CaptureOutcome::Cancel {
+                drop(c);
+                if let Some(d) = dialog.upgrade() {
+                    d.close();
+                }
+                return;
+            }
             if let Some(label) = c.label() {
                 shown.set_label(&label);
             }
@@ -306,6 +330,7 @@ mod tests {
 
     // Linux hardware keycodes (evdev + 8).
     const CTRL: u32 = 29 + 8;
+    const ESC: u32 = 1 + 8;
     const ALT: u32 = 56 + 8;
     const F2: u32 = 60 + 8;
     const KEY_A: u32 = 30 + 8;
@@ -462,6 +487,32 @@ mod tests {
         assert_eq!(c.label().as_deref(), Some("A"));
         c.key(LINUX, KEY_A, false);
         assert_eq!(c.codes(), Some(&["KeyA"][..]));
+    }
+
+    #[test]
+    fn bare_esc_cancels_without_recording() {
+        let mut session = PressedTracker::new();
+        let mut c = ComboCapture::default();
+        let (sent, _) = route_key(LINUX, &mut session, ESC, true, true, BarUse::default());
+        assert!(sent.is_empty());
+        assert_eq!(c.key(LINUX, ESC, true), CaptureOutcome::Cancel);
+        assert_eq!(c.codes(), None);
+        assert_eq!(c.label(), None);
+        // Its release, if it arrives before the dialog is gone, records and sends nothing either.
+        let (sent, _) = route_key(LINUX, &mut session, ESC, false, true, BarUse::default());
+        assert!(sent.is_empty());
+        assert_eq!(c.key(LINUX, ESC, false), CaptureOutcome::Continue);
+        assert_eq!(c.codes(), None);
+    }
+
+    #[test]
+    fn esc_with_another_key_held_is_captured() {
+        let mut c = ComboCapture::default();
+        for (keycode, pressed) in [(CTRL, true), (ESC, true), (ESC, false), (CTRL, false)] {
+            assert_eq!(c.key(LINUX, keycode, pressed), CaptureOutcome::Continue);
+        }
+        assert_eq!(c.codes(), Some(&["ControlLeft", "Escape"][..]));
+        assert_eq!(c.label().as_deref(), Some("Ctrl + Escape"));
     }
 
     #[test]
