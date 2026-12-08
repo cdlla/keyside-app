@@ -48,13 +48,19 @@ async fn main() -> anyhow::Result<()> {
     };
     let fake = FakeKvmd::start(opts).await?;
     println!("listening=https://{} fingerprint={}", fake.addr(), fake.fingerprint_colon_hex());
-    let mut printed = 0;
+    let (mut printed, mut prints_seen) = (0, 0);
     loop {
         let msgs = fake.input_messages();
         for m in &msgs[printed..] {
             println!("input {}", describe_input(m));
         }
         printed = msgs.len();
+        // Only the length of typed text: it may hold anything the user pasted.
+        let prints = fake.print_requests();
+        for (_, text) in &prints[prints_seen..] {
+            println!("print {} chars", text.chars().count());
+        }
+        prints_seen = prints.len();
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }

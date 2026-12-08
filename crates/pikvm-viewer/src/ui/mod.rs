@@ -5,5 +5,6 @@ pub mod dialogs;
 pub mod input;
 pub mod keys;
 pub mod status;
+pub mod text;
 pub mod viewer;
 pub mod window;

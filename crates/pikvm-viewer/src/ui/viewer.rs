@@ -31,7 +31,12 @@ enum UiMsg {
     /// Local WebRTC signalling (answer, candidates) for the session of the given generation.
     WebRtc(u64, WebRtcSignal),
     PipelineError(String),
+    /// The outcome of a `print_text` (Paste clipboard, Type text…).
+    Printed(Result<(), kvmd_client::Error>),
 }
+
+/// The bar's activity while text is being typed.
+const TYPING: &str = "Typing…";
 
 /// What to do once the session reports `LoginSucceeded` (set by the login dialog).
 pub(crate) struct PendingLogin {
@@ -102,6 +107,8 @@ pub struct Viewer {
     playback: RefCell<Playback>,
     /// The pending timeout of the playing macro's next step.
     macro_timer: RefCell<Option<glib::SourceId>>,
+    /// How many `print_text` calls have not reported back yet.
+    typing: Cell<u32>,
     tx: async_channel::Sender<UiMsg>,
 }
 
@@ -164,6 +171,7 @@ impl Viewer {
             bar_use: Cell::new(BarUse::default()),
             playback: RefCell::default(),
             macro_timer: RefCell::new(None),
+            typing: Cell::new(0),
             tx,
         });
 
@@ -240,6 +248,7 @@ impl Viewer {
         });
 
         crate::ui::keys::install(&viewer);
+        crate::ui::text::install(&viewer);
         crate::ui::input::attach(&viewer, &viewer.win);
         viewer.win.window().present();
         viewer
@@ -298,6 +307,7 @@ impl Viewer {
                     signal.apply(s);
                 }
             }
+            UiMsg::Printed(result) => self.printed(result),
             UiMsg::PipelineError(text) => {
                 error!("pipeline error: {text}");
                 if let Some(s) = self.session.borrow().as_ref() {
@@ -438,7 +448,12 @@ impl Viewer {
 
     /// Plays the profile's macro at `index`, stopping (and releasing) any macro already playing first. A macro that
     /// can't be played (unknown key, over the event limit) is ignored.
+    /// While text is being typed, macros don't play: their keys would mix into the text.
     pub fn play_macro(self: &Rc<Self>, index: usize) {
+        if self.typing.get() > 0 {
+            debug!("not playing macro {index}: text is being typed");
+            return;
+        }
         let Some(saved) = self.profile.borrow().macros.get(index).cloned() else { return };
         let Some(schedule) = playable_schedule(&saved) else { return };
         debug!("playing macro {index} ({} steps)", schedule.len());
@@ -469,7 +484,48 @@ impl Viewer {
         for ev in released {
             self.send(ev);
         }
-        self.win.bar().set_activity(None, false);
+        self.show_typing_activity();
+    }
+
+    /// Shows "Typing…" in the bar while text is being typed, otherwise no activity. Not for use while a macro plays.
+    fn show_typing_activity(&self) {
+        self.win.bar().set_activity((self.typing.get() > 0).then_some(TYPING), false);
+    }
+
+    /// Types `text` on the remote machine with kvmd's typer. A playing macro is stopped first (its releases go out
+    /// before the text). The bar shows "Typing…" until kvmd answers; an error shows in the stream banner for 5 s.
+    pub fn type_text(&self, text: String) {
+        self.stop_macro();
+        debug!("typing {} characters", text.chars().count());
+        let session = self.session.borrow();
+        let Some(s) = session.as_ref() else {
+            self.win.show_notice(&type_error(&kvmd_client::Error::Unreachable("not connected".into())));
+            return;
+        };
+        self.typing.set(self.typing.get() + 1);
+        self.show_typing_activity();
+        let tx = self.tx.clone();
+        s.print_text(
+            text,
+            Box::new(move |result| {
+                let _ = tx.send_blocking(UiMsg::Printed(result));
+            }),
+        );
+    }
+
+    /// A `print_text` has reported back.
+    fn printed(&self, result: Result<(), kvmd_client::Error>) {
+        self.typing.set(self.typing.get().saturating_sub(1));
+        if !self.macro_playing() {
+            self.show_typing_activity();
+        }
+        match result {
+            Ok(()) => debug!("text typed"),
+            Err(e) => {
+                warn!("typing text: {e}");
+                self.win.show_notice(&type_error(&e));
+            }
+        }
     }
 
     fn cancel_macro_timer(&self) {
@@ -534,9 +590,20 @@ impl Viewer {
     }
 }
 
+/// The banner line for a failed `print_text`.
+fn type_error(e: &kvmd_client::Error) -> String {
+    format!("Couldn't type the text: {e}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn type_error_is_one_line() {
+        let e = kvmd_client::Error::Unreachable("not connected".into());
+        assert_eq!(type_error(&e), "Couldn't type the text: unreachable: not connected");
+    }
 
     const ON_BAR: BarUse = BarUse { pointer_on_bar: true, menu_open: false };
     const MENU: BarUse = BarUse { pointer_on_bar: false, menu_open: true };

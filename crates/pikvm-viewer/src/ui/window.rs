@@ -2,7 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
@@ -24,6 +24,11 @@ const CSS: &str = ".video-area { background: black; }\n\
 const NEEDS_WEBRTC: &str = "needs GStreamer WebRTC plugins (libnice)";
 const NEEDS_JPEG: &str = "needs GStreamer JPEG plugins";
 
+/// The failed-stream banner's button.
+const USE_AUTO: &str = "Use Auto";
+/// How long a one-line notice (`show_notice`) stays in the stream banner.
+const NOTICE_FOR: Duration = Duration::from_secs(5);
+
 const STREAM_MODES: [StreamMode; 4] = [StreamMode::Auto, StreamMode::Direct, StreamMode::WebRtc, StreamMode::Mjpeg];
 
 pub struct ViewerWindow {
@@ -32,6 +37,10 @@ pub struct ViewerWindow {
     card: gtk::Label,
     banner: adw::Banner,
     stream_banner: adw::Banner,
+    /// What the stream banner shows, between the stream state and a passing notice.
+    stream_banner_state: RefCell<StreamBannerState>,
+    /// Ends the notice shown in the stream banner.
+    notice_timer: RefCell<Option<glib::SourceId>>,
     title: adw::WindowTitle,
     stream_action: gio::SimpleAction,
     bar_position_action: gio::SimpleAction,
@@ -39,6 +48,38 @@ pub struct ViewerWindow {
 }
 
 type BarUseCallback = Box<dyn Fn(BarUse)>;
+
+/// The stream banner's content: the stream state's banner, which a short notice can cover for a while. A change of
+/// the stream state's banner ends the notice (the newer state wins); repeating the same banner leaves it up.
+#[derive(Default, Debug)]
+struct StreamBannerState {
+    stream: Option<String>,
+    notice: bool,
+}
+
+impl StreamBannerState {
+    /// Records the stream state's banner; returns whether to show it now.
+    fn set_stream(&mut self, text: Option<&str>) -> bool {
+        let changed = self.stream.as_deref() != text;
+        self.stream = text.map(str::to_owned);
+        if self.notice && !changed {
+            return false;
+        }
+        self.notice = false;
+        true
+    }
+
+    /// A notice covers the stream state's banner.
+    fn notice_shown(&mut self) {
+        self.notice = true;
+    }
+
+    /// The notice's time is up: the stream state's banner to show again, or `None` if a newer state already
+    /// replaced the notice.
+    fn notice_ended(&mut self) -> Option<Option<&str>> {
+        std::mem::take(&mut self.notice).then_some(self.stream.as_deref())
+    }
+}
 
 /// Where the command bar sits and whether it is revealed. Windowed, it is part of the layout on its side: under
 /// the header (top), a bottom bar (bottom), or a strip beside the video (left, right). In full screen it floats
@@ -406,7 +447,7 @@ impl ViewerWindow {
         toolbar.add_top_bar(&top);
         toolbar.add_top_bar(&banner);
         let stream_banner = adw::Banner::new("");
-        stream_banner.set_button_label(Some("Use Auto"));
+        stream_banner.set_button_label(Some(USE_AUTO));
         stream_banner.set_revealed(false);
         toolbar.add_top_bar(&stream_banner);
         let bottom = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -531,6 +572,8 @@ impl ViewerWindow {
             card,
             banner,
             stream_banner,
+            stream_banner_state: RefCell::default(),
+            notice_timer: RefCell::new(None),
             title: window_title,
             stream_action,
             bar_position_action,
@@ -635,12 +678,47 @@ impl ViewerWindow {
         self.placement.set_position(pos);
     }
 
-    /// Shows the failed-stream banner with `text`, or hides it for `None`.
+    /// Shows the failed-stream banner with `text`, or hides it for `None`. A different banner replaces a notice
+    /// still on show; the same one waits for the notice to end.
     pub fn show_stream_banner(&self, text: Option<&str>) {
+        if !self.stream_banner_state.borrow_mut().set_stream(text) {
+            return;
+        }
+        if let Some(id) = self.notice_timer.borrow_mut().take() {
+            id.remove();
+        }
+        self.apply_stream_banner(text);
+    }
+
+    fn apply_stream_banner(&self, text: Option<&str>) {
         if let Some(t) = text {
             self.stream_banner.set_title(t);
         }
+        self.stream_banner.set_button_label(Some(USE_AUTO));
         self.stream_banner.set_revealed(text.is_some());
+    }
+
+    /// Shows the one-line `text`, without a button, in the stream banner for 5 s; then the banner goes back to the
+    /// stream state's, unless that changed meanwhile.
+    pub fn show_notice(self: &Rc<Self>, text: &str) {
+        if let Some(id) = self.notice_timer.borrow_mut().take() {
+            id.remove();
+        }
+        self.stream_banner_state.borrow_mut().notice_shown();
+        self.stream_banner.set_title(text);
+        self.stream_banner.set_button_label(None);
+        self.stream_banner.set_revealed(true);
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(NOTICE_FOR, move || {
+            let Some(w) = weak.upgrade() else { return };
+            // The source is gone once it has fired: forget it without removing it.
+            w.notice_timer.borrow_mut().take();
+            let restore = w.stream_banner_state.borrow_mut().notice_ended().map(|t| t.map(str::to_owned));
+            if let Some(text) = restore {
+                w.apply_stream_banner(text.as_deref());
+            }
+        });
+        *self.notice_timer.borrow_mut() = Some(id);
     }
 
     /// Calls `f` when the banner's "Use Auto" button is pressed.
@@ -664,6 +742,22 @@ impl ViewerWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notice_waits_for_the_same_stream_banner_and_yields_to_a_new_one() {
+        let mut s = StreamBannerState::default();
+        assert!(s.set_stream(Some("failed")));
+        s.notice_shown();
+        // The same state repeated (another status event) leaves the notice up; it comes back afterwards.
+        assert!(!s.set_stream(Some("failed")));
+        assert_eq!(s.notice_ended(), Some(Some("failed")));
+
+        s.notice_shown();
+        // A new state replaces the notice at once, and the notice's timer then restores nothing.
+        assert!(s.set_stream(None));
+        assert_eq!(s.notice_ended(), None);
+        assert!(s.set_stream(None));
+    }
 
     #[test]
     fn at_edge_per_position() {

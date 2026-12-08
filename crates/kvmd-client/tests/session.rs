@@ -720,6 +720,20 @@ async fn print_text_posts_body_with_cookie() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn print_text_sends_multiline_unicode_byte_exact() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let (h, rec, _sink) = spawn(cfg(&ep, &pin, admin()));
+    rec.wait_for(live, secs(5)).await;
+    let text = "héllo\nwörld ✓\r\n\ttab";
+    let r = tokio::time::timeout(secs(2), print(&h, text)).await.unwrap().unwrap();
+    assert!(r.is_ok(), "{r:?}");
+    let requests = f.print_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].0, "limit=0");
+    assert_eq!(requests[0].1.as_bytes(), text.as_bytes());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn print_text_while_disconnected_errors() {
     let ep = Endpoint::new("127.0.0.1", closed_port().port());
     let (h, rec, _sink) = spawn(cfg(&ep, &Fingerprint([0; 32]), admin()));

@@ -465,7 +465,7 @@ pub(crate) fn install(viewer: &Rc<Viewer>) {
 }
 
 /// A dialog body: `content` above a right-aligned row of `buttons`, inside a header-bar toolbar view.
-fn dialog_view(content: &[&gtk::Widget], buttons: &[&gtk::Button]) -> adw::ToolbarView {
+pub(crate) fn dialog_view(content: &[&gtk::Widget], buttons: &[&gtk::Button]) -> adw::ToolbarView {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     row.set_halign(gtk::Align::End);
     for b in buttons {
@@ -486,7 +486,7 @@ fn dialog_view(content: &[&gtk::Widget], buttons: &[&gtk::Button]) -> adw::Toolb
     view
 }
 
-fn close_on_click(button: &gtk::Button, dialog: &adw::Dialog) {
+pub(crate) fn close_on_click(button: &gtk::Button, dialog: &adw::Dialog) {
     let dialog = dialog.downgrade();
     button.connect_clicked(move |_| {
         if let Some(d) = dialog.upgrade() {

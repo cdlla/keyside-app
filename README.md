@@ -6,7 +6,7 @@ On macOS, Command maps to the remote Meta (Super) key and Option to Alt; add a p
 
 ## Stream modes
 
-The viewer can get the picture four ways. Pick one with `--stream <auto|direct|webrtc|mjpeg>` (saved with `--add`; with `--profile` it applies to that run only) or from the window menu's Stream section, which also saves the choice to the profile.
+The viewer can get the picture four ways. Pick one with `--stream <auto|direct|webrtc|mjpeg>` (saved with `--add`; with `--profile` it applies to that run only) or from the Stream section of the command bar's System menu, which also saves the choice to the profile.
 
 - **Auto** (default): tries Direct H.264, then WebRTC H.264, then Legacy MJPEG, and stays on the first one that works.
 - **Direct H.264**: H.264 over the kvmd WebSocket. Lowest overhead, no extra plugins.
@@ -21,6 +21,29 @@ The viewer links the GStreamer WebRTC and SDP libraries (`libgstwebrtc-1.0` from
 - Fedora: `gstreamer1-plugins-good`, `gstreamer1-plugins-bad-free` and `libnice-gstreamer1`.
 
 WebRTC uses the STUN server the PiKVM announces, except when the PiKVM's address is on the local network or a VPN (a private, CGNAT `100.64.0.0/10`, link-local or loopback IP address, an IPv6 unique-local address, or a `.local` name): there the direct addresses suffice and skipping STUN avoids a slow start. Contacting a STUN server reveals your public IP address to it, as the PiKVM web UI does. Media is protected by DTLS-SRTP, with the fingerprint taken from the offer received over the pinned connection.
+
+## Command bar
+
+A grey bar like the PiKVM web UI's holds the viewer's controls: the profile name, the stream kind with a status dot, the System, Keys and Text menus, full screen and disconnect.
+
+- **System:** the stream choice, Reconnect, Trust new certificate…, and Bar position.
+- **Keys:** built-in combinations (Ctrl+Alt+Del, Ctrl+Alt+Backspace, Alt+Tab, Alt+F4, Super, Print Screen, Ctrl+Alt+F1…F12), your saved combinations and macros, and:
+  - **Send combination…** captures one combination from your keyboard and sends it, optionally saving it under a name. This is also how to send a combination your own system would otherwise intercept.
+  - **Record macro…** records key presses with their timing (up to 5 minutes or 2,000 events). Choosing a saved macro plays it; the bar shows "Playing <name>… Stop", and any key press or click also stops it.
+  - **Manage…** renames and deletes saved combinations and macros.
+- **Text:**
+  - **Paste clipboard** types your clipboard's text on the remote machine.
+  - **Type text…** opens a box to write text, then types it.
+
+  Typing uses the PiKVM's own typer (`/api/hid/print`) with the keyboard layout set on the PiKVM server, not your local one. Characters that layout can't type are skipped. Text over 1,024 characters is confirmed first.
+
+**Bar position:** top (default), bottom, left or right, from System → Bar position. On the left and right the menus show as icons.
+
+**Full screen:** the bar hides. Rest the pointer on the bar's edge of the screen for a moment to show it; it hides again a second after the pointer leaves. Pin it with the pin button to keep it shown. On a touchscreen, tap the small tab at the bar's edge to show the bar, and tap outside it to hide it.
+
+While the pointer is on the bar or one of its menus or dialogs is open, held keys and buttons are released on the remote machine, and the mouse isn't forwarded.
+
+**Storage:** the bar position, the pin, saved combinations (`[[profile.shortcut]]`) and macros (`[[profile.macro]]`) are kept per profile in `profiles.toml`, in `pikvm-viewer` under your user config directory (for example `~/.config/pikvm-viewer/profiles.toml` on Linux), or in `$PIKVM_VIEWER_CONFIG_DIR` if that is set.
 
 Status: early development.
 
