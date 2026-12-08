@@ -10,6 +10,10 @@ pub struct Timing {
     pub stable_after: Duration,
     pub media_max_missed: u32,
     pub input_max_missed: u32,
+    pub janus_keepalive: Duration,
+    pub first_frame_timeout: Duration,
+    pub webrtc_first_frame_timeout: Duration,
+    pub live_nudge_after: Duration,
 }
 
 impl Default for Timing {
@@ -21,6 +25,10 @@ impl Default for Timing {
             stable_after: Duration::from_secs(30),
             media_max_missed: 5,
             input_max_missed: 15,
+            janus_keepalive: Duration::from_secs(25),
+            first_frame_timeout: Duration::from_secs(5),
+            webrtc_first_frame_timeout: Duration::from_secs(10),
+            live_nudge_after: Duration::from_secs(10),
         }
     }
 }

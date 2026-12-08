@@ -1,0 +1,277 @@
+//! Janus (`janus.plugin.ustreamer`) signalling leg of WebRTC H.264. Only exchanges SDP and
+//! candidates; media is handled by the caller.
+
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::time::{MissedTickBehavior, interval, timeout};
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::Error;
+use crate::auth::AuthToken;
+use crate::timing::Timing;
+use crate::tls::{EXCHANGE_TIMEOUT, Endpoint, Fingerprint};
+use crate::ws::{WsStream, connect_ws_protocol};
+
+const PLUGIN: &str = "janus.plugin.ustreamer";
+const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// What the caller tells the signalling task.
+#[derive(Debug)]
+pub enum WebRtcCtl {
+    /// The local SDP answer.
+    Answer(String),
+    /// A local ICE candidate.
+    Candidate { mline: u32, candidate: String },
+    /// Local ICE gathering finished.
+    CandidatesDone,
+    /// Ask the device for a keyframe.
+    KeyRequired,
+    /// The caller gave up; ends the task with `Error::Unreachable(reason)`.
+    Failed(String),
+}
+
+/// What the signalling task tells the caller.
+#[derive(Debug, PartialEq)]
+pub enum WebRtcEvent {
+    /// The device's SDP offer, the STUN server to use and whether the offer carries audio.
+    Offer { sdp: String, stun: Option<String>, audio_available: bool },
+    /// A remote ICE candidate.
+    Candidate { mline: u32, candidate: String },
+    /// The device accepted the answer.
+    Started,
+}
+
+fn connection_failed() -> Error {
+    Error::Unreachable("connection failed".into())
+}
+
+fn random_u64() -> u64 {
+    RandomState::new().build_hasher().finish()
+}
+
+fn random_id(len: usize) -> String {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    (0..len).map(|_| ALPHABET[(random_u64() % ALPHABET.len() as u64) as usize] as char).collect()
+}
+
+struct Janus {
+    ws: WsStream,
+    session: u64,
+    handle: u64,
+}
+
+impl Janus {
+    async fn send(&mut self, v: Value) -> Result<(), Error> {
+        self.ws.send(Message::text(v.to_string())).await.map_err(|e| Error::Unreachable(e.to_string()))
+    }
+
+    /// Next JSON frame; `None` when the socket is closed.
+    async fn recv(&mut self) -> Result<Option<Value>, Error> {
+        loop {
+            match self.ws.next().await {
+                None | Some(Ok(Message::Close(_))) => return Ok(None),
+                Some(Err(e)) => return Err(Error::Unreachable(e.to_string())),
+                Some(Ok(Message::Text(t))) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(t.as_str()) {
+                        return Ok(Some(v));
+                    }
+                }
+                Some(Ok(_)) => {}
+            }
+        }
+    }
+
+    fn ids(&self, mut v: Value) -> Value {
+        v["session_id"] = json!(self.session);
+        v["handle_id"] = json!(self.handle);
+        v["transaction"] = json!(random_id(12));
+        v
+    }
+
+    async fn plugin_message(&mut self, body: Value, jsep: Option<Value>) -> Result<String, Error> {
+        let mut v = self.ids(json!({"janus": "message", "body": body}));
+        if let Some(j) = jsep {
+            v["jsep"] = j;
+        }
+        let tx = v["transaction"].as_str().unwrap_or_default().to_string();
+        self.send(v).await?;
+        Ok(tx)
+    }
+}
+
+/// A Janus-level error or a plugin error event.
+fn error_of(v: &Value) -> Option<String> {
+    if v["janus"] == "error" {
+        return Some(v["error"]["reason"].as_str().unwrap_or("janus error").to_string());
+    }
+    let data = &v["plugindata"]["data"];
+    data["error_code"].as_u64().map(|c| format!("plugin error {c}"))
+}
+
+/// Sends `req` (given a fresh transaction) and waits for the reply with that transaction: the `success`
+/// for session-level requests, the plugin `event` for `want_event`. Unrelated frames are skipped.
+async fn request(j: &mut Janus, mut req: Value, want_event: bool) -> Result<Value, Error> {
+    let tx = random_id(12);
+    req["transaction"] = json!(tx);
+    j.send(req).await?;
+    let exchange = async {
+        loop {
+            let Some(v) = j.recv().await? else { return Err(connection_failed()) };
+            if v["transaction"] != tx {
+                continue;
+            }
+            if error_of(&v).is_some() {
+                return Err(connection_failed());
+            }
+            match v["janus"].as_str() {
+                Some("success") => return Ok(v),
+                Some("event") if want_event => return Ok(v),
+                _ => {}
+            }
+        }
+    };
+    timeout(EXCHANGE_TIMEOUT, exchange).await.map_err(|_| connection_failed())?
+}
+
+struct Offer {
+    sdp: String,
+    stun: Option<String>,
+    audio: bool,
+}
+
+/// create, attach, features, watch: ends with the device's offer.
+async fn open(ws: WsStream, want_audio: bool) -> Result<(Janus, Offer), Error> {
+    let mut j = Janus { ws, session: 0, handle: 0 };
+    let v = request(&mut j, json!({"janus": "create"}), false).await?;
+    j.session = v["data"]["id"].as_u64().ok_or_else(connection_failed)?;
+    let attach = json!({"janus": "attach", "plugin": PLUGIN, "opaque_id": format!("oid-{}", random_id(12)),
+                        "session_id": j.session});
+    let v = request(&mut j, attach, false).await?;
+    j.handle = v["data"]["id"].as_u64().ok_or_else(connection_failed)?;
+
+    let req = j.ids(json!({"janus": "message", "body": {"request": "features"}}));
+    let v = request(&mut j, req, true).await?;
+    let features = &v["plugindata"]["data"]["result"]["features"];
+    let stun = features["ice"]["url"].as_str().map(str::to_string);
+    let audio = want_audio && features["audio"].as_bool().unwrap_or(false);
+
+    let body = json!({"request": "watch", "params": {"orientation": 0, "audio": audio, "mic": false, "camera": false}});
+    let req = j.ids(json!({"janus": "message", "body": body}));
+    let v = request(&mut j, req, true).await?;
+    let sdp = match (v["jsep"]["type"].as_str(), v["jsep"]["sdp"].as_str()) {
+        (Some("offer"), Some(sdp)) => sdp.to_string(),
+        _ => return Err(connection_failed()),
+    };
+    Ok((j, Offer { audio: audio && sdp.contains("m=audio"), sdp, stun }))
+}
+
+/// Best effort: stop, hangup, detach, destroy, then close the socket.
+async fn teardown(mut j: Janus) {
+    let _ = timeout(TEARDOWN_TIMEOUT, async {
+        let _ = j.plugin_message(json!({"request": "stop"}), None).await;
+        for kind in ["hangup", "detach", "destroy"] {
+            let v = j.ids(json!({"janus": kind}));
+            if j.send(v).await.is_err() {
+                return;
+            }
+        }
+        let _ = j.ws.close(None).await;
+        // Read until the server closes: dropping the socket with unread replies would reset the
+        // connection and could discard the requests above.
+        while let Ok(Some(_)) = j.recv().await {}
+    })
+    .await;
+}
+
+/// Runs the Janus signalling of spec 4.2 until `ctl` closes (`Ok`), the caller reports `Failed`, or the
+/// device or socket fails. `audio` asks for audio; it is used only when the device has it.
+pub async fn run_webrtc(
+    ep: &Endpoint,
+    pin: &Fingerprint,
+    token: Option<&AuthToken>,
+    timing: Timing,
+    audio: bool,
+    ctl: &mut UnboundedReceiver<WebRtcCtl>,
+    on_event: &mut (dyn FnMut(WebRtcEvent) + Send),
+) -> Result<(), Error> {
+    let ws = connect_ws_protocol(ep, pin, "/janus/ws", token, Some("janus-protocol")).await?;
+    let (mut j, offer) = open(ws, audio).await?;
+    on_event(WebRtcEvent::Offer { sdp: offer.sdp, stun: offer.stun, audio_available: offer.audio });
+
+    let result = signalling(&mut j, timing, ctl, on_event).await;
+    teardown(j).await;
+    result
+}
+
+async fn signalling(
+    j: &mut Janus,
+    timing: Timing,
+    ctl: &mut UnboundedReceiver<WebRtcCtl>,
+    on_event: &mut (dyn FnMut(WebRtcEvent) + Send),
+) -> Result<(), Error> {
+    let mut keepalive = interval(timing.janus_keepalive);
+    keepalive.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    keepalive.tick().await;
+    let mut start_tx: Option<String> = None;
+    loop {
+        tokio::select! {
+            msg = ctl.recv() => {
+                let Some(msg) = msg else { return Ok(()) };
+                match msg {
+                    WebRtcCtl::Answer(sdp) => {
+                        let jsep = json!({"type": "answer", "sdp": sdp});
+                        start_tx = Some(j.plugin_message(json!({"request": "start"}), Some(jsep)).await?);
+                    }
+                    WebRtcCtl::Candidate { mline, candidate } => {
+                        let c = json!({"candidate": candidate, "sdpMid": mline.to_string(), "sdpMLineIndex": mline});
+                        let v = j.ids(json!({"janus": "trickle", "candidate": c}));
+                        j.send(v).await?;
+                    }
+                    WebRtcCtl::CandidatesDone => {
+                        let v = j.ids(json!({"janus": "trickle", "candidate": {"completed": true}}));
+                        j.send(v).await?;
+                    }
+                    WebRtcCtl::KeyRequired => {
+                        j.plugin_message(json!({"request": "key_required"}), None).await?;
+                    }
+                    WebRtcCtl::Failed(reason) => return Err(Error::Unreachable(reason)),
+                }
+            }
+            _ = keepalive.tick() => {
+                let v = json!({"janus": "keepalive", "session_id": j.session, "transaction": random_id(12)});
+                j.send(v).await?;
+            }
+            frame = j.recv() => {
+                let Some(v) = frame? else { return Err(Error::Unreachable("connection closed".into())) };
+                if let Some(reason) = error_of(&v) {
+                    tracing::debug!("janus error: {reason}");
+                    return Err(connection_failed());
+                }
+                match v["janus"].as_str() {
+                    Some("trickle") => {
+                        let c = &v["candidate"];
+                        if let Some(candidate) = c["candidate"].as_str() {
+                            let mline = c["sdpMLineIndex"].as_u64().unwrap_or(0) as u32;
+                            on_event(WebRtcEvent::Candidate { mline, candidate: candidate.to_string() });
+                        }
+                    }
+                    Some("event")
+                        if start_tx.as_deref().is_some_and(|t| v["transaction"] == t)
+                            && v["plugindata"]["data"]["result"]["status"] == "started" =>
+                    {
+                        start_tx = None;
+                        on_event(WebRtcEvent::Started);
+                        j.plugin_message(json!({"request": "key_required"}), None).await?;
+                    }
+                    // ack, webrtcup, media, slowlink, ...
+                    _ => {}
+                }
+            }
+        }
+    }
+}

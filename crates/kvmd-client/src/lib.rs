@@ -5,6 +5,7 @@ pub mod error;
 pub mod hid;
 pub mod http;
 pub mod input;
+pub mod janus;
 pub mod media;
 pub mod mjpeg;
 pub mod proto;

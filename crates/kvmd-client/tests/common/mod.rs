@@ -29,6 +29,10 @@ pub fn fast() -> Timing {
         move_flush_every: ms(10),
         backoff_unit: ms(20),
         stable_after: ms(300),
+        janus_keepalive: ms(100),
+        first_frame_timeout: ms(500),
+        webrtc_first_frame_timeout: ms(1000),
+        live_nudge_after: ms(500),
     }
 }
 

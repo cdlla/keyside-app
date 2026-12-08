@@ -20,6 +20,17 @@ pub async fn connect_ws(
     path_and_query: &str,
     token: Option<&AuthToken>,
 ) -> Result<WsStream, Error> {
+    connect_ws_protocol(ep, pin, path_and_query, token, None).await
+}
+
+/// Like [`connect_ws`], offering `protocol` as the websocket subprotocol; the server must select it.
+pub async fn connect_ws_protocol(
+    ep: &Endpoint,
+    pin: &Fingerprint,
+    path_and_query: &str,
+    token: Option<&AuthToken>,
+    protocol: Option<&str>,
+) -> Result<WsStream, Error> {
     use tokio_tungstenite::tungstenite::Error as WsErr;
     let exchange = async {
         let tls = connect_pinned(ep, pin).await?;
@@ -30,8 +41,18 @@ pub async fn connect_ws(
             let v = t.cookie_header().parse().map_err(|_| Error::Protocol("bad cookie".into()))?;
             req.headers_mut().insert("Cookie", v);
         }
+        if let Some(p) = protocol {
+            let v = p.parse().map_err(|_| Error::Protocol("bad subprotocol".into()))?;
+            req.headers_mut().insert("Sec-WebSocket-Protocol", v);
+        }
         match tokio_tungstenite::client_async(req, tls).await {
-            Ok((ws, _)) => Ok(ws),
+            Ok((ws, resp)) => {
+                let selected = resp.headers().get("Sec-WebSocket-Protocol").and_then(|v| v.to_str().ok());
+                match protocol {
+                    Some(p) if selected != Some(p) => Err(Error::Protocol(format!("server did not select {p}"))),
+                    _ => Ok(ws),
+                }
+            }
             Err(WsErr::Http(resp)) => match resp.status().as_u16() {
                 401 | 403 => Err(Error::AuthRequired),
                 s => Err(Error::Protocol(format!("websocket upgrade: HTTP {s}"))),
