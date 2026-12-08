@@ -286,10 +286,11 @@ impl ConnState {
         ConnState { hid: HidState::default(), no_signal: false, last_pong: Instant::now() }
     }
 
-    /// Whether `/api/ws` answered a ping within the last two ping intervals. A leg that fails while it is
+    /// Whether `/api/ws` answered a ping within the last two ping intervals (at least 500 ms, so fast test timings
+    /// don't flap). A leg that fails while it is
     /// silent most likely lost the network with it, which is no reason to give up on the stream.
     fn ws_alive(&self, ping_every: Duration) -> bool {
-        self.last_pong.elapsed() <= ping_every * 2
+        self.last_pong.elapsed() <= (ping_every * 2).max(Duration::from_millis(500))
     }
 
     /// Applies an event `/api/ws` received `at`.
@@ -417,6 +418,7 @@ impl Supervisor {
         let (emit, video, frames) = (&self.emit, &mut self.video, &self.frames);
         video.on_connect();
         video.begin(&env).await;
+        let offer_wake = video.offer_wake();
         let mut st = ConnState::new();
         let (mut live_since, mut shown) = (None::<Instant>, None::<SessionStatus>);
         let end = loop {
@@ -441,6 +443,7 @@ impl Supervisor {
                         live_since.get_or_insert_with(Instant::now);
                     }
                 }
+                () = offer_wake.notified() => {}
                 () = sleep_until(video.deadline(st.no_signal)) => {
                     // Pongs already queued count: the timer may fire while they wait in the channel.
                     while let Ok(ev) = kvmd_rx.try_recv() {

@@ -402,6 +402,36 @@ async fn webrtc_no_frames_fails_after_timeout() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn webrtc_unanswered_offer_fails_after_timeout() {
+    let (_f, ep, pin) = common::start(Default::default()).await;
+    let (_h, rec, _sink) = spawn(with_mode(&ep, &pin, StreamMode::WebRtc));
+    rec.wait_for(offer, secs(5)).await;
+    let offered = std::time::Instant::now();
+    // The viewer never answers. webrtc_first_frame_timeout is 1 s in `fast()`.
+    rec.wait_for(failed, secs(5)).await;
+    assert!(offered.elapsed() >= ms(900), "failed too early: {:?}", offered.elapsed());
+    assert_eq!(
+        rec.0.lock().unwrap().iter().find(|e| failed(e)).cloned(),
+        Some(SessionEvent::StreamFailed {
+            kind: StreamKind::WebRtc,
+            reason: "WebRTC couldn't connect (network)".into(),
+            offer_auto: false,
+        })
+    );
+    assert_eq!(rec.count(any_active), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_unanswered_webrtc_offer_falls_to_mjpeg() {
+    let opts = FakeOptions { offer_h264: false, ..Default::default() };
+    let (_f, ep, pin) = common::start(opts).await;
+    let (_h, rec, _sink) = spawn(cfg(&ep, &pin, admin()));
+    rec.wait_for(offer, secs(5)).await;
+    rec.wait_for(starting(StreamKind::Mjpeg), secs(5)).await;
+    assert_eq!(rec.count(|e| matches!(e, SessionEvent::StreamFailed { kind: StreamKind::WebRtc, .. })), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn set_stream_keeps_input_connection() {
     let (f, ep, pin) = common::start(Default::default()).await;
     let (h, rec, _sink) = spawn(cfg(&ep, &pin, admin()));
@@ -633,11 +663,14 @@ async fn webrtc_start_timeout_counts_from_the_answer() {
     let (_f, ep, pin) = common::start(Default::default()).await;
     let (h, rec, _sink) = spawn(with_mode(&ep, &pin, StreamMode::WebRtc));
     rec.wait_for(offer, secs(5)).await;
-    // Longer than webrtc_first_frame_timeout (1 s in `fast()`) without an answer: signalling has its own bounds.
-    tokio::time::sleep(ms(1500)).await;
+    // The offer-to-answer timeout (1 s in `fast()`) is superseded by the answer-anchored one.
+    tokio::time::sleep(ms(600)).await;
     assert_eq!(rec.count(failed), 0);
     let answered = std::time::Instant::now();
     h.webrtc_answer(legs(&rec, StreamKind::WebRtc)[0], "v=0\r\nanswer".into());
+    // Past the offer deadline, but the answer restarted the clock.
+    tokio::time::sleep(ms(700)).await;
+    assert_eq!(rec.count(failed), 0);
     rec.wait_for(failed, secs(5)).await;
     assert!(answered.elapsed() >= ms(900), "failed too early: {:?}", answered.elapsed());
 }

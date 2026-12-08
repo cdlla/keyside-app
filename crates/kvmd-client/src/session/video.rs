@@ -114,6 +114,9 @@ struct Leg {
     /// When the start timeout began: at spawn, or for WebRTC when the answer went to the device (signalling
     /// before it has its own bounds). `None` until then.
     started: Option<Instant>,
+    /// WebRTC: when the offer went to the viewer. Until the answer arrives the start timeout runs from here, so
+    /// a viewer that never answers can't leave the leg blank forever.
+    offered: Arc<Mutex<Option<Instant>>>,
     /// WebRTC: when to ask for a keyframe again while waiting for the first frame.
     next_key: Option<Instant>,
     live: bool,
@@ -122,9 +125,17 @@ struct Leg {
 }
 
 impl Leg {
-    fn spawn(id: LegId, kind: StreamKind, env: &LegEnv, sink: &SharedSink, emit: &OnEvent) -> Leg {
+    /// When the start timeout of this leg expires: from the spawn (or the answer for WebRTC), or for WebRTC
+    /// before its answer from the offer. `None` while signalling has not produced an offer yet.
+    fn start_deadline(&self, timing: &Timing) -> Option<Instant> {
+        let from = self.started.or_else(|| *self.offered.lock().unwrap_or_else(PoisonError::into_inner))?;
+        Some(from + start_timeout(timing, self.kind))
+    }
+
+    fn spawn(id: LegId, kind: StreamKind, env: &LegEnv, sink: &SharedSink, emit: &OnEvent, wake: &Arc<Notify>) -> Leg {
         let (ep, pin, token, timing, audio) = (env.ep.clone(), env.pin, env.token.clone(), env.timing, env.audio);
         let events_on = Arc::new(AtomicBool::new(true));
+        let offered = Arc::new(Mutex::new(None));
         let mut sink = sink.clone();
         let (ctl, task) = match kind {
             StreamKind::Direct => {
@@ -142,6 +153,7 @@ impl Leg {
             StreamKind::WebRtc => {
                 let (tx, mut rx) = unbounded_channel();
                 let (emit, on, host) = (emit.clone(), events_on.clone(), env.ep.host.clone());
+                let (offered, wake) = (offered.clone(), wake.clone());
                 let task = tokio::spawn(async move {
                     let mut on_event = move |ev: WebRtcEvent| {
                         if !on.load(Ordering::Acquire) {
@@ -150,6 +162,8 @@ impl Leg {
                         match ev {
                             WebRtcEvent::Offer { sdp, stun, audio_available } => {
                                 tracing::debug!("webrtc offer (audio {audio_available}): {sdp}");
+                                *offered.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+                                wake.notify_one();
                                 emit(SessionEvent::WebRtcOffer { leg: id, sdp, stun: stun_for(&host, stun) });
                             }
                             WebRtcEvent::Candidate { mline, candidate } => {
@@ -165,7 +179,19 @@ impl Leg {
         };
         let now = Instant::now();
         let started = (kind != StreamKind::WebRtc).then_some(now);
-        Leg { id, kind, ctl, task, events_on, started, next_key: None, live: false, last_frame: now, nudged: false }
+        Leg {
+            id,
+            kind,
+            ctl,
+            task,
+            events_on,
+            started,
+            offered,
+            next_key: None,
+            live: false,
+            last_frame: now,
+            nudged: false,
+        }
     }
 
     fn keyframe(&self) {
@@ -233,11 +259,23 @@ pub(super) struct Video {
     sink: SharedSink,
     emit: OnEvent,
     timing: Timing,
+    /// Woken when a WebRTC offer is emitted, so the session loop re-reads `deadline`.
+    offer_wake: Arc<Notify>,
 }
 
 impl Video {
     pub fn new(policy: StreamPolicy, sink: SharedSink, emit: OnEvent, timing: Timing) -> Self {
-        Video { policy, leg: None, retry: None, failures: 0, last_id: 0, sink, emit, timing }
+        Video {
+            policy,
+            leg: None,
+            retry: None,
+            failures: 0,
+            last_id: 0,
+            sink,
+            emit,
+            timing,
+            offer_wake: Arc::default(),
+        }
     }
 
     /// Changes the mode while no connection runs; it takes effect on the next connection.
@@ -254,6 +292,11 @@ impl Video {
 
     pub fn set_device_h264(&mut self, h264: Option<bool>) {
         self.policy.set_device_h264(h264);
+    }
+
+    /// Notified whenever a WebRTC offer is emitted (the start timeout then begins).
+    pub fn offer_wake(&self) -> Arc<Notify> {
+        self.offer_wake.clone()
     }
 
     pub fn live(&self) -> bool {
@@ -284,7 +327,7 @@ impl Video {
         let id = LegId(self.last_id);
         self.sink.begin_leg(kind, id);
         (self.emit)(SessionEvent::StreamStarting { kind, leg: id });
-        self.leg = Some(Leg::spawn(id, kind, env, &self.sink, &self.emit));
+        self.leg = Some(Leg::spawn(id, kind, env, &self.sink, &self.emit, &self.offer_wake));
     }
 
     /// Stops the running leg and cancels a pending retry.
@@ -338,7 +381,7 @@ impl Video {
         if leg.live {
             return (!leg.nudged).then(|| leg.last_frame + self.timing.live_nudge_after);
         }
-        let start = leg.started.filter(|_| !no_signal).map(|t| t + start_timeout(&self.timing, leg.kind));
+        let start = leg.start_deadline(&self.timing).filter(|_| !no_signal);
         [start, leg.next_key].into_iter().flatten().min()
     }
 
@@ -369,7 +412,7 @@ impl Video {
             leg.next_key = Some(now + timing.webrtc_key_every);
             leg.keyframe();
         }
-        if !no_signal && leg.started.is_some_and(|t| now >= t + start_timeout(&timing, kind)) {
+        if !no_signal && leg.start_deadline(&timing).is_some_and(|t| now >= t) {
             let reason = match kind {
                 StreamKind::WebRtc => "WebRTC couldn't connect (network)",
                 StreamKind::Direct | StreamKind::Mjpeg => "no video received",

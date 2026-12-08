@@ -85,6 +85,15 @@ struct Shared {
     /// The kind whose branch last failed to build. Its frames are dropped instead of rebuilding the branch for
     /// every frame, until the next leg's `set_branch`.
     failed: Mutex<Option<StreamKind>>,
+    /// The WebRTC leg whose branch failed to build, with the reason, until the next leg's `set_branch`. Its
+    /// offer is answered with a failure instead of being dropped.
+    failed_webrtc: Mutex<Option<(LegId, String)>>,
+}
+
+/// The reason to report for an offer of `leg` when the latest WebRTC branch failed to build for exactly that
+/// leg; `None` for any other leg (stale legs stay ignored).
+fn offer_failure(failed: Option<&(LegId, String)>, leg: LegId) -> Option<String> {
+    failed.filter(|(l, _)| *l == leg).map(|(_, reason)| reason.clone())
 }
 
 impl Shared {
@@ -95,12 +104,23 @@ impl Shared {
         let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
         let mut failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
         *failed = None;
-        let branch = self.build(kind, leg).inspect_err(|_| *failed = Some(kind))?;
+        let mut failed_webrtc = self.failed_webrtc.lock().unwrap_or_else(PoisonError::into_inner);
+        *failed_webrtc = None;
+        let note = |slot: &mut Option<(LegId, String)>, e: &anyhow::Error| {
+            if let (StreamKind::WebRtc, Some(leg)) = (kind, leg) {
+                *slot = Some((leg, format!("WebRTC couldn't start: {e}")));
+            }
+        };
+        let branch = self.build(kind, leg).inspect_err(|e| {
+            *failed = Some(kind);
+            note(&mut failed_webrtc, e);
+        })?;
         if let Some(old) = current.take() {
             self.remove(old);
         }
         if let Err(e) = self.start(&branch) {
             *failed = Some(kind);
+            note(&mut failed_webrtc, &e);
             self.remove(branch);
             return Err(e);
         }
@@ -342,6 +362,7 @@ impl VideoPipeline {
             probe: Arc::default(),
             current: Mutex::new(None),
             failed: Mutex::new(None),
+            failed_webrtc: Mutex::new(None),
         };
         Ok(Self { shared: Arc::new(shared), sink_mode: None })
     }
@@ -367,7 +388,16 @@ impl VideoPipeline {
     pub fn webrtc_offer(&self, leg: LegId, sdp: &str, stun: Option<&str>, out: WebRtcOut) {
         match self.shared.peer(leg) {
             Some(peer) => peer.offer(sdp, stun, out),
-            None => debug!("ignoring a WebRTC offer for {leg:?}: not the current WebRTC branch"),
+            None => {
+                let failed = self.shared.failed_webrtc.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                if let Some(reason) = offer_failure(failed.as_ref(), leg) {
+                    // The branch for this very leg couldn't be built: fail the leg now, not after its timeout.
+                    warn!("can't answer the WebRTC offer for {leg:?}: {reason}");
+                    (out.failed)(reason);
+                } else {
+                    debug!("ignoring a WebRTC offer for {leg:?}: not the current WebRTC branch");
+                }
+            }
         }
     }
 
@@ -430,5 +460,19 @@ impl VideoPipeline {
 impl Drop for VideoPipeline {
     fn drop(&mut self) {
         let _ = self.shared.pipeline.set_state(gst::State::Null);
+    }
+}
+
+#[cfg(test)]
+mod offer_failure_tests {
+    use super::*;
+
+    #[test]
+    fn failed_branch_fails_its_own_leg_only() {
+        let failed = (LegId::for_test(3), "WebRTC couldn't start: boom".to_owned());
+        assert_eq!(offer_failure(Some(&failed), LegId::for_test(3)).as_deref(), Some("WebRTC couldn't start: boom"));
+        // A stale leg's offer stays ignored.
+        assert_eq!(offer_failure(Some(&failed), LegId::for_test(2)), None);
+        assert_eq!(offer_failure(None, LegId::for_test(3)), None);
     }
 }
