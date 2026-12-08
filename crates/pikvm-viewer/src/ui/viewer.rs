@@ -554,7 +554,10 @@ impl Viewer {
         *self.macro_timer.borrow_mut() = Some(id);
     }
 
+    /// System → Reconnect. A playing macro is stopped first, so its releases are queued while the connection that
+    /// received its presses is still up (the status only goes to `Connecting`, which doesn't end playback).
     pub fn reconnect(&self) {
+        self.stop_macro();
         if let Some(s) = self.session.borrow().as_ref() {
             s.reconnect_now();
         }
