@@ -1,3 +1,4 @@
+pub mod bar;
 pub mod bar_reveal;
 pub mod connect;
 pub mod dialogs;

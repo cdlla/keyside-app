@@ -39,6 +39,14 @@ pub fn banner_text(kind: StreamKind, reason: &str) -> String {
     format!("{} isn't working: {reason}", kind.label())
 }
 
+/// The colour of the command bar's stream dot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DotState {
+    Live,
+    Starting,
+    Failed,
+}
+
 /// What the stream parts of the window show: the chosen mode, the active stream, liveness, the failure banner
 /// and, once Auto has tried everything, the last failure on the status card.
 #[derive(Debug, Clone, PartialEq)]
@@ -100,6 +108,18 @@ impl StreamUiState {
 
     pub fn subtitle(&self) -> String {
         subtitle_text(self.mode, self.active.filter(|_| self.live))
+    }
+
+    /// Failed after a failure with nothing active since; Live while a kind plays on a live session; else Starting.
+    pub fn dot_state(&self) -> DotState {
+        // `failed` is cleared whenever a kind becomes active, so a failure here is newer than `active`.
+        if !self.failed.is_empty() {
+            DotState::Failed
+        } else if self.live && self.active.is_some() {
+            DotState::Live
+        } else {
+            DotState::Starting
+        }
     }
 
     pub fn banner(&self) -> Option<&str> {
@@ -206,6 +226,43 @@ mod tests {
         s.on_failed(StreamKind::Direct, "no video received", false);
         s.on_starting(StreamKind::Direct);
         assert_eq!(s.status_text(&SessionStatus::Connecting, "work").as_deref(), Some("Connecting to work…"));
+    }
+
+    #[test]
+    fn dot_live_when_active() {
+        let mut s = StreamUiState::new(StreamMode::Auto);
+        s.on_status(&SessionStatus::Live);
+        s.on_starting(StreamKind::Direct);
+        assert_eq!(s.dot_state(), DotState::Starting);
+        s.on_active(StreamKind::Direct);
+        assert_eq!(s.dot_state(), DotState::Live);
+    }
+
+    #[test]
+    fn dot_failed_after_failure() {
+        let mut s = StreamUiState::new(StreamMode::Direct);
+        s.on_status(&SessionStatus::Live);
+        s.on_active(StreamKind::Direct);
+        s.on_starting(StreamKind::Direct);
+        s.on_failed(StreamKind::Direct, "no video received", true);
+        assert_eq!(s.dot_state(), DotState::Failed);
+        // Retrying the same kind doesn't clear the failure until something is live again.
+        s.on_starting(StreamKind::Direct);
+        assert_eq!(s.dot_state(), DotState::Failed);
+        s.on_active(StreamKind::Direct);
+        assert_eq!(s.dot_state(), DotState::Live);
+    }
+
+    #[test]
+    fn dot_starting_after_connect() {
+        let mut s = StreamUiState::new(StreamMode::Direct);
+        s.on_status(&SessionStatus::Live);
+        s.on_failed(StreamKind::Direct, "x", true);
+        s.on_connect();
+        assert_eq!(s.dot_state(), DotState::Starting);
+        s.on_status(&SessionStatus::Connecting);
+        s.on_active(StreamKind::Direct);
+        assert_eq!(s.dot_state(), DotState::Starting, "not live yet");
     }
 
     #[test]

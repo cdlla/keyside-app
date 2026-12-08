@@ -1,10 +1,16 @@
-//! The viewer window: header bar, video picture, status card and full-screen handling.
+//! The viewer window: header bar, command bar, video picture, status card and full-screen handling.
 
-use std::rc::Rc;
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
+use std::time::Instant;
 
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use kvmd_client::stream::{LocalSupport, StreamMode};
+
+use crate::ui::bar::{self, CommandBar};
+use crate::ui::bar_reveal::{BarReveal, EDGE_PX};
+use crate::ui::status::DotState;
 
 /// Spec section 6 copy.
 const RELATIVE_MOUSE_BANNER: &str = "The PiKVM mouse is in relative mode. Switch it to absolute mode in the PiKVM web UI (System menu) to control the pointer.";
@@ -27,20 +33,94 @@ pub struct ViewerWindow {
     stream_banner: adw::Banner,
     title: adw::WindowTitle,
     stream_action: gio::SimpleAction,
-    float_button: gtk::MenuButton,
     fullscreen_action: gio::SimpleAction,
+    placement: Rc<BarPlacement>,
+}
+
+/// Where the command bar sits and whether it is revealed: under the header when windowed, floating over the
+/// video in full screen, shown and hidden there by `BarReveal`.
+struct BarPlacement {
+    bar: Rc<CommandBar>,
+    /// The header and, when windowed, the bar under it.
+    top: gtk::Box,
+    overlay: gtk::Overlay,
+    reveal: RefCell<BarReveal>,
+    /// The single pending `BarReveal` deadline.
+    timer: RefCell<Option<glib::SourceId>>,
+    /// Last pointer-at-edge value fed to `reveal`, to skip repeated motion events.
+    at_edge: Cell<bool>,
+}
+
+impl BarPlacement {
+    /// Applies `f` to the reveal state, then shows or hides the bar and reschedules the deadline.
+    fn update(self: &Rc<Self>, f: impl FnOnce(&mut BarReveal, Instant)) {
+        f(&mut self.reveal.borrow_mut(), Instant::now());
+        self.apply();
+    }
+
+    fn apply(self: &Rc<Self>) {
+        let now = Instant::now();
+        let (visible, deadline) = {
+            let mut reveal = self.reveal.borrow_mut();
+            (reveal.poll(now), reveal.next_deadline())
+        };
+        self.bar.widget().set_reveal_child(visible);
+        if let Some(old) = self.timer.borrow_mut().take() {
+            old.remove();
+        }
+        if let Some(deadline) = deadline {
+            let weak: Weak<Self> = Rc::downgrade(self);
+            let id = glib::timeout_add_local_once(deadline.saturating_duration_since(now), move || {
+                if let Some(this) = weak.upgrade() {
+                    // The source is gone once it has fired: forget it without removing it.
+                    *this.timer.borrow_mut() = None;
+                    this.apply();
+                }
+            });
+            *self.timer.borrow_mut() = Some(id);
+        }
+    }
+
+    fn set_fullscreen(self: &Rc<Self>, on: bool) {
+        let revealer = self.bar.widget();
+        let in_overlay = revealer.parent().is_some_and(|p| p == *self.overlay.upcast_ref::<gtk::Widget>());
+        if on && !in_overlay {
+            self.top.remove(revealer);
+            revealer.set_halign(gtk::Align::Center);
+            revealer.set_valign(gtk::Align::Start);
+            self.overlay.add_overlay(revealer);
+        } else if !on && in_overlay {
+            self.overlay.remove_overlay(revealer);
+            revealer.set_halign(gtk::Align::Fill);
+            revealer.set_valign(gtk::Align::Fill);
+            self.top.append(revealer);
+        }
+        self.bar.set_floating(on);
+        self.bar.set_pin_visible(on);
+        self.at_edge.set(false);
+        self.update(|r, now| {
+            r.pointer_at_edge(false, now);
+            r.set_fullscreen(on, now);
+        });
+    }
+
+    fn set_pointer_at_edge(self: &Rc<Self>, at_edge: bool) {
+        if self.at_edge.replace(at_edge) != at_edge {
+            self.update(|r, now| r.pointer_at_edge(at_edge, now));
+        }
+    }
 }
 
 fn apply_fullscreen(
     window: &adw::ApplicationWindow,
     toolbar: &adw::ToolbarView,
-    float_button: &gtk::MenuButton,
+    placement: &Rc<BarPlacement>,
     action: &gio::SimpleAction,
     on: bool,
 ) {
     window.set_fullscreened(on);
     toolbar.set_reveal_top_bars(!on);
-    float_button.set_visible(on);
+    placement.set_fullscreen(on);
     action.set_state(&on.to_variant());
 }
 
@@ -73,17 +153,18 @@ impl ViewerWindow {
         mode: StreamMode,
     ) -> Rc<ViewerWindow> {
         let provider = gtk::CssProvider::new();
-        provider.load_from_string(CSS);
+        provider.load_from_string(&format!("{CSS}\n{}", bar::CSS));
         if let Some(display) = gdk::Display::default() {
             gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
         }
 
-        let menu = gio::Menu::new();
-        menu.append_section(Some("Stream"), &stream_section(local));
-        menu.append(Some("Full screen"), Some("win.fullscreen"));
-        menu.append(Some("Reconnect"), Some("win.reconnect"));
-        menu.append(Some("Trust new certificate…"), Some("win.trust-certificate"));
-        menu.append(Some("Quit"), Some("app.quit"));
+        let system_menu = gio::Menu::new();
+        system_menu.append_section(Some("Stream"), &stream_section(local));
+        let session_section = gio::Menu::new();
+        session_section.append(Some("Reconnect"), Some("win.reconnect"));
+        session_section.append(Some("Trust new certificate…"), Some("win.trust-certificate"));
+        system_menu.append_section(None, &session_section);
+        let bar = CommandBar::new(title, &system_menu);
 
         let picture = gtk::Picture::for_paintable(paintable);
         picture.set_content_fit(gtk::ContentFit::Contain);
@@ -102,31 +183,20 @@ impl ViewerWindow {
             .can_target(false)
             .build();
 
-        let float_button = gtk::MenuButton::builder()
-            .icon_name("view-more-symbolic")
-            .menu_model(&menu)
-            .css_classes(["osd"])
-            .halign(gtk::Align::End)
-            .valign(gtk::Align::Start)
-            .margin_top(12)
-            .margin_end(12)
-            .visible(false)
-            .build();
-
         let overlay = gtk::Overlay::builder().child(&picture).css_classes(["video-area"]).build();
         overlay.add_overlay(&card);
-        overlay.add_overlay(&float_button);
 
         let header = adw::HeaderBar::new();
         let window_title = adw::WindowTitle::new(title, "");
         header.set_title_widget(Some(&window_title));
-        let header_menu = gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&menu).build();
-        header.pack_end(&header_menu);
+        let top = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        top.append(&header);
+        top.append(bar.widget());
 
         let toolbar = adw::ToolbarView::new();
         let banner = adw::Banner::new(RELATIVE_MOUSE_BANNER);
         banner.set_revealed(false);
-        toolbar.add_top_bar(&header);
+        toolbar.add_top_bar(&top);
         toolbar.add_top_bar(&banner);
         let stream_banner = adw::Banner::new("");
         stream_banner.set_button_label(Some("Use Auto"));
@@ -142,12 +212,64 @@ impl ViewerWindow {
             .content(&toolbar)
             .build();
 
+        let placement = Rc::new(BarPlacement {
+            bar,
+            top,
+            overlay: overlay.clone(),
+            reveal: RefCell::new(BarReveal::new()),
+            timer: RefCell::new(None),
+            at_edge: Cell::new(false),
+        });
+        let motion = gtk::EventControllerMotion::new();
+        {
+            let weak = Rc::downgrade(&placement);
+            motion.connect_motion(move |_, _, y| {
+                if let Some(p) = weak.upgrade() {
+                    p.set_pointer_at_edge(y <= EDGE_PX);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&placement);
+            motion.connect_leave(move |_| {
+                if let Some(p) = weak.upgrade() {
+                    p.set_pointer_at_edge(false);
+                }
+            });
+        }
+        overlay.add_controller(motion);
+        {
+            let weak = Rc::downgrade(&placement);
+            placement.bar.on_pointer_on_bar(move |on| {
+                if let Some(p) = weak.upgrade() {
+                    p.update(|r, now| r.pointer_on_bar(on, now));
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&placement);
+            placement.bar.on_menu_open_changed(move |open| {
+                if let Some(p) = weak.upgrade() {
+                    p.update(|r, now| r.menu_open(open, now));
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(&placement);
+            placement.bar.on_pin_toggled(move |on| {
+                if let Some(p) = weak.upgrade() {
+                    p.update(|r, now| r.set_pinned(on, now));
+                }
+            });
+        }
+
         let fullscreen_action = gio::SimpleAction::new_stateful("fullscreen", None, &false.to_variant());
         {
-            let (window, toolbar, button) = (window.clone(), toolbar.clone(), float_button.clone());
+            let (window, toolbar, weak) = (window.clone(), toolbar.clone(), Rc::downgrade(&placement));
             fullscreen_action.connect_activate(move |action, _| {
+                let Some(placement) = weak.upgrade() else { return };
                 let on = !action.state().and_then(|s| s.get::<bool>()).unwrap_or(false);
-                apply_fullscreen(&window, &toolbar, &button, action, on);
+                apply_fullscreen(&window, &toolbar, &placement, action, on);
             });
         }
         window.add_action(&fullscreen_action);
@@ -169,8 +291,8 @@ impl ViewerWindow {
             stream_banner,
             title: window_title,
             stream_action,
-            float_button,
             fullscreen_action,
+            placement,
         })
     }
 
@@ -204,9 +326,20 @@ impl ViewerWindow {
         self.stream_action.set_state(&mode.as_str().to_variant());
     }
 
-    /// The subtitle under the window title (empty clears it).
-    pub fn set_subtitle(&self, text: &str) {
+    /// The stream status: the subtitle under the window title (empty clears it) and the command bar's text and dot.
+    pub fn set_stream_status(&self, text: &str, dot: DotState) {
         self.title.set_subtitle(text);
+        self.placement.bar.set_stream_status(text, dot);
+    }
+
+    pub fn bar(&self) -> &Rc<CommandBar> {
+        &self.placement.bar
+    }
+
+    /// Sets the bar's pin (from the profile) without reporting it as a user toggle.
+    pub fn set_bar_pinned(&self, on: bool) {
+        self.placement.bar.set_pinned(on);
+        self.placement.update(|r, now| r.set_pinned(on, now));
     }
 
     /// Shows the failed-stream banner with `text`, or hides it for `None`.
@@ -231,6 +364,6 @@ impl ViewerWindow {
     }
 
     pub fn set_fullscreen(&self, on: bool) {
-        apply_fullscreen(&self.window, &self.toolbar, &self.float_button, &self.fullscreen_action, on);
+        apply_fullscreen(&self.window, &self.toolbar, &self.placement, &self.fullscreen_action, on);
     }
 }

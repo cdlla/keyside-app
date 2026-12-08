@@ -142,6 +142,13 @@ impl Viewer {
                 v.choose_stream(mode);
             }
         });
+        viewer.win.set_bar_pinned(viewer.profile.borrow().bar_pinned);
+        let weak = Rc::downgrade(&viewer);
+        viewer.win.bar().on_pin_toggled(move |on| {
+            if let Some(v) = weak.upgrade() {
+                v.edit_profile(|p| p.bar_pinned = on);
+            }
+        });
         let weak = Rc::downgrade(&viewer);
         viewer.win.on_use_auto(move || {
             if let Some(v) = weak.upgrade() {
@@ -242,7 +249,7 @@ impl Viewer {
     /// Shows the stream state's subtitle and banner, and the status card of the current session.
     fn refresh_stream_ui(&self) {
         let s = self.stream.borrow();
-        self.win.set_subtitle(&s.subtitle());
+        self.win.set_stream_status(&s.subtitle(), s.dot_state());
         self.win.show_stream_banner(s.banner());
         if let Some(status) = self.status.borrow().as_ref() {
             let name = self.profile.borrow().name.clone();
@@ -258,12 +265,18 @@ impl Viewer {
         if let Some(s) = self.session.borrow().as_ref() {
             s.set_stream(mode);
         }
+        self.edit_profile(|p| p.stream = mode);
+    }
+
+    /// Applies `f` to the saved profile and saves it if anything changed.
+    pub fn edit_profile(&self, f: impl FnOnce(&mut Profile)) {
         let mut profile = self.profile.borrow_mut();
-        if profile.stream != mode {
-            profile.stream = mode;
-            if let Err(e) = self.store.upsert(&profile) {
-                warn!("saving the profile: {e:#}");
-            }
+        let before = profile.clone();
+        f(&mut profile);
+        if *profile != before
+            && let Err(e) = self.store.upsert(&profile)
+        {
+            warn!("saving the profile: {e:#}");
         }
     }
 
