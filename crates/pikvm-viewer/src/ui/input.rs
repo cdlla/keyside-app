@@ -177,6 +177,7 @@ fn attach_mouse(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<RefCel
     {
         let (viewer, picture) = (viewer.clone(), picture.clone());
         motion.connect_motion(move |_, x, y| {
+            viewer.window().pointer_on_picture();
             if pointer_forwarded(&viewer)
                 && let Some(ev) = move_event(&picture, x, y)
             {
@@ -198,6 +199,7 @@ fn attach_mouse(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<RefCel
             if is_touch(g) {
                 return;
             }
+            viewer.window().pointer_on_picture();
             if stops_macro(viewer.macro_playing(), true) {
                 viewer.stop_macro();
                 return;

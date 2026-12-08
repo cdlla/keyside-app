@@ -644,6 +644,14 @@ impl ViewerWindow {
         });
     }
 
+    /// The pointer is over the picture (it moved or pressed there), so it is not on the bar: the bar is an overlay
+    /// sibling of the picture, not inside it. This heals a pointer-on-bar state left behind by a leave GTK never
+    /// delivered or a re-check that read a stale layout, which would otherwise block pointer input. A no-op when
+    /// the pointer was already off the bar.
+    pub fn pointer_on_picture(&self) {
+        self.placement.set_pointer_on_bar(false);
+    }
+
     /// A touch has arrived on the picture, so the tablet tab is offered from now on.
     pub fn note_touch(&self) {
         self.placement.touch_seen();
