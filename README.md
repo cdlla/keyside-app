@@ -26,16 +26,17 @@ WebRTC uses the STUN server the PiKVM announces, except when the PiKVM's address
 
 A grey bar like the PiKVM web UI's holds the viewer's controls: the profile name, the stream kind with a status dot, the System, Keys and Text menus, full screen and disconnect.
 
-- **System:** the stream choice, Reconnect, Trust new certificate…, and Bar position.
+- **System:** the stream choice, Bar position, Reconnect, Trust new certificate…, and Quit.
 - **Keys:** built-in combinations (Ctrl+Alt+Del, Ctrl+Alt+Backspace, Alt+Tab, Alt+F4, Super, Print Screen, Ctrl+Alt+F1…F12), your saved combinations and macros, and:
   - **Send combination…** captures one combination from your keyboard and sends it, optionally saving it under a name. This is also how to send a combination your own system would otherwise intercept.
   - **Record macro…** records key presses with their timing (up to 5 minutes or 2,000 events). Choosing a saved macro plays it; the bar shows "Playing <name>… Stop", and any key press or click also stops it.
+  - Esc pressed on its own cancels Send combination… and stops recording in Record macro… (you can still save what was recorded), so a lone Esc can't be sent or recorded this way. Esc pressed while another key is held is captured like any other key.
   - **Manage…** renames and deletes saved combinations and macros.
 - **Text:**
   - **Paste clipboard** types your clipboard's text on the remote machine.
   - **Type text…** opens a box to write text, then types it.
 
-  Typing uses the PiKVM's own typer (`/api/hid/print`) with the keyboard layout set on the PiKVM server, not your local one. Characters that layout can't type are skipped. Text over 1,024 characters is confirmed first.
+  Typing uses the PiKVM's own typer (`/api/hid/print`) with the keyboard layout set on the PiKVM server, not your local one. Characters that layout can't type are skipped. Text over 1,024 characters is confirmed first, and text over 256 KiB (of UTF-8) isn't typed at all. The bar shows "Typing…" until the PiKVM accepts the text; with long text the remote machine may still be typing after that. If typing fails, the error shows in the bar for 5 seconds.
 
 **Bar position:** top (default), bottom, left or right, from System → Bar position. On the left and right the menus show as icons.
 
