@@ -27,6 +27,10 @@ struct Args {
     /// Report the mouse as relative instead of absolute.
     #[arg(long)]
     relative_mouse: bool,
+    /// Serve real WebRTC media on `/janus/ws` (GStreamer `webrtcbin`).
+    #[cfg(feature = "webrtc")]
+    #[arg(long)]
+    webrtc: bool,
 }
 
 #[tokio::main]
@@ -38,6 +42,8 @@ async fn main() -> anyhow::Result<()> {
         auth: Some(FakeAuth { user: args.user, password: args.password, totp: args.totp }),
         clip: args.clip.unwrap_or_else(|| testdata("clip-240p.h264")),
         mouse_absolute: !args.relative_mouse,
+        #[cfg(feature = "webrtc")]
+        webrtc_media: args.webrtc,
         ..Default::default()
     };
     let fake = FakeKvmd::start(opts).await?;

@@ -2,6 +2,8 @@
 
 pub mod annexb;
 pub mod janus;
+#[cfg(feature = "webrtc")]
+mod webrtc;
 
 use std::path::PathBuf;
 

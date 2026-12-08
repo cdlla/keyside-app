@@ -1,10 +1,15 @@
-//! Fake Janus signalling for `janus.plugin.ustreamer` (`/janus/ws`). Canned offer, no media.
+//! Fake Janus signalling for `janus.plugin.ustreamer` (`/janus/ws`). A canned offer, or with the `webrtc` feature
+//! and `FakeOptions.webrtc_media` real media from `webrtcbin`.
+#![cfg_attr(not(feature = "webrtc"), allow(dead_code))]
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use axum::extract::ws::{Message, WebSocket};
 use serde_json::{Value, json};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+use crate::annexb::AccessUnit;
 
 const PLUGIN: &str = "janus.plugin.ustreamer";
 // Error codes mirror janus-gateway's `apierror.h`.
@@ -31,11 +36,30 @@ pub struct JanusOptions {
     pub no_subprotocol: bool,
 }
 
+/// What the real WebRTC sender needs from the server.
+pub(crate) struct MediaSource {
+    pub aus: Arc<Vec<AccessUnit>>,
+    pub fps: u32,
+    /// The server-wide "static screen" switch.
+    pub paused: Arc<AtomicBool>,
+}
+
+/// What a sending pipeline reports back to its socket.
+pub(crate) enum RtcEvent {
+    Offer(String),
+    Candidate { mline: u32, candidate: String },
+    Completed,
+    Up,
+    Failed(String),
+}
+
 /// What the fake Janus records and the options it serves with.
 #[derive(Default)]
 pub(crate) struct JanusState {
     pub opts: JanusOptions,
     pub offer_sdp: Option<String>,
+    /// `Some`: serve real media (the `webrtc` feature).
+    pub media: Option<MediaSource>,
     pub requests: Mutex<Vec<Value>>,
     pub sessions: AtomicUsize,
     pub key_requests: AtomicUsize,
@@ -99,12 +123,74 @@ fn janus_error(tx: &str, code: u32, reason: &str) -> Value {
 }
 
 /// Per-socket protocol state.
-#[derive(Default)]
 struct Conn {
     session: Option<u64>,
     handle: Option<u64>,
     destroyed: bool,
     watched: bool,
+    /// Where the sending pipeline reports to this socket.
+    events: UnboundedSender<RtcEvent>,
+    /// Transaction of the pending `watch`, answered when the offer is ready.
+    watch_tx: String,
+    /// `a=mid` of each m-line of the real offer.
+    mids: Vec<String>,
+    #[cfg(feature = "webrtc")]
+    rtc: Option<crate::webrtc::Sender>,
+}
+
+impl Conn {
+    fn new(events: UnboundedSender<RtcEvent>) -> Conn {
+        Conn {
+            session: None,
+            handle: None,
+            destroyed: false,
+            watched: false,
+            events,
+            watch_tx: String::new(),
+            mids: Vec::new(),
+            #[cfg(feature = "webrtc")]
+            rtc: None,
+        }
+    }
+
+    /// Hands the answer to the real sender. False when there is none or it refuses the SDP.
+    fn apply_answer(&mut self, sdp: &str) -> bool {
+        #[cfg(feature = "webrtc")]
+        if let Some(rtc) = &self.rtc {
+            return rtc.set_answer(sdp).is_ok();
+        }
+        let _ = sdp;
+        false
+    }
+
+    /// Stops the real media, if any.
+    fn stop_media(&mut self) {
+        #[cfg(feature = "webrtc")]
+        {
+            self.rtc = None;
+        }
+    }
+
+    /// Janus frame for a pipeline event.
+    fn frame_for(&mut self, ev: RtcEvent) -> Option<Value> {
+        let (s, h) = (self.session?, self.handle?);
+        let trickle = |cand: Value| json!({"janus": "trickle", "session_id": s, "sender": h, "candidate": cand});
+        Some(match ev {
+            RtcEvent::Offer(sdp) => {
+                self.mids =
+                    sdp.lines().filter_map(|l| l.strip_prefix("a=mid:")).map(|m| m.trim().to_string()).collect();
+                plugin_event(&self.watch_tx, s, h, status("started"), Some(json!({"type": "offer", "sdp": sdp})))
+            }
+            RtcEvent::Candidate { mline, candidate } => {
+                let mid = self.mids.get(mline as usize).cloned().unwrap_or_else(|| mline.to_string());
+                trickle(json!({"candidate": candidate, "sdpMid": mid, "sdpMLineIndex": mline}))
+            }
+            RtcEvent::Completed => trickle(json!({"completed": true})),
+            // Unsolicited, no transaction: clients must tolerate these.
+            RtcEvent::Up => json!({"janus": "webrtcup", "session_id": s, "sender": h}),
+            RtcEvent::Failed(e) => plugin_error(&self.watch_tx, s, h, 500, &e),
+        })
+    }
 }
 
 impl Conn {
@@ -162,6 +248,10 @@ fn handle_request(st: &JanusState, c: &mut Conn, req: &Value) -> Vec<Value> {
             "trickle" => {
                 let s = c.check_session(req, &tx)?;
                 c.check_handle(req, &tx)?;
+                #[cfg(feature = "webrtc")]
+                if let (Some(rtc), Some(cand)) = (&c.rtc, req["candidate"]["candidate"].as_str()) {
+                    rtc.add_candidate(req["candidate"]["sdpMLineIndex"].as_u64().unwrap_or(0) as u32, cand);
+                }
                 out.push(json!({"janus": "ack", "session_id": s, "transaction": tx}));
             }
             "message" => {
@@ -174,6 +264,7 @@ fn handle_request(st: &JanusState, c: &mut Conn, req: &Value) -> Vec<Value> {
                 let s = c.check_session(req, &tx)?;
                 c.check_handle(req, &tx)?;
                 c.watched = false;
+                c.stop_media();
                 out.push(json!({"janus": "success", "session_id": s, "transaction": tx}));
             }
             "detach" => {
@@ -181,6 +272,7 @@ fn handle_request(st: &JanusState, c: &mut Conn, req: &Value) -> Vec<Value> {
                 c.check_handle(req, &tx)?;
                 c.handle = None;
                 c.watched = false;
+                c.stop_media();
                 out.push(json!({"janus": "success", "session_id": s, "transaction": tx}));
             }
             "destroy" => {
@@ -212,6 +304,22 @@ fn plugin_request(st: &JanusState, c: &mut Conn, req: &Value, tx: &str, (s, h): 
         "watch" if st.opts.stall_watch => {}
         "watch" => {
             c.watched = true;
+            #[cfg(feature = "webrtc")]
+            if let Some(media) = &st.media {
+                c.stop_media();
+                match crate::webrtc::Sender::start(media, c.events.clone()) {
+                    // The offer arrives as an event once `webrtcbin` has made it.
+                    Ok(sender) => {
+                        c.rtc = Some(sender);
+                        c.watch_tx = tx.to_string();
+                    }
+                    Err(e) => {
+                        c.watched = false;
+                        out.push(plugin_error(tx, s, h, 500, &format!("{e:#}")));
+                    }
+                }
+                return;
+            }
             let sdp = st.offer_sdp.clone().unwrap_or_else(|| canned_offer(st.opts.audio));
             out.push(plugin_event(tx, s, h, status("started"), Some(json!({"type": "offer", "sdp": sdp}))));
         }
@@ -220,6 +328,10 @@ fn plugin_request(st: &JanusState, c: &mut Conn, req: &Value, tx: &str, (s, h): 
                 out.push(plugin_error(tx, s, h, 400, "start without watch"));
             } else if req["jsep"]["type"] != "answer" || !req["jsep"]["sdp"].is_string() {
                 out.push(plugin_error(tx, s, h, 400, "start needs an answer jsep"));
+            } else if c.apply_answer(req["jsep"]["sdp"].as_str().unwrap_or("")) {
+                out.push(plugin_event(tx, s, h, status("started"), None));
+            } else if st.media.is_some() {
+                out.push(plugin_error(tx, s, h, 400, "answer rejected"));
             } else {
                 out.push(plugin_event(tx, s, h, status("started"), None));
                 let trickle =
@@ -235,6 +347,10 @@ fn plugin_request(st: &JanusState, c: &mut Conn, req: &Value, tx: &str, (s, h): 
         }
         "key_required" => {
             st.key_requests.fetch_add(1, Ordering::SeqCst);
+            #[cfg(feature = "webrtc")]
+            if let Some(rtc) = &c.rtc {
+                rtc.request_key();
+            }
         }
         "stop" => {}
         _ => out.push(plugin_error(tx, s, h, 405, "Unsupported request")),
@@ -245,19 +361,26 @@ fn plugin_request(st: &JanusState, c: &mut Conn, req: &Value, tx: &str, (s, h): 
 pub(crate) async fn serve(mut socket: WebSocket, st: &JanusState) {
     st.sessions.fetch_add(1, Ordering::SeqCst);
     let _guard = SessionGuard(st);
-    let mut conn = Conn::default();
-    while let Some(Ok(msg)) = socket.recv().await {
-        let text = match msg {
-            Message::Text(t) => t,
-            Message::Close(_) => return,
-            _ => continue,
-        };
-        let out = match serde_json::from_str::<Value>(text.as_str()) {
-            Ok(req) => {
-                st.requests.lock().unwrap().push(req.clone());
-                handle_request(st, &mut conn, &req)
+    let (events_tx, mut events): (_, UnboundedReceiver<RtcEvent>) = unbounded_channel();
+    let mut conn = Conn::new(events_tx);
+    loop {
+        let out = tokio::select! {
+            msg = socket.recv() => {
+                let text = match msg {
+                    Some(Ok(Message::Text(t))) => t,
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => return,
+                    Some(Ok(_)) => continue,
+                };
+                match serde_json::from_str::<Value>(text.as_str()) {
+                    Ok(req) => {
+                        st.requests.lock().unwrap().push(req.clone());
+                        handle_request(st, &mut conn, &req)
+                    }
+                    Err(_) => vec![janus_error("", ERR_JSON, "JSON error: not valid JSON")],
+                }
             }
-            Err(_) => vec![janus_error("", ERR_JSON, "JSON error: not valid JSON")],
+            // The sender lives in `conn`, so the channel never closes while this loop runs.
+            Some(ev) = events.recv() => conn.frame_for(ev).into_iter().collect(),
         };
         for v in out {
             if socket.send(Message::text(v.to_string())).await.is_err() {

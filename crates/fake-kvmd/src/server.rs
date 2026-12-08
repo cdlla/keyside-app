@@ -62,6 +62,9 @@ pub struct FakeOptions {
     pub janus: JanusOptions,
     /// SDP the fake Janus offers. `None`: a built-in canned offer.
     pub offer_sdp: Option<String>,
+    /// Serve real WebRTC media (the clip, through GStreamer `webrtcbin`) instead of the canned offer. Needs the
+    /// `webrtc` cargo feature and is ignored without it. Default false.
+    pub webrtc_media: bool,
 }
 
 impl Default for FakeOptions {
@@ -81,6 +84,7 @@ impl Default for FakeOptions {
             features_h264: true,
             janus: JanusOptions::default(),
             offer_sdp: None,
+            webrtc_media: false,
         }
     }
 }
@@ -110,7 +114,7 @@ struct Shared {
     features_h264: bool,
     janus: JanusState,
     /// When set, no video frames are sent on any stream.
-    video_paused: AtomicBool,
+    video_paused: Arc<AtomicBool>,
 }
 
 impl Shared {
@@ -445,12 +449,19 @@ impl FakeKvmd {
         cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         let tls = RustlsConfig::from_config(Arc::new(cfg));
 
+        let video_paused = Arc::new(AtomicBool::new(false));
+        let aus = split_access_units(&std::fs::read(&opts.clip)?);
+        let media = (cfg!(feature = "webrtc") && opts.webrtc_media).then(|| janus::MediaSource {
+            aus: Arc::new(aus.clone()),
+            fps: opts.fps.max(1),
+            paused: video_paused.clone(),
+        });
         let shared = Arc::new(Shared {
             auth: opts.auth.clone(),
             tokens: Mutex::new(HashSet::new()),
             attempts: AtomicUsize::new(0),
             counter: AtomicUsize::new(0),
-            aus: split_access_units(&std::fs::read(&opts.clip)?),
+            aus,
             fps: opts.fps.max(1),
             offer_h264: opts.offer_h264,
             start_with_delta: opts.start_with_delta,
@@ -468,8 +479,13 @@ impl FakeKvmd {
             mjpeg_clients: AtomicUsize::new(0),
             state_tx: tokio::sync::broadcast::channel(16).0,
             features_h264: opts.features_h264,
-            janus: JanusState { opts: opts.janus.clone(), offer_sdp: opts.offer_sdp.clone(), ..Default::default() },
-            video_paused: AtomicBool::new(false),
+            janus: JanusState {
+                opts: opts.janus.clone(),
+                offer_sdp: opts.offer_sdp.clone(),
+                media,
+                ..Default::default()
+            },
+            video_paused,
         });
         let app = Router::new()
             .route("/api/auth/check", get(check))
