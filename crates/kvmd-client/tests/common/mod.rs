@@ -53,3 +53,38 @@ pub async fn wait_until(cond: impl Fn() -> bool, timeout: Duration) {
         tokio::time::sleep(ms(10)).await;
     }
 }
+
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use kvmd_client::media::FrameSink;
+use kvmd_client::session::{FrameReporter, SessionHandle};
+use kvmd_client::stream::FrameKind;
+
+/// A frame sink that reports every frame to the session's `FrameReporter`, standing in for the
+/// viewer's video-sink pad probe. Fill it with [`ReportingSink::attach`] once the session is spawned.
+#[derive(Clone, Default)]
+pub struct ReportingSink(Arc<Mutex<Option<FrameReporter>>>);
+
+impl ReportingSink {
+    pub fn boxed(&self) -> Box<dyn FrameSink> {
+        Box::new(self.clone())
+    }
+
+    pub fn attach(&self, h: &SessionHandle) {
+        *self.0.lock().unwrap() = Some(h.frame_reporter());
+    }
+
+    /// Reports a frame by hand (a WebRTC frame in tests, where the fake sends no media).
+    pub fn seen(&self) {
+        if let Some(r) = self.0.lock().unwrap().as_ref() {
+            r.seen();
+        }
+    }
+}
+
+impl FrameSink for ReportingSink {
+    fn frame(&mut self, _kind: FrameKind, _data: Bytes) {
+        self.seen();
+    }
+}

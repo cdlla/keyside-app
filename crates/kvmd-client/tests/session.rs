@@ -3,14 +3,12 @@ mod common;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bytes::Bytes;
-use common::{admin, ms, secs};
-use fake_kvmd::FakeOptions;
+use common::{ReportingSink, admin, ms, secs, wait_until};
+use fake_kvmd::{FakeKvmd, FakeOptions};
 use kvmd_client::auth::{Credentials, Password};
 use kvmd_client::hid::event::InputEvent;
-use kvmd_client::media::FrameSink;
-use kvmd_client::session::{SessionConfig, SessionEvent, SessionStatus, backoff_delay, spawn_session};
-use kvmd_client::stream::FrameKind;
+use kvmd_client::session::{SessionConfig, SessionEvent, SessionHandle, SessionStatus, backoff_delay, spawn_session};
+use kvmd_client::stream::{LocalSupport, StreamKind, StreamMode};
 use kvmd_client::timing::Timing;
 use kvmd_client::tls::{Endpoint, Fingerprint};
 use tokio::runtime::Handle;
@@ -51,13 +49,45 @@ impl Recorder {
     }
 }
 
-struct NullSink;
-impl FrameSink for NullSink {
-    fn frame(&mut self, _kind: FrameKind, _data: Bytes) {}
+fn cfg(ep: &Endpoint, pin: &Fingerprint, creds: Credentials) -> SessionConfig {
+    SessionConfig {
+        endpoint: ep.clone(),
+        pin: *pin,
+        credentials: creds,
+        timing: common::fast(),
+        stream: StreamMode::Auto,
+        local: LocalSupport { webrtc: true, mjpeg: true },
+        audio: false,
+    }
 }
 
-fn cfg(ep: &Endpoint, pin: &Fingerprint, creds: Credentials) -> SessionConfig {
-    SessionConfig { endpoint: ep.clone(), pin: *pin, credentials: creds, timing: common::fast() }
+/// Spawns a session whose sink reports frames like the viewer's pad probe does.
+fn spawn(config: SessionConfig) -> (SessionHandle, Recorder, ReportingSink) {
+    let rec = Recorder::new();
+    let sink = ReportingSink::default();
+    let h = spawn_session(&Handle::current(), config, sink.boxed(), rec.callback());
+    sink.attach(&h);
+    (h, rec, sink)
+}
+
+fn starting(kind: StreamKind) -> impl Fn(&SessionEvent) -> bool {
+    move |e| *e == SessionEvent::StreamStarting(kind)
+}
+
+fn active(kind: StreamKind) -> impl Fn(&SessionEvent) -> bool {
+    move |e| *e == SessionEvent::StreamActive(kind)
+}
+
+fn any_active(e: &SessionEvent) -> bool {
+    matches!(e, SessionEvent::StreamActive(_))
+}
+
+fn failed(e: &SessionEvent) -> bool {
+    matches!(e, SessionEvent::StreamFailed { .. })
+}
+
+fn offer(e: &SessionEvent) -> bool {
+    matches!(e, SessionEvent::WebRtcOffer { .. })
 }
 
 fn live(e: &SessionEvent) -> bool {
@@ -79,8 +109,7 @@ fn backoff_sequence() {
 #[tokio::test(flavor = "multi_thread")]
 async fn goes_live() {
     let (_f, ep, pin) = common::start(Default::default()).await;
-    let rec = Recorder::new();
-    let h = spawn_session(&Handle::current(), cfg(&ep, &pin, admin()), Box::new(NullSink), rec.callback());
+    let (h, rec, _sink) = spawn(cfg(&ep, &pin, admin()));
     rec.wait_for(live, secs(5)).await;
     assert_eq!(rec.first(), Some(SessionEvent::Status(SessionStatus::Connecting)));
     assert!(rec.count(|e| *e == SessionEvent::LoginSucceeded) == 1);
@@ -92,8 +121,7 @@ async fn goes_live() {
 #[tokio::test(flavor = "multi_thread")]
 async fn reconnects_after_drop_without_relogin() {
     let (f, ep, pin) = common::start(Default::default()).await;
-    let rec = Recorder::new();
-    let _h = spawn_session(&Handle::current(), cfg(&ep, &pin, admin()), Box::new(NullSink), rec.callback());
+    let (_h, rec, _sink) = spawn(cfg(&ep, &pin, admin()));
     rec.wait_for(live, secs(5)).await;
     f.drop_connections();
     rec.wait_for(|e| matches!(e, SessionEvent::Status(SessionStatus::Reconnecting { attempt: 1, .. })), secs(5)).await;
@@ -104,8 +132,7 @@ async fn reconnects_after_drop_without_relogin() {
 #[tokio::test(flavor = "multi_thread")]
 async fn relogs_in_when_token_revoked() {
     let (f, ep, pin) = common::start(Default::default()).await;
-    let rec = Recorder::new();
-    let _h = spawn_session(&Handle::current(), cfg(&ep, &pin, admin()), Box::new(NullSink), rec.callback());
+    let (_h, rec, _sink) = spawn(cfg(&ep, &pin, admin()));
     rec.wait_for(live, secs(5)).await;
     f.revoke_tokens();
     f.drop_connections();
@@ -116,9 +143,8 @@ async fn relogs_in_when_token_revoked() {
 #[tokio::test(flavor = "multi_thread")]
 async fn stops_on_login_refused() {
     let (f, ep, pin) = common::start(Default::default()).await;
-    let rec = Recorder::new();
     let creds = Credentials { password: Password::new("nope".into()), ..admin() };
-    let _h = spawn_session(&Handle::current(), cfg(&ep, &pin, creds), Box::new(NullSink), rec.callback());
+    let (_h, rec, _sink) = spawn(cfg(&ep, &pin, creds));
     rec.wait_for(|e| *e == SessionEvent::Status(SessionStatus::LoginRefused), secs(5)).await;
     tokio::time::sleep(ms(300)).await;
     assert_eq!(f.login_attempts(), 1);
@@ -127,9 +153,7 @@ async fn stops_on_login_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn stops_on_certificate_change() {
     let (f, ep, _pin) = common::start(Default::default()).await;
-    let rec = Recorder::new();
-    let _h =
-        spawn_session(&Handle::current(), cfg(&ep, &Fingerprint([0; 32]), admin()), Box::new(NullSink), rec.callback());
+    let (_h, rec, _sink) = spawn(cfg(&ep, &Fingerprint([0; 32]), admin()));
     rec.wait_for(
         |e| {
             *e == SessionEvent::Status(SessionStatus::CertificateChanged {
@@ -146,8 +170,7 @@ async fn stops_on_certificate_change() {
 #[tokio::test(flavor = "multi_thread")]
 async fn reports_no_signal_and_recovery() {
     let (f, ep, pin) = common::start(Default::default()).await;
-    let rec = Recorder::new();
-    let _h = spawn_session(&Handle::current(), cfg(&ep, &pin, admin()), Box::new(NullSink), rec.callback());
+    let (_h, rec, _sink) = spawn(cfg(&ep, &pin, admin()));
     rec.wait_for(live, secs(5)).await;
     f.set_source_online(false);
     rec.wait_for(|e| *e == SessionEvent::Status(SessionStatus::NoSignal), secs(2)).await;
@@ -156,27 +179,9 @@ async fn reports_no_signal_and_recovery() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn fails_without_h264() {
-    let (_f, ep, pin) = common::start(FakeOptions { offer_h264: false, ..Default::default() }).await;
-    let rec = Recorder::new();
-    let _h = spawn_session(&Handle::current(), cfg(&ep, &pin, admin()), Box::new(NullSink), rec.callback());
-    rec.wait_for(
-        |e| {
-            *e == SessionEvent::Status(SessionStatus::Failed(
-                "This PiKVM offers no H.264 stream. Direct H.264 needs a recent kvmd with H.264 enabled.".into(),
-            ))
-        },
-        secs(5),
-    )
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn retries_with_backoff_while_unreachable() {
     let ep = Endpoint::new("127.0.0.1", closed_port().port());
-    let rec = Recorder::new();
-    let _h =
-        spawn_session(&Handle::current(), cfg(&ep, &Fingerprint([0; 32]), admin()), Box::new(NullSink), rec.callback());
+    let (_h, rec, _sink) = spawn(cfg(&ep, &Fingerprint([0; 32]), admin()));
     for (a, d) in [(1, 20), (2, 40), (3, 80)] {
         rec.wait_for(|e| *e == SessionEvent::Status(SessionStatus::Reconnecting { attempt: a, delay: ms(d) }), secs(3))
             .await;
@@ -186,12 +191,11 @@ async fn retries_with_backoff_while_unreachable() {
 #[tokio::test(flavor = "multi_thread")]
 async fn reconnect_now_skips_backoff() {
     let ep = Endpoint::new("127.0.0.1", closed_port().port());
-    let rec = Recorder::new();
     let config = SessionConfig {
         timing: Timing { backoff_unit: secs(10), ..common::fast() },
         ..cfg(&ep, &Fingerprint([0; 32]), admin())
     };
-    let h = spawn_session(&Handle::current(), config, Box::new(NullSink), rec.callback());
+    let (h, rec, _sink) = spawn(config);
     rec.wait_for(|e| matches!(e, SessionEvent::Status(SessionStatus::Reconnecting { attempt: 1, .. })), secs(3)).await;
     h.reconnect_now();
     // The stale "Reconnecting in N s" must be replaced by Connecting as soon as the sleep ends.
@@ -212,8 +216,7 @@ async fn reconnect_now_skips_backoff() {
 #[tokio::test(flavor = "multi_thread")]
 async fn discards_input_queued_during_handshake() {
     let (f, ep, pin) = common::start(FakeOptions { ws_delay: ms(400), ..Default::default() }).await;
-    let rec = Recorder::new();
-    let h = spawn_session(&Handle::current(), cfg(&ep, &pin, admin()), Box::new(NullSink), rec.callback());
+    let (h, rec, _sink) = spawn(cfg(&ep, &pin, admin()));
     rec.wait_for(|e| *e == SessionEvent::LoginSucceeded, secs(5)).await;
     // Logged in, but the /api/ws upgrade is still pending.
     for code in ["KeyA", "KeyB"] {
@@ -227,8 +230,7 @@ async fn discards_input_queued_during_handshake() {
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_flushes_queued_releases() {
     let (f, ep, pin) = common::start(Default::default()).await;
-    let rec = Recorder::new();
-    let h = spawn_session(&Handle::current(), cfg(&ep, &pin, admin()), Box::new(NullSink), rec.callback());
+    let (h, rec, _sink) = spawn(cfg(&ep, &pin, admin()));
     rec.wait_for(live, secs(5)).await;
     // Wait for the input websocket to be connected, then queue a release and shut down at once.
     common::wait_until(|| f.stream_clients() == 1, secs(2)).await;
@@ -253,8 +255,7 @@ async fn discards_input_queued_while_disconnected() {
     let pin = Fingerprint(probe.fingerprint());
     drop(probe);
 
-    let rec = Recorder::new();
-    let h = spawn_session(&Handle::current(), cfg(&ep, &pin, admin()), Box::new(NullSink), rec.callback());
+    let (h, rec, _sink) = spawn(cfg(&ep, &pin, admin()));
     rec.wait_for(|e| matches!(e, SessionEvent::Status(SessionStatus::Reconnecting { .. })), secs(3)).await;
     for code in ["KeyA", "KeyB", "KeyC"] {
         h.send(InputEvent::Key { code, pressed: true });
@@ -270,4 +271,190 @@ async fn discards_input_queued_while_disconnected() {
     tokio::time::sleep(ms(100)).await;
     assert!(f.input_messages().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn with_mode(ep: &Endpoint, pin: &Fingerprint, stream: StreamMode) -> SessionConfig {
+    SessionConfig { stream, ..cfg(ep, pin, admin()) }
+}
+
+fn janus_ever_opened(f: &FakeKvmd) -> bool {
+    !f.janus_requests().is_empty()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_starts_direct() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let (_h, rec, _sink) = spawn(cfg(&ep, &pin, admin()));
+    rec.wait_for(active(StreamKind::Direct), secs(5)).await;
+    rec.wait_for(live, secs(1)).await;
+    assert_eq!(rec.count(starting(StreamKind::Direct)), 1);
+    assert_eq!(rec.count(failed), 0);
+    assert_eq!(f.mjpeg_clients(), 0);
+    assert!(!janus_ever_opened(&f));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_falls_to_webrtc_when_no_h264_media() {
+    let (_f, ep, pin) = common::start(FakeOptions { offer_h264: false, ..Default::default() }).await;
+    let (h, rec, sink) = spawn(cfg(&ep, &pin, admin()));
+    rec.wait_for(
+        |e| {
+            *e == SessionEvent::StreamFailed {
+                kind: StreamKind::Direct,
+                reason: "not offered by this PiKVM".into(),
+                offer_auto: false,
+            }
+        },
+        secs(5),
+    )
+    .await;
+    rec.wait_for(starting(StreamKind::WebRtc), secs(2)).await;
+    rec.wait_for(offer, secs(5)).await;
+    assert!(rec.count(|e| matches!(e, SessionEvent::WebRtcOffer { sdp, stun: Some(_) } if sdp.contains("H264"))) == 1);
+    h.webrtc_answer("v=0\r\nanswer".into());
+    rec.wait_for(|e| matches!(e, SessionEvent::WebRtcCandidate { mline: 0, .. }), secs(5)).await;
+    sink.seen();
+    rec.wait_for(active(StreamKind::WebRtc), secs(2)).await;
+    rec.wait_for(live, secs(1)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_on_mjpeg_only_device() {
+    let opts = FakeOptions { offer_h264: false, features_h264: false, ..Default::default() };
+    let (f, ep, pin) = common::start(opts).await;
+    let (_h, rec, _sink) = spawn(cfg(&ep, &pin, admin()));
+    rec.wait_for(active(StreamKind::Mjpeg), secs(5)).await;
+    assert_eq!(rec.count(starting(StreamKind::WebRtc)), 0);
+    assert!(!janus_ever_opened(&f));
+    assert_eq!(f.mjpeg_clients(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fixed_direct_banner_after_two_failures() {
+    let (_f, ep, pin) = common::start(FakeOptions { offer_h264: false, ..Default::default() }).await;
+    let (_h, rec, _sink) = spawn(with_mode(&ep, &pin, StreamMode::Direct));
+    let failure = |offer_auto| {
+        move |e: &SessionEvent| {
+            *e == SessionEvent::StreamFailed {
+                kind: StreamKind::Direct,
+                reason: "not offered by this PiKVM".into(),
+                offer_auto,
+            }
+        }
+    };
+    rec.wait_for(failure(true), secs(5)).await;
+    let seen = rec.0.lock().unwrap().clone();
+    let fails: Vec<_> = seen.iter().filter(|e| failed(e)).collect();
+    assert_eq!(fails.len(), 2, "{seen:#?}");
+    assert!(failure(false)(fails[0]));
+    assert_eq!(
+        seen.iter().filter(|e| matches!(e, SessionEvent::StreamStarting(k) if *k != StreamKind::Direct)).count(),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn webrtc_no_frames_fails_after_timeout() {
+    let (_f, ep, pin) = common::start(Default::default()).await;
+    let (h, rec, _sink) = spawn(with_mode(&ep, &pin, StreamMode::WebRtc));
+    let started = std::time::Instant::now();
+    rec.wait_for(offer, secs(5)).await;
+    h.webrtc_answer("v=0\r\nanswer".into());
+    rec.wait_for(failed, secs(5)).await;
+    // webrtc_first_frame_timeout is 1 s in `fast()`.
+    assert!(started.elapsed() >= ms(900), "failed too early: {:?}", started.elapsed());
+    assert_eq!(
+        rec.0.lock().unwrap().iter().find(|e| failed(e)).cloned(),
+        Some(SessionEvent::StreamFailed {
+            kind: StreamKind::WebRtc,
+            reason: "WebRTC couldn't connect (network)".into(),
+            offer_auto: false,
+        })
+    );
+    assert_eq!(rec.count(any_active), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_stream_keeps_input_connection() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let (h, rec, _sink) = spawn(cfg(&ep, &pin, admin()));
+    rec.wait_for(active(StreamKind::Direct), secs(5)).await;
+    wait_until(|| f.stream_clients() == 1, secs(2)).await;
+    assert_eq!(f.ws_queries().len(), 1);
+    h.set_stream(StreamMode::Mjpeg);
+    rec.wait_for(active(StreamKind::Mjpeg), secs(5)).await;
+    h.send(InputEvent::Key { code: "KeyA", pressed: true });
+    wait_until(|| !f.input_messages().is_empty(), secs(2)).await;
+    let seen: Vec<String> = f.input_messages().iter().map(|m| fake_kvmd::describe_input(m)).collect();
+    assert_eq!(seen, vec!["key KeyA down".to_string()]);
+    assert_eq!(f.ws_queries().len(), 1);
+    assert_eq!(rec.count(failed), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rapid_switch_runs_only_last_leg() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let (h, rec, _sink) = spawn(cfg(&ep, &pin, admin()));
+    rec.wait_for(active(StreamKind::Direct), secs(5)).await;
+    h.set_stream(StreamMode::WebRtc);
+    h.set_stream(StreamMode::Direct);
+    h.set_stream(StreamMode::Mjpeg);
+    rec.wait_for(active(StreamKind::Mjpeg), secs(5)).await;
+    wait_until(|| f.janus_sessions() == 0, secs(3)).await;
+    tokio::time::sleep(ms(700)).await;
+    assert_eq!(f.janus_sessions(), 0);
+    assert_eq!(f.mjpeg_clients(), 1);
+    let seen = rec.0.lock().unwrap().clone();
+    let actives: Vec<_> = seen.iter().filter(|e| any_active(e)).collect();
+    assert_eq!(
+        actives,
+        vec![&SessionEvent::StreamActive(StreamKind::Direct), &SessionEvent::StreamActive(StreamKind::Mjpeg)]
+    );
+    assert_eq!(seen.iter().filter(|e| failed(e)).count(), 0, "{seen:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_silence_nudges_once_without_failing() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let (_h, rec, _sink) = spawn(cfg(&ep, &pin, admin()));
+    rec.wait_for(active(StreamKind::Direct), secs(5)).await;
+    tokio::time::sleep(ms(100)).await;
+    let before = f.keyframe_requests();
+    f.set_paused(true);
+    // live_nudge_after is 500 ms in `fast()`; stay silent for three times that.
+    tokio::time::sleep(ms(1500)).await;
+    assert_eq!(f.keyframe_requests() - before, 1);
+    assert_eq!(rec.count(failed), 0);
+    f.set_paused(false);
+    tokio::time::sleep(ms(300)).await;
+    assert_eq!(rec.count(failed), 0);
+    assert_eq!(rec.count(any_active), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auth_expiry_on_leg_relogs_in() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let (h, rec, _sink) = spawn(cfg(&ep, &pin, admin()));
+    rec.wait_for(active(StreamKind::Direct), secs(5)).await;
+    f.revoke_tokens();
+    h.set_stream(StreamMode::Mjpeg);
+    rec.wait_for(active(StreamKind::Mjpeg), secs(5)).await;
+    assert_eq!(f.login_attempts(), 2);
+    assert_eq!(rec.count(|e| *e == SessionEvent::LoginSucceeded), 2);
+    assert_eq!(rec.count(failed), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconnect_keeps_sticky_leg() {
+    let opts = FakeOptions { offer_h264: false, features_h264: false, ..Default::default() };
+    let (f, ep, pin) = common::start(opts).await;
+    let (_h, rec, _sink) = spawn(cfg(&ep, &pin, admin()));
+    rec.wait_for(active(StreamKind::Mjpeg), secs(5)).await;
+    assert_eq!(rec.count(starting(StreamKind::Direct)), 1);
+    f.drop_connections();
+    rec.wait_for(|e| matches!(e, SessionEvent::Status(SessionStatus::Reconnecting { .. })), secs(5)).await;
+    rec.wait_for_count(active(StreamKind::Mjpeg), 2, secs(5)).await;
+    assert_eq!(rec.count(starting(StreamKind::Direct)), 1);
+    assert_eq!(f.login_attempts(), 1);
+    wait_until(|| f.mjpeg_clients() == 1, secs(2)).await;
 }

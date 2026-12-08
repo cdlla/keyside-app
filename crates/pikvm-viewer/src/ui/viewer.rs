@@ -2,7 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use adw::prelude::*;
 use gtk::gdk;
@@ -12,11 +12,13 @@ use kvmd_client::hid::event::InputEvent;
 use kvmd_client::hid::tracker::PressedTracker;
 use kvmd_client::proto::kvmd::HidState;
 use kvmd_client::session::{SessionConfig, SessionEvent, SessionHandle, SessionStatus, spawn_session};
+use kvmd_client::stream::{LocalSupport, StreamMode};
 use kvmd_client::timing::Timing;
 use tracing::{error, info};
 
 use crate::profiles::{Profile, ProfileStore};
 use crate::secrets::SecretStore;
+use crate::sink::ReportingPusher;
 use crate::ui::status::status_text;
 use crate::ui::window::ViewerWindow;
 use crate::video::{SinkMode, VideoPipeline};
@@ -169,6 +171,11 @@ impl Viewer {
                 *self.hid.borrow_mut() = Some(hid);
             }
             UiMsg::Session(_, SessionEvent::LoginSucceeded) => self.login_succeeded(),
+            UiMsg::Session(_, SessionEvent::StreamFailed { kind, reason, .. }) => {
+                self.win.show_status(Some(&format!("{} isn't working: {reason}", kind.label())));
+            }
+            // Only Direct H.264 is played so far; the other stream events don't apply yet.
+            UiMsg::Session(_, _) => {}
             UiMsg::PipelineError(text) => {
                 error!("pipeline error: {text}");
                 if let Some(s) = self.session.borrow().as_ref() {
@@ -214,16 +221,27 @@ impl Viewer {
         self.win.set_relative_mouse_banner(false);
         let generation = self.generation.get();
         *self.creds.borrow_mut() = Some(creds.clone());
-        let cfg = SessionConfig { endpoint: profile.endpoint(), pin, credentials: creds, timing: Timing::default() };
+        let cfg = SessionConfig {
+            endpoint: profile.endpoint(),
+            pin,
+            credentials: creds,
+            timing: Timing::default(),
+            stream: StreamMode::Auto,
+            // The pipeline plays Direct H.264 only so far.
+            local: LocalSupport { webrtc: false, mjpeg: false },
+            audio: false,
+        };
         let tx = self.tx.clone();
+        let reporter = Arc::new(OnceLock::new());
         let handle = spawn_session(
             &self.rt,
             cfg,
-            Box::new(pipeline.frame_pusher()),
+            Box::new(ReportingPusher::new(pipeline.frame_pusher(), reporter.clone())),
             Box::new(move |ev| {
                 let _ = tx.send_blocking(UiMsg::Session(generation, ev));
             }),
         );
+        let _ = reporter.set(handle.frame_reporter());
         *self.session.borrow_mut() = Some(handle);
     }
 

@@ -109,6 +109,8 @@ struct Shared {
     state_tx: tokio::sync::broadcast::Sender<String>,
     features_h264: bool,
     janus: JanusState,
+    /// When set, no video frames are sent on any stream.
+    video_paused: AtomicBool,
 }
 
 impl Shared {
@@ -278,7 +280,7 @@ async fn ws_media(State(sh): State<Arc<Shared>>, headers: HeaderMap, ws: WebSock
             tokio::select! {
                 _ = drop_rx.recv() => return,
                 _ = tick.tick() => {
-                    if !started {
+                    if !started || sh.video_paused.load(Ordering::SeqCst) {
                         continue;
                     }
                     if sh.stream_clients.load(Ordering::SeqCst) == 0 {
@@ -378,6 +380,9 @@ async fn mjpeg_stream(State(sh): State<Arc<Shared>>, headers: HeaderMap) -> Resp
     let stream = futures_util::stream::unfold((guard, tick, 0usize), |(guard, mut tick, n)| async move {
         tick.tick().await;
         let sh = &guard.0;
+        while sh.video_paused.load(Ordering::SeqCst) {
+            tick.tick().await;
+        }
         let jpeg = &sh.jpegs[n % sh.jpegs.len()];
         let mut part = format!("--{MJPEG_BOUNDARY}\r\nContent-Type: image/jpeg\r\n").into_bytes();
         if sh.mjpeg_content_length {
@@ -464,6 +469,7 @@ impl FakeKvmd {
             state_tx: tokio::sync::broadcast::channel(16).0,
             features_h264: opts.features_h264,
             janus: JanusState { opts: opts.janus.clone(), offer_sdp: opts.offer_sdp.clone(), ..Default::default() },
+            video_paused: AtomicBool::new(false),
         });
         let app = Router::new()
             .route("/api/auth/check", get(check))
@@ -546,6 +552,11 @@ impl FakeKvmd {
     pub fn set_source_online(&self, online: bool) {
         self.shared.source_online.store(online, Ordering::SeqCst);
         self.broadcast_state();
+    }
+
+    /// Stops (`true`) or resumes video frames on every stream, like a static screen.
+    pub fn set_paused(&self, paused: bool) {
+        self.shared.video_paused.store(paused, Ordering::SeqCst);
     }
 
     /// Changes the mouse mode and broadcasts `streamer` and `hid` events.

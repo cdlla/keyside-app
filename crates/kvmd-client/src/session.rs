@@ -1,28 +1,35 @@
-//! Session supervisor: login, both websockets on one token, status reporting and reconnect with back-off.
+//! Session supervisor: login, the `/api/ws` control connection for the whole session, one swappable video
+//! leg at a time, status reporting and reconnect with back-off.
+
+mod video;
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout};
 
+pub use self::video::FrameReporter;
+use self::video::{Frames, LegEnv, SharedSink, Video};
 use crate::Error;
 use crate::auth::{AuthToken, Credentials, login};
 use crate::hid::event::InputEvent;
 use crate::input::run_input;
-use crate::media::{FrameSink, MediaCtl, run_media};
+use crate::janus::WebRtcCtl;
+use crate::media::FrameSink;
 use crate::proto::kvmd::{HidState, KvmdEvent};
-use crate::stream::FrameKind;
+use crate::stream::{LocalSupport, StreamKind, StreamMode, StreamPolicy};
 use crate::timing::Timing;
 use crate::tls::{Endpoint, Fingerprint};
 
 /// How long shutdown waits for queued input to be flushed to the server.
 const SHUTDOWN_FLUSH: Duration = Duration::from_millis(500);
 
-const NO_H264: &str = "This PiKVM offers no H.264 stream. Direct H.264 needs a recent kvmd with H.264 enabled.";
+/// When a leg dies, how long `/api/ws` gets to show that the whole connection went (a drop), before the
+/// end counts as a failure of the leg alone.
+const LEG_FAIL_GRACE: Duration = Duration::from_millis(250);
 
 /// Back-off before reconnect `attempt` (1-based): unit × 1, 2, 4, 8, 15, then 15 repeating.
 pub fn backoff_delay(attempt: u32, unit: Duration) -> Duration {
@@ -37,12 +44,18 @@ pub struct SessionConfig {
     pub pin: Fingerprint,
     pub credentials: Credentials,
     pub timing: Timing,
+    /// The user's stream choice.
+    pub stream: StreamMode,
+    /// What the viewer can play.
+    pub local: LocalSupport,
+    /// Ask for audio over WebRTC when the device has it.
+    pub audio: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SessionStatus {
     Connecting,
-    /// The first frame of the current connection has arrived.
+    /// The current video leg delivers frames.
     Live,
     /// `streamer.source.online == false`.
     NoSignal,
@@ -64,17 +77,46 @@ pub enum SessionEvent {
     Status(SessionStatus),
     Hid(HidState),
     LoginSucceeded,
+    /// A leg of this kind is about to start; build its video branch now.
+    StreamStarting(StreamKind),
+    /// The leg delivered its first frame.
+    StreamActive(StreamKind),
+    /// An attempt failed. `offer_auto` asks for the fixed-choice banner.
+    StreamFailed {
+        kind: StreamKind,
+        reason: String,
+        offer_auto: bool,
+    },
+    /// The device's WebRTC offer; answer with `SessionHandle::webrtc_answer`.
+    WebRtcOffer {
+        sdp: String,
+        stun: Option<String>,
+    },
+    /// A remote ICE candidate.
+    WebRtcCandidate {
+        mline: u32,
+        candidate: String,
+    },
 }
 
 type OnEvent = Arc<dyn Fn(SessionEvent) + Send + Sync>;
 
+/// Commands from the handle to the running session.
+enum Cmd {
+    Keyframe,
+    SetStream(StreamMode),
+    WebRtc(WebRtcCtl),
+    WebRtcFailed(String),
+}
+
 pub struct SessionHandle {
     input: UnboundedSender<InputEvent>,
-    ctl: UnboundedSender<MediaCtl>,
+    cmds: UnboundedSender<Cmd>,
     reconnect: UnboundedSender<()>,
     shutdown: oneshot::Sender<()>,
     task: JoinHandle<()>,
     on_event: OnEvent,
+    frames: FrameReporter,
 }
 
 impl SessionHandle {
@@ -84,7 +126,35 @@ impl SessionHandle {
     }
 
     pub fn request_keyframe(&self) {
-        let _ = self.ctl.send(MediaCtl::RequestKeyframe);
+        let _ = self.cmds.send(Cmd::Keyframe);
+    }
+
+    /// Switches the stream: stops the current leg and starts one for `mode`. Input is not interrupted.
+    pub fn set_stream(&self, mode: StreamMode) {
+        let _ = self.cmds.send(Cmd::SetStream(mode));
+    }
+
+    /// The reporter the viewer calls for every frame that reaches its video sink.
+    pub fn frame_reporter(&self) -> FrameReporter {
+        self.frames.clone()
+    }
+
+    /// The local SDP answer to the last `WebRtcOffer`.
+    pub fn webrtc_answer(&self, sdp: String) {
+        let _ = self.cmds.send(Cmd::WebRtc(WebRtcCtl::Answer(sdp)));
+    }
+
+    pub fn webrtc_candidate(&self, mline: u32, candidate: String) {
+        let _ = self.cmds.send(Cmd::WebRtc(WebRtcCtl::Candidate { mline, candidate }));
+    }
+
+    pub fn webrtc_candidates_done(&self) {
+        let _ = self.cmds.send(Cmd::WebRtc(WebRtcCtl::CandidatesDone));
+    }
+
+    /// The local WebRTC peer gave up (ICE/DTLS failure); the leg fails with `reason`.
+    pub fn webrtc_failed(&self, reason: String) {
+        let _ = self.cmds.send(Cmd::WebRtcFailed(reason));
     }
 
     /// Skips a pending back-off sleep, or tears down the current connection and connects again.
@@ -111,38 +181,32 @@ pub fn spawn_session(
 ) -> SessionHandle {
     let on_event: OnEvent = Arc::from(on_event);
     let (input_tx, input_rx) = unbounded_channel();
-    let (ctl_tx, ctl_rx) = unbounded_channel();
+    let (cmd_tx, cmd_rx) = unbounded_channel();
     let (reconnect_tx, reconnect_rx) = unbounded_channel();
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let (frame_tx, frame_rx) = unbounded_channel();
+    let frames = Frames::default();
+    let reporter = frames.reporter();
+    let policy = StreamPolicy::new(cfg.stream, cfg.local);
+    let video = Video::new(policy, frames.clone(), SharedSink::new(sink), on_event.clone(), cfg.timing);
     let sup = Supervisor {
         cfg,
         emit: on_event.clone(),
-        tap: Tap { inner: sink, first: frame_tx, reported: false },
-        frames: frame_rx,
+        video,
+        frames,
         input: input_rx,
-        ctl: ctl_rx,
+        cmds: cmd_rx,
         reconnect: reconnect_rx,
         shutdown: shutdown_rx,
     };
     let task = rt.spawn(sup.run());
-    SessionHandle { input: input_tx, ctl: ctl_tx, reconnect: reconnect_tx, shutdown: shutdown_tx, task, on_event }
-}
-
-/// Forwards frames and reports the first frame of each connection.
-struct Tap {
-    inner: Box<dyn FrameSink>,
-    first: UnboundedSender<()>,
-    reported: bool,
-}
-
-impl FrameSink for Tap {
-    fn frame(&mut self, kind: FrameKind, data: Bytes) {
-        if !self.reported {
-            self.reported = true;
-            let _ = self.first.send(());
-        }
-        self.inner.frame(kind, data);
+    SessionHandle {
+        input: input_tx,
+        cmds: cmd_tx,
+        reconnect: reconnect_tx,
+        shutdown: shutdown_tx,
+        task,
+        on_event,
+        frames: reporter,
     }
 }
 
@@ -156,10 +220,10 @@ enum End {
 struct Supervisor {
     cfg: SessionConfig,
     emit: OnEvent,
-    tap: Tap,
-    frames: UnboundedReceiver<()>,
+    video: Video,
+    frames: Frames,
     input: UnboundedReceiver<InputEvent>,
-    ctl: UnboundedReceiver<MediaCtl>,
+    cmds: UnboundedReceiver<Cmd>,
     reconnect: UnboundedReceiver<()>,
     shutdown: oneshot::Receiver<()>,
 }
@@ -168,9 +232,68 @@ fn drain<T>(rx: &mut UnboundedReceiver<T>) {
     while rx.try_recv().is_ok() {}
 }
 
+async fn sleep_until(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Splits a leg's end into a connection-ending error or the reason the leg alone failed.
+fn leg_end(r: Result<(), Error>) -> Result<String, Error> {
+    match r {
+        Err(e @ (Error::CertificateChanged { .. } | Error::LoginRefused | Error::AuthRequired)) => Err(e),
+        Err(Error::NoH264) => Ok("not offered by this PiKVM".into()),
+        Err(e) => {
+            tracing::debug!("stream leg ended: {e}");
+            Ok("connection failed".into())
+        }
+        Ok(()) => Ok("connection failed".into()),
+    }
+}
+
+/// `/api/ws` state of the current connection.
+#[derive(Default)]
+struct ConnState {
+    hid: HidState,
+    no_signal: bool,
+}
+
+impl ConnState {
+    fn apply(&mut self, ev: KvmdEvent, video: &mut Video, emit: &OnEvent) {
+        match ev {
+            KvmdEvent::Hid(p) => {
+                self.hid.apply(&p);
+                emit(SessionEvent::Hid(self.hid.clone()));
+            }
+            KvmdEvent::Streamer(p) => {
+                if let Some(online) = p.source_online {
+                    if self.no_signal && online {
+                        video.signal_back();
+                    }
+                    self.no_signal = !online;
+                }
+                if p.h264.is_some() {
+                    video.set_device_h264(p.h264);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Supervisor {
     fn status(&self, s: SessionStatus) {
         (self.emit)(SessionEvent::Status(s));
+    }
+
+    /// Applies commands queued while no connection runs: only a stream change matters then.
+    fn absorb_commands(&mut self) {
+        while let Ok(cmd) = self.cmds.try_recv() {
+            if let Cmd::SetStream(mode) = cmd {
+                self.video.set_mode(mode);
+            }
+        }
     }
 
     async fn run(mut self) {
@@ -181,8 +304,8 @@ impl Supervisor {
         let mut relogin_used = false;
         loop {
             drain(&mut self.input);
-            drain(&mut self.ctl);
             drain(&mut self.reconnect);
+            self.absorb_commands();
 
             let end = match &token {
                 Some(t) => {
@@ -222,7 +345,6 @@ impl Supervisor {
                     return self.status(SessionStatus::CertificateChanged { expected, got });
                 }
                 End::Failed(Error::LoginRefused) => return self.status(SessionStatus::LoginRefused),
-                End::Failed(Error::NoH264) => return self.status(SessionStatus::Failed(NO_H264.into())),
                 End::Failed(Error::AuthRequired) => {
                     token = None;
                     if !relogin_used {
@@ -245,51 +367,63 @@ impl Supervisor {
         }
     }
 
-    /// Runs both websockets until either ends. Also returns how long the connection was live, if it was.
+    /// Runs `/api/ws` for the whole connection and one video leg at a time beside it, until `/api/ws` ends or a
+    /// leg hits a connection-ending error. Also returns how long the connection was live, if it was.
     async fn connect(&mut self, token: Option<&AuthToken>) -> (End, Option<Duration>) {
-        drain(&mut self.frames);
-        self.tap.reported = false;
         let (kvmd_tx, mut kvmd_rx) = unbounded_channel();
         let mut on_kvmd = move |ev: KvmdEvent| {
             let _ = kvmd_tx.send(ev);
         };
         let (ep, pin, timing) = (&self.cfg.endpoint, &self.cfg.pin, self.cfg.timing);
+        let env = LegEnv { ep: ep.clone(), pin: *pin, token: token.cloned(), timing, audio: self.cfg.audio };
         let input = run_input(ep, pin, token, timing, &mut self.input, &mut on_kvmd);
-        let media = run_media(ep, pin, token, timing, &mut self.tap, &mut self.ctl);
-        tokio::pin!(input, media);
+        tokio::pin!(input);
 
-        let emit = &self.emit;
-        let mut hid = HidState::default();
-        let (mut live_since, mut no_signal, mut shown) = (None::<Instant>, false, None::<SessionStatus>);
+        let (emit, video, frames) = (&self.emit, &mut self.video, &self.frames);
+        video.begin(&env).await;
+        let mut st = ConnState::default();
+        let (mut live_since, mut shown) = (None::<Instant>, None::<SessionStatus>);
         let end = loop {
             tokio::select! {
                 r = &mut input => break r.map_or_else(End::Failed, |()| End::Shutdown),
-                r = &mut media => break r.map_or_else(End::Failed, |()| End::Shutdown),
                 _ = &mut self.shutdown => {
                     let _ = tokio::time::timeout(SHUTDOWN_FLUSH, &mut input).await;
                     break End::Shutdown;
                 }
                 Some(()) = self.reconnect.recv() => break End::ReconnectNow,
-                Some(()) = self.frames.recv() => {
-                    live_since.get_or_insert_with(Instant::now);
-                }
-                Some(ev) = kvmd_rx.recv() => match ev {
-                    KvmdEvent::Hid(p) => {
-                        hid.apply(&p);
-                        emit(SessionEvent::Hid(hid.clone()));
-                    }
-                    KvmdEvent::Streamer(p) => {
-                        if let Some(online) = p.source_online {
-                            no_signal = !online;
-                        }
-                    }
-                    _ => {}
+                Some(cmd) = self.cmds.recv() => match cmd {
+                    Cmd::Keyframe => video.keyframe(),
+                    Cmd::SetStream(mode) => video.set_stream(mode, &env).await,
+                    Cmd::WebRtc(msg) => video.webrtc(msg),
+                    Cmd::WebRtcFailed(reason) => video.webrtc_failed(reason, &env).await,
                 },
+                () = frames.wait() => {
+                    if video.on_frame() {
+                        live_since.get_or_insert_with(Instant::now);
+                    }
+                }
+                () = sleep_until(video.deadline(st.no_signal)) => video.on_timer(st.no_signal, &env).await,
+                (kind, r) = video.done() => match leg_end(r) {
+                    Err(e) => break End::Failed(e),
+                    Ok(reason) => {
+                        if let Ok(r) = timeout(LEG_FAIL_GRACE, &mut input).await {
+                            break r.map_or_else(End::Failed, |()| End::Shutdown);
+                        }
+                        // The policy's next pick depends on what `/api/ws` said meanwhile (`features.h264`).
+                        while let Ok(ev) = kvmd_rx.try_recv() {
+                            st.apply(ev, video, emit);
+                        }
+                        video.fail(kind, reason, &env).await;
+                    }
+                },
+                Some(ev) = kvmd_rx.recv() => st.apply(ev, video, emit),
             }
-            let want = if no_signal {
+            let want = if st.no_signal {
                 Some(SessionStatus::NoSignal)
-            } else if live_since.is_some() {
+            } else if video.live() {
                 Some(SessionStatus::Live)
+            } else if matches!(shown, Some(SessionStatus::Live | SessionStatus::NoSignal)) {
+                Some(SessionStatus::Connecting)
             } else {
                 None
             };
@@ -298,6 +432,7 @@ impl Supervisor {
                 shown = Some(s);
             }
         };
+        video.stop().await;
         (end, live_since.map(|t| t.elapsed()))
     }
 }
