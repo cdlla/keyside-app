@@ -621,27 +621,41 @@ pub enum SavedKind {
     Macro,
 }
 
-/// Renames the saved entry at `index`; a blank name or a missing entry changes nothing.
-pub fn rename_saved(profile: &mut Profile, kind: SavedKind, index: usize, name: &str) {
+/// The name of the saved entry at `index`, if it is still named `expected`. A Manage… row names the entry it was
+/// built for, so a row left over from before an edit can't act on whatever entry has since moved to its index.
+fn saved_name_mut<'a>(
+    profile: &'a mut Profile,
+    kind: SavedKind,
+    index: usize,
+    expected: &str,
+) -> Option<&'a mut String> {
+    let name = match kind {
+        SavedKind::Shortcut => profile.shortcuts.get_mut(index).map(|s| &mut s.name),
+        SavedKind::Macro => profile.macros.get_mut(index).map(|m| &mut m.name),
+    }?;
+    (*name == expected).then_some(name)
+}
+
+/// Renames the saved entry at `index`, named `expected`, to `name`. A blank name, a missing entry or one with a
+/// different name changes nothing.
+pub fn rename_saved(profile: &mut Profile, kind: SavedKind, index: usize, expected: &str, name: &str) {
     let name = name.trim();
     if name.is_empty() {
         return;
     }
-    let slot = match kind {
-        SavedKind::Shortcut => profile.shortcuts.get_mut(index).map(|s| &mut s.name),
-        SavedKind::Macro => profile.macros.get_mut(index).map(|m| &mut m.name),
-    };
-    if let Some(slot) = slot {
+    if let Some(slot) = saved_name_mut(profile, kind, index, expected) {
         name.clone_into(slot);
     }
 }
 
-/// Deletes the saved entry at `index`, if there is one.
-pub fn delete_saved(profile: &mut Profile, kind: SavedKind, index: usize) {
+/// Deletes the saved entry at `index` if it is named `expected`.
+pub fn delete_saved(profile: &mut Profile, kind: SavedKind, index: usize, expected: &str) {
+    if saved_name_mut(profile, kind, index, expected).is_none() {
+        return;
+    }
     match kind {
-        SavedKind::Shortcut if index < profile.shortcuts.len() => drop(profile.shortcuts.remove(index)),
-        SavedKind::Macro if index < profile.macros.len() => drop(profile.macros.remove(index)),
-        _ => {}
+        SavedKind::Shortcut => drop(profile.shortcuts.remove(index)),
+        SavedKind::Macro => drop(profile.macros.remove(index)),
     }
 }
 
@@ -675,6 +689,10 @@ fn open_manage(viewer: &Rc<Viewer>) {
     let dialog =
         adw::Dialog::builder().title("Manage keys").content_width(420).content_height(480).child(&view).build();
     fill_manage(viewer, &lists);
+    // The lists' one strong owner, for as long as the dialog is open: the rows' handlers hold them weakly (the rows
+    // belong to the lists), so they are refilled after every edit and freed when the dialog closes.
+    let owner = RefCell::new(Some(lists));
+    dialog.connect_closed(move |_| drop(owner.take()));
     viewer.window().track_bar_dialog(&dialog);
     dialog.present(Some(viewer.window().window()));
 }
@@ -721,7 +739,7 @@ fn manage_row(
             // closed dialog's lists alive.
             glib::spawn_future_local(async move {
                 let Some(new) = ask_name(&v, "Rename", &current, "Rename").await else { return };
-                v.edit_profile(|p| rename_saved(p, kind, index, &new));
+                v.edit_profile(|p| rename_saved(p, kind, index, &current, &new));
                 v.rebuild_keys_menu();
                 if let Some(lists) = lists.upgrade() {
                     fill_manage(&v, &lists);
@@ -730,10 +748,10 @@ fn manage_row(
         });
     }
     {
-        let (weak, lists) = (Rc::downgrade(viewer), Rc::downgrade(lists));
+        let (weak, lists, name) = (Rc::downgrade(viewer), Rc::downgrade(lists), name.to_owned());
         delete.connect_clicked(move |_| {
             let Some(v) = weak.upgrade() else { return };
-            v.edit_profile(|p| delete_saved(p, kind, index));
+            v.edit_profile(|p| delete_saved(p, kind, index, &name));
             v.rebuild_keys_menu();
             if let Some(lists) = lists.upgrade() {
                 fill_manage(&v, &lists);
@@ -1360,11 +1378,11 @@ mod tests {
         let mut playback = Playback::default();
         playback.start(&b, b.schedule().unwrap());
         playback.next_event();
-        rename_saved(&mut p, SavedKind::Macro, 0, "other");
+        rename_saved(&mut p, SavedKind::Macro, 0, "a", "other");
         assert_eq!(playback.stop_if_removed(&p.macros), None, "another macro's rename keeps it playing");
-        delete_saved(&mut p, SavedKind::Macro, 0);
+        delete_saved(&mut p, SavedKind::Macro, 0, "other");
         assert_eq!(playback.stop_if_removed(&p.macros), None, "another macro's deletion keeps it playing");
-        delete_saved(&mut p, SavedKind::Macro, 0);
+        delete_saved(&mut p, SavedKind::Macro, 0, "b");
         assert_eq!(playback.stop_if_removed(&p.macros), Some(vec![key("KeyB", false)]));
         assert!(!playback.is_playing());
     }
@@ -1378,7 +1396,7 @@ mod tests {
         let mut playback = Playback::default();
         playback.start(&a, a.schedule().unwrap());
         playback.next_event();
-        rename_saved(&mut p, SavedKind::Macro, 0, "renamed");
+        rename_saved(&mut p, SavedKind::Macro, 0, "a", "renamed");
         // A different entry with the same steps doesn't count as the playing one.
         assert_eq!(playback.stop_if_removed(&p.macros), Some(vec![key("KeyA", false)]));
         assert!(!playback.is_playing());
@@ -1390,18 +1408,37 @@ mod tests {
         add_shortcut(&mut p, "One", &["KeyA"]);
         add_shortcut(&mut p, "Two", &["KeyB"]);
         p.macros = vec![saved("M", &[("KeyA", true)])];
-        rename_saved(&mut p, SavedKind::Shortcut, 1, "  Second ");
-        rename_saved(&mut p, SavedKind::Shortcut, 0, "   ");
-        rename_saved(&mut p, SavedKind::Macro, 0, "Mac");
-        rename_saved(&mut p, SavedKind::Macro, 5, "nope");
+        rename_saved(&mut p, SavedKind::Shortcut, 1, "Two", "  Second ");
+        rename_saved(&mut p, SavedKind::Shortcut, 0, "One", "   ");
+        rename_saved(&mut p, SavedKind::Macro, 0, "M", "Mac");
+        rename_saved(&mut p, SavedKind::Macro, 5, "M", "nope");
         assert_eq!(p.shortcuts.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["One", "Second"]);
         assert_eq!(p.macros[0].name, "Mac");
-        delete_saved(&mut p, SavedKind::Shortcut, 0);
-        delete_saved(&mut p, SavedKind::Macro, 3);
+        delete_saved(&mut p, SavedKind::Shortcut, 0, "One");
+        delete_saved(&mut p, SavedKind::Macro, 3, "Mac");
         assert_eq!(p.shortcuts.len(), 1);
         assert_eq!(p.shortcuts[0].name, "Second");
         assert_eq!(p.macros.len(), 1);
-        delete_saved(&mut p, SavedKind::Macro, 0);
+        delete_saved(&mut p, SavedKind::Macro, 0, "Mac");
         assert!(p.macros.is_empty());
+    }
+
+    #[test]
+    fn a_stale_row_never_acts_on_another_entry() {
+        let mut p = profile();
+        add_shortcut(&mut p, "One", &["KeyA"]);
+        add_shortcut(&mut p, "Two", &["KeyB"]);
+        add_shortcut(&mut p, "Three", &["KeyC"]);
+        // The rows were built for One (0), Two (1) and Three (2); One is deleted, and Three moves to index 1.
+        delete_saved(&mut p, SavedKind::Shortcut, 0, "One");
+        // Rows still holding the old indices: Two's row (index 1) now points at Three, Three's (2) at nothing.
+        delete_saved(&mut p, SavedKind::Shortcut, 1, "Two");
+        rename_saved(&mut p, SavedKind::Shortcut, 1, "Two", "x");
+        delete_saved(&mut p, SavedKind::Shortcut, 2, "Three");
+        rename_saved(&mut p, SavedKind::Shortcut, 2, "Three", "x");
+        assert_eq!(p.shortcuts.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Two", "Three"]);
+        // A refilled row (Three, now index 1) acts as expected.
+        delete_saved(&mut p, SavedKind::Shortcut, 1, "Three");
+        assert_eq!(p.shortcuts.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Two"]);
     }
 }
