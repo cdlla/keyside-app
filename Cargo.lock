@@ -830,8 +830,11 @@ dependencies = [
  "futures-util",
  "rcgen",
  "rustls",
+ "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.30.0",
 ]
 
 [[package]]

@@ -22,6 +22,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use sha2::{Digest, Sha256};
 
 use crate::annexb::{AccessUnit, split_access_units};
+use crate::janus::{self, JanusOptions, JanusState};
 
 /// Credentials the fake accepts. The login password is `password` followed by `totp` (if any).
 #[derive(Clone, Debug)]
@@ -55,6 +56,12 @@ pub struct FakeOptions {
     pub ws_delay: std::time::Duration,
     /// Whether `/streamer/stream` parts carry `Content-Length`. Default true.
     pub mjpeg_content_length: bool,
+    /// Whether `/api/ws` `streamer` events report `features.h264`. Default true.
+    pub features_h264: bool,
+    /// Fake Janus switches.
+    pub janus: JanusOptions,
+    /// SDP the fake Janus offers. `None`: a built-in canned offer.
+    pub offer_sdp: Option<String>,
 }
 
 impl Default for FakeOptions {
@@ -71,6 +78,9 @@ impl Default for FakeOptions {
             source_online: true,
             ws_delay: std::time::Duration::ZERO,
             mjpeg_content_length: true,
+            features_h264: true,
+            janus: JanusOptions::default(),
+            offer_sdp: None,
         }
     }
 }
@@ -97,6 +107,8 @@ struct Shared {
     mjpeg_content_length: bool,
     mjpeg_clients: AtomicUsize,
     state_tx: tokio::sync::broadcast::Sender<String>,
+    features_h264: bool,
+    janus: JanusState,
 }
 
 impl Shared {
@@ -109,8 +121,9 @@ impl Shared {
 
     fn streamer_event(&self) -> String {
         format!(
-            r#"{{"event_type":"streamer","event":{{"streamer":{{"source":{{"online":{}}}}}}}}}"#,
-            self.source_online.load(Ordering::SeqCst)
+            r#"{{"event_type":"streamer","event":{{"streamer":{{"source":{{"online":{}}}}},"features":{{"h264":{}}}}}}}"#,
+            self.source_online.load(Ordering::SeqCst),
+            self.features_h264
         )
     }
 
@@ -316,6 +329,21 @@ async fn ws_media(State(sh): State<Arc<Shared>>, headers: HeaderMap, ws: WebSock
     })
 }
 
+async fn ws_janus(State(sh): State<Arc<Shared>>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
+    if sh.auth.is_some() && !sh.cookie_valid(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let offers_janus = headers
+        .get_all(header::SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| v.split(',').any(|p| p.trim() == "janus-protocol"));
+    if !offers_janus {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    ws.protocols(["janus-protocol"]).on_upgrade(move |socket| async move { janus::serve(socket, &sh.janus).await })
+}
+
 /// `testdata/mjpeg/*.jpg`, sorted by name.
 fn load_jpegs() -> anyhow::Result<Vec<Vec<u8>>> {
     let mut paths: Vec<PathBuf> = std::fs::read_dir(crate::testdata("mjpeg"))?
@@ -433,6 +461,8 @@ impl FakeKvmd {
             mjpeg_content_length: opts.mjpeg_content_length,
             mjpeg_clients: AtomicUsize::new(0),
             state_tx: tokio::sync::broadcast::channel(16).0,
+            features_h264: opts.features_h264,
+            janus: JanusState { opts: opts.janus.clone(), offer_sdp: opts.offer_sdp.clone(), ..Default::default() },
         });
         let app = Router::new()
             .route("/api/auth/check", get(check))
@@ -440,6 +470,7 @@ impl FakeKvmd {
             .route("/api/ws", get(ws_events))
             .route("/api/media/ws", get(ws_media))
             .route("/streamer/stream", get(mjpeg_stream))
+            .route("/janus/ws", get(ws_janus))
             .with_state(shared.clone());
         let handle = Handle::new();
         let listen = opts.listen.unwrap_or_else(|| ([127, 0, 0, 1], 0).into());
@@ -483,6 +514,21 @@ impl FakeKvmd {
     /// Number of keyframe requests (`[1]`) received on `/api/media/ws`.
     pub fn keyframe_requests(&self) -> usize {
         self.shared.keyframe_requests.load(Ordering::SeqCst)
+    }
+
+    /// Every JSON frame the client sent on `/janus/ws`, in order.
+    pub fn janus_requests(&self) -> Vec<serde_json::Value> {
+        self.shared.janus.requests.lock().unwrap().clone()
+    }
+
+    /// Number of `/janus/ws` sockets currently open.
+    pub fn janus_sessions(&self) -> usize {
+        self.shared.janus.sessions.load(Ordering::SeqCst)
+    }
+
+    /// Number of `key_required` plugin requests received on `/janus/ws`.
+    pub fn janus_key_requests(&self) -> usize {
+        self.shared.janus.key_requests.load(Ordering::SeqCst)
     }
 
     /// When false, binary pings on both websockets go unanswered.

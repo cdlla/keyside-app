@@ -1,6 +1,7 @@
 //! Fake PiKVM kvmd server used as an independent cross-check in tests.
 
 pub mod annexb;
+pub mod janus;
 
 use std::path::PathBuf;
 
@@ -11,6 +12,7 @@ pub fn testdata(name: &str) -> PathBuf {
 
 pub mod server;
 
+pub use janus::JanusOptions;
 pub use server::{FakeAuth, FakeKvmd, FakeOptions};
 
 /// Human-readable description of a binary `/api/ws` input message. Decodes the bytes
