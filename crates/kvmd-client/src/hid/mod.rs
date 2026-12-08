@@ -2,6 +2,7 @@
 
 pub mod coalesce;
 pub mod event;
+pub mod keyboard;
 pub mod keys;
 pub mod pointer;
 pub mod tracker;

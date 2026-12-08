@@ -57,6 +57,14 @@ impl PressedTracker {
         self.buttons.drain(..).rev().map(|button| InputEvent::Button { button, pressed: false }).collect()
     }
 
+    /// Releases held keys that are not modifiers, in reverse press order. Modifiers stay held.
+    pub fn release_non_modifier_keys(&mut self) -> Vec<InputEvent> {
+        let (modifiers, others): (Vec<&'static str>, Vec<&'static str>) =
+            self.keys.drain(..).partition(|code| is_modifier(code));
+        self.keys = modifiers;
+        others.into_iter().rev().map(|code| InputEvent::Key { code, pressed: false }).collect()
+    }
+
     /// Releases everything still held: keys in reverse press order, then buttons in reverse press order.
     pub fn release_all(&mut self) -> Vec<InputEvent> {
         let mut out: Vec<InputEvent> =
@@ -64,6 +72,13 @@ impl PressedTracker {
         out.extend(self.buttons.drain(..).rev().map(|button| InputEvent::Button { button, pressed: false }));
         out
     }
+}
+
+fn is_modifier(code: &str) -> bool {
+    matches!(
+        code,
+        "ShiftLeft" | "ShiftRight" | "ControlLeft" | "ControlRight" | "AltLeft" | "AltRight" | "MetaLeft" | "MetaRight"
+    )
 }
 
 #[cfg(test)]
@@ -119,5 +134,24 @@ mod tests {
             ]
         );
         assert_eq!(t.release_all(), vec![]);
+    }
+    #[test]
+    fn release_non_modifier_keys_keeps_modifiers() {
+        let mut t = PressedTracker::new();
+        t.key("ShiftLeft", true);
+        t.key("KeyA", true);
+        t.key("ControlRight", true);
+        t.key("KeyB", true);
+        assert_eq!(
+            t.release_non_modifier_keys(),
+            vec![InputEvent::Key { code: "KeyB", pressed: false }, InputEvent::Key { code: "KeyA", pressed: false },]
+        );
+        assert_eq!(
+            t.release_all(),
+            vec![
+                InputEvent::Key { code: "ControlRight", pressed: false },
+                InputEvent::Key { code: "ShiftLeft", pressed: false },
+            ]
+        );
     }
 }
