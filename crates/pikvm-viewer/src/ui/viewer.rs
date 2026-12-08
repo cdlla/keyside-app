@@ -219,6 +219,7 @@ impl Viewer {
             glib::Propagation::Proceed
         });
 
+        crate::ui::keys::install(&viewer);
         crate::ui::input::attach(&viewer, &viewer.win);
         viewer.win.window().present();
         viewer
@@ -344,9 +345,7 @@ impl Viewer {
         };
         let Some(pipeline) = &self.pipeline else { return };
         // Release whatever is still held on the old connection before it goes away, then forget it.
-        for ev in self.tracker.borrow_mut().release_all() {
-            self.send(ev);
-        }
+        self.release_held();
         self.stop_session();
         *self.hid.borrow_mut() = None;
         self.tracker.borrow_mut().clear();
@@ -393,6 +392,20 @@ impl Viewer {
         }
     }
 
+    /// Releases every key and button held on the remote machine.
+    pub fn release_held(&self) {
+        let events = self.tracker.borrow_mut().release_all();
+        for ev in events {
+            self.send(ev);
+        }
+    }
+
+    /// Rebuilds the bar's Keys menu from the profile; call after any edit to its shortcuts or macros.
+    pub fn rebuild_keys_menu(&self) {
+        let menu = crate::ui::keys::keys_menu(&self.profile.borrow());
+        self.win.bar().set_keys_menu(menu.upcast_ref());
+    }
+
     pub fn reconnect(&self) {
         if let Some(s) = self.session.borrow().as_ref() {
             s.reconnect_now();
@@ -403,9 +416,7 @@ impl Viewer {
     /// held on the remote machine is released, since the presses and releases that follow go to the bar.
     pub fn set_bar_use(&self, u: BarUse) {
         if BarUse::entering_use(self.bar_use.replace(u), u) {
-            for ev in self.tracker.borrow_mut().release_all() {
-                self.send(ev);
-            }
+            self.release_held();
         }
     }
 
@@ -423,9 +434,7 @@ impl Viewer {
 
     fn shutdown(&self) {
         // Release held keys on the live session first; its shutdown flushes queued input before closing.
-        for ev in self.tracker.borrow_mut().release_all() {
-            self.send(ev);
-        }
+        self.release_held();
         self.stop_session();
         if let Some(p) = &self.pipeline {
             p.stop();
