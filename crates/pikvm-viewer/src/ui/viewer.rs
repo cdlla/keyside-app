@@ -149,6 +149,14 @@ impl Viewer {
                 v.edit_profile(|p| p.bar_pinned = on);
             }
         });
+        viewer.win.set_bar_position(viewer.profile.borrow().bar_position);
+        let weak = Rc::downgrade(&viewer);
+        viewer.win.on_bar_position_chosen(move |pos| {
+            if let Some(v) = weak.upgrade() {
+                v.edit_profile(|p| p.bar_position = pos);
+                v.win.set_bar_position(pos);
+            }
+        });
         let weak = Rc::downgrade(&viewer);
         viewer.win.on_use_auto(move || {
             if let Some(v) = weak.upgrade() {

@@ -2,12 +2,62 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 use anyhow::{Context, Result, ensure};
 use kvmd_client::hid::combo::{SavedMacro, SavedShortcut};
 use kvmd_client::stream::StreamMode;
 use kvmd_client::tls::{Endpoint, Fingerprint};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+/// Which side of the window the command bar sits on.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum BarPosition {
+    #[default]
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl BarPosition {
+    pub const ALL: [BarPosition; 4] = [BarPosition::Top, BarPosition::Bottom, BarPosition::Left, BarPosition::Right];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    /// Left and right bars stack their items top to bottom.
+    pub fn is_vertical(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+}
+
+impl FromStr for BarPosition {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "top" => Ok(Self::Top),
+            "bottom" => Ok(Self::Bottom),
+            "left" => Ok(Self::Left),
+            "right" => Ok(Self::Right),
+            other => Err(format!("unknown bar position {other:?}")),
+        }
+    }
+}
+
+/// An unknown position loads as the default (top) instead of failing the whole file.
+fn lenient_bar_position<'de, D: Deserializer<'de>>(d: D) -> Result<BarPosition, D::Error> {
+    let s = String::deserialize(d)?;
+    Ok(s.parse().unwrap_or_default())
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Profile {
@@ -29,6 +79,9 @@ pub struct Profile {
     /// Keep the command bar visible instead of auto-hiding it.
     #[serde(default)]
     pub bar_pinned: bool,
+    /// Which side of the window the command bar sits on.
+    #[serde(default, deserialize_with = "lenient_bar_position")]
+    pub bar_position: BarPosition,
     /// User-saved key combinations.
     #[serde(default, rename = "shortcut")]
     pub shortcuts: Vec<SavedShortcut>,
@@ -147,9 +200,31 @@ mod tests {
             swap_cmd_ctrl: false,
             stream: StreamMode::Auto,
             bar_pinned: false,
+            bar_position: BarPosition::Top,
             shortcuts: vec![],
             macros: vec![],
         }
+    }
+
+    #[test]
+    fn bar_position_round_trips_and_defaults() {
+        let base = "[[profile]]\nname = \"a\"\nhost = \"h\"\nuser = \"u\"\n";
+        let f: ProfilesFile = toml::from_str(base).unwrap();
+        assert_eq!(f.profiles[0].bar_position, BarPosition::Top);
+        let f: ProfilesFile = toml::from_str(&format!("{base}bar_position = \"left\"\n")).unwrap();
+        assert_eq!(f.profiles[0].bar_position, BarPosition::Left);
+        let f: ProfilesFile = toml::from_str(&format!("{base}bar_position = \"diagonal\"\n")).unwrap();
+        assert_eq!(f.profiles[0].bar_position, BarPosition::Top);
+        let mut q = p("a");
+        q.bar_position = BarPosition::Right;
+        let s = toml::to_string(&ProfilesFile { profiles: vec![q] }).unwrap();
+        assert!(s.contains("bar_position = \"right\""), "{s}");
+        let back: ProfilesFile = toml::from_str(&s).unwrap();
+        assert_eq!(back.profiles[0].bar_position, BarPosition::Right);
+        assert!(BarPosition::Left.is_vertical() && BarPosition::Right.is_vertical());
+        assert!(!BarPosition::Top.is_vertical() && !BarPosition::Bottom.is_vertical());
+        assert_eq!("bottom".parse::<BarPosition>(), Ok(BarPosition::Bottom));
+        assert_eq!(BarPosition::Bottom.as_str(), "bottom");
     }
 
     #[test]

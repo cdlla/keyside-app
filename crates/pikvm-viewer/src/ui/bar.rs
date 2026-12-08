@@ -9,6 +9,7 @@ use std::rc::Rc;
 use gtk::gio;
 use gtk::prelude::*;
 
+use crate::profiles::BarPosition;
 use crate::ui::status::DotState;
 
 /// Colours from kvmd's web UI (`web/share/css/vars.css`, the `--cs-navbar-*` values used by `navbar.css`).
@@ -25,23 +26,35 @@ pub const CSS: &str = "\
 @define-color pikvm_dot_live #009b48;
 @define-color pikvm_dot_starting #e5a50a;
 @define-color pikvm_dot_failed #a80000;
-.pikvm-bar { background-color: @pikvm_navbar_bg; color: @pikvm_navbar_fg; min-height: 36px; }
-.pikvm-bar.floating { border-radius: 0 0 8px 8px; margin: 0 8px 8px 8px; box-shadow: 0 2px 4px 0 rgba(0, 0, 0, 0.4); }
+.pikvm-bar { background-color: @pikvm_navbar_bg; color: @pikvm_navbar_fg; min-height: 36px; min-width: 36px; }
+/* Floating (full screen): rounded on the side facing the picture, with room for the shadow. */
+.pikvm-bar.floating { box-shadow: 0 2px 4px 0 rgba(0, 0, 0, 0.4); }
+.pikvm-bar.floating.top { border-radius: 0 0 8px 8px; margin: 0 8px 8px 8px; }
+.pikvm-bar.floating.bottom { border-radius: 8px 8px 0 0; margin: 8px 8px 0 8px; }
+.pikvm-bar.floating.left { border-radius: 0 8px 8px 0; margin: 8px 8px 8px 0; }
+.pikvm-bar.floating.right { border-radius: 8px 0 0 8px; margin: 8px 0 8px 8px; }
 /* Only the bar's own widgets: the menu buttons' popovers are descendants and keep the default theme. */
 .pikvm-bar .bar-name, .pikvm-bar .bar-text, .pikvm-bar menubutton.bar-item > button label { color: @pikvm_navbar_fg; }
+.pikvm-bar spinner.bar-spinner { color: @pikvm_navbar_fg; margin: 8px 0; }
 .pikvm-bar .bar-text { padding: 0 8px; }
 .pikvm-bar .bar-name { font-weight: bold; padding: 0 8px 0 12px; }
-.pikvm-bar separator.bar-sep { background-color: @pikvm_navbar_border; min-width: 1px; margin: 0; }
+.pikvm-bar separator.bar-sep { background-color: @pikvm_navbar_border; min-width: 1px; min-height: 1px; margin: 0; }
 .pikvm-bar button.bar-item, .pikvm-bar menubutton.bar-item > button {
   color: @pikvm_navbar_fg; background: none; box-shadow: none; border-radius: 0; min-height: 36px; padding: 0 12px;
 }
+.pikvm-bar.left button.bar-item, .pikvm-bar.left menubutton.bar-item > button,
+.pikvm-bar.right button.bar-item, .pikvm-bar.right menubutton.bar-item > button { min-width: 36px; padding: 0; }
 .pikvm-bar button.bar-item:hover, .pikvm-bar menubutton.bar-item > button:hover { background-color: @pikvm_navbar_hovered_bg; }
 .pikvm-bar button.bar-item:checked, .pikvm-bar menubutton.bar-item > button:checked {
   background-color: @pikvm_navbar_pressed_bg; box-shadow: inset 0 3px @pikvm_accent;
 }
 .pikvm-bar button.bar-item:disabled, .pikvm-bar menubutton.bar-item > button:disabled { color: alpha(@pikvm_navbar_fg, 0.4); }
-.pikvm-bar.floating button.bar-end { border-radius: 0 0 8px 0; }
+/* The last item sits in the floating bar's rounded corner. */
+.pikvm-bar.floating.top button.bar-end, .pikvm-bar.floating.left button.bar-end { border-radius: 0 0 8px 0; }
+.pikvm-bar.floating.bottom button.bar-end { border-radius: 0 8px 0 0; }
+.pikvm-bar.floating.right button.bar-end { border-radius: 0 0 0 8px; }
 .pikvm-bar .dot { min-width: 8px; min-height: 8px; border-radius: 4px; margin-left: 4px; }
+.pikvm-bar.left .dot, .pikvm-bar.right .dot { margin: 10px 0; }
 .pikvm-bar .dot.live { background-color: @pikvm_dot_live; }
 .pikvm-bar .dot.starting { background-color: @pikvm_dot_starting; }
 .pikvm-bar .dot.failed { background-color: @pikvm_dot_failed; }
@@ -58,15 +71,26 @@ fn emit(callbacks: &BoolCallbacks, value: bool) {
 pub struct CommandBar {
     revealer: gtk::Revealer,
     bar: gtk::CenterBox,
+    /// The start, centre and end groups, which follow the bar's orientation.
+    groups: [gtk::Box; 3],
+    separators: [gtk::Separator; 2],
     pin: gtk::ToggleButton,
+    name: gtk::Label,
     dot: gtk::Box,
     status_label: gtk::Label,
+    system: gtk::MenuButton,
     keys: gtk::MenuButton,
     text: gtk::MenuButton,
     activity_label: gtk::Label,
+    activity_spinner: gtk::Spinner,
     stop_button: gtk::Button,
     fullscreen: gtk::Button,
-    motion: gtk::EventControllerMotion,
+    profile_name: String,
+    position: Cell<BarPosition>,
+    stream_text: RefCell<String>,
+    dot_state: Cell<DotState>,
+    activity: RefCell<Option<String>>,
+    stoppable: Cell<bool>,
     /// Set while `set_pinned` changes the toggle, so the change isn't reported as the user's.
     pin_updating: Rc<Cell<bool>>,
     pin_toggled: BoolCallbacks,
@@ -80,12 +104,17 @@ fn item_button(icons: &[&str], fallback: &str, tooltip: &str) -> gtk::Button {
     button
 }
 
-/// Shows the first of `icons` the icon theme has, or `fallback` text: without the Adwaita icon theme (e.g. a
-/// Homebrew GTK on macOS) only GTK's built-in icons exist.
+/// The first of `icons` the display's icon theme has. Without the Adwaita icon theme (e.g. a Homebrew GTK on
+/// macOS) only GTK's built-in icons exist.
+fn themed_icon<'a>(widget: &impl IsA<gtk::Widget>, icons: &[&'a str]) -> Option<&'a str> {
+    let theme = gtk::IconTheme::for_display(&widget.as_ref().display());
+    icons.iter().copied().find(|name| theme.has_icon(name))
+}
+
+/// Shows the first of `icons` the icon theme has, or `fallback` text.
 fn set_icon(button: &impl IsA<gtk::Button>, icons: &[&str], fallback: &str) {
     let button = button.as_ref();
-    let theme = gtk::IconTheme::for_display(&button.display());
-    match icons.iter().find(|name| theme.has_icon(name)) {
+    match themed_icon(button, icons) {
         Some(name) => button.set_icon_name(name),
         None => button.set_label(fallback),
     }
@@ -94,6 +123,21 @@ fn set_icon(button: &impl IsA<gtk::Button>, icons: &[&str], fallback: &str) {
 const FULLSCREEN_ICONS: &[&str] = &["view-fullscreen-symbolic", "window-maximize-symbolic"];
 // Without a restore icon, the full-screen icon (its tooltip still says "Leave full screen").
 const RESTORE_ICONS: &[&str] = &["view-restore-symbolic", "view-fullscreen-symbolic"];
+const SYSTEM_ICONS: &[&str] = &["emblem-system-symbolic", "preferences-system-symbolic"];
+const KEYS_ICONS: &[&str] = &["input-keyboard-symbolic"];
+const TEXT_ICONS: &[&str] = &["insert-text-symbolic", "format-text-plaintext-symbolic"];
+const STOP_ICONS: &[&str] = &["media-playback-stop-symbolic", "process-stop-symbolic"];
+
+/// How a menu button looks on a horizontal bar (its word) and on a vertical one (an icon, or a glyph).
+struct MenuLook {
+    label: &'static str,
+    icons: &'static [&'static str],
+    glyph: &'static str,
+}
+
+const SYSTEM_LOOK: MenuLook = MenuLook { label: "System", icons: SYSTEM_ICONS, glyph: "⚙" };
+const KEYS_LOOK: MenuLook = MenuLook { label: "Keys", icons: KEYS_ICONS, glyph: "⌨" };
+const TEXT_LOOK: MenuLook = MenuLook { label: "Text", icons: TEXT_ICONS, glyph: "T" };
 
 fn menu_button(label: &str, menu: &gio::MenuModel) -> gtk::MenuButton {
     let button = gtk::MenuButton::builder()
@@ -106,8 +150,40 @@ fn menu_button(label: &str, menu: &gio::MenuModel) -> gtk::MenuButton {
     button
 }
 
+fn apply_menu_look(button: &gtk::MenuButton, look: &MenuLook, vertical: bool) {
+    if vertical {
+        match themed_icon(button, look.icons) {
+            Some(name) => button.set_icon_name(name),
+            // A custom child, because a menu button's own label always comes with an arrow.
+            None => button.set_child(Some(&gtk::Label::new(Some(look.glyph)))),
+        }
+        button.set_always_show_arrow(false);
+        button.set_tooltip_text(Some(look.label));
+    } else {
+        button.set_label(look.label);
+        button.set_always_show_arrow(true);
+        button.set_tooltip_text(None);
+    }
+}
+
 fn separator() -> gtk::Separator {
     gtk::Separator::builder().orientation(gtk::Orientation::Vertical).css_classes(["bar-sep"]).build()
+}
+
+fn dot_class(dot: DotState) -> &'static str {
+    match dot {
+        DotState::Live => "live",
+        DotState::Starting => "starting",
+        DotState::Failed => "failed",
+    }
+}
+
+fn dot_description(dot: DotState) -> &'static str {
+    match dot {
+        DotState::Live => "Stream live",
+        DotState::Starting => "Stream starting",
+        DotState::Failed => "Stream failed",
+    }
 }
 
 impl CommandBar {
@@ -119,26 +195,33 @@ impl CommandBar {
             .build();
         set_icon(&pin, &["view-pin-symbolic"], "📌");
         let name = gtk::Label::builder().label(profile_name).css_classes(["bar-name"]).build();
-        let dot = gtk::Box::builder().valign(gtk::Align::Center).css_classes(["dot", "starting"]).build();
+        let dot = gtk::Box::builder()
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Center)
+            .css_classes(["dot", "starting"])
+            .build();
         let status_label = gtk::Label::builder().css_classes(["bar-text"]).visible(false).build();
+        let separators = [separator(), separator()];
         let start = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         start.append(&pin);
         start.append(&name);
         start.append(&dot);
         start.append(&status_label);
-        start.append(&separator());
+        start.append(&separators[0]);
 
         let empty: gio::MenuModel = gio::Menu::new().upcast();
         let system = menu_button("System", system_menu.upcast_ref());
         let keys = menu_button("Keys", &empty);
         let text = menu_button("Text", &empty);
         let activity_label = gtk::Label::builder().css_classes(["bar-text"]).visible(false).build();
+        let activity_spinner = gtk::Spinner::builder().css_classes(["bar-spinner"]).visible(false).build();
         let stop_button = gtk::Button::builder().label("Stop").css_classes(["bar-item"]).visible(false).build();
         let center = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         center.append(&system);
         center.append(&keys);
         center.append(&text);
         center.append(&activity_label);
+        center.append(&activity_spinner);
         center.append(&stop_button);
 
         let fullscreen = item_button(FULLSCREEN_ICONS, "⤢", "Full screen");
@@ -151,7 +234,7 @@ impl CommandBar {
             }
         });
         let end = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        end.append(&separator());
+        end.append(&separators[1]);
         end.append(&fullscreen);
         end.append(&disconnect);
 
@@ -160,24 +243,30 @@ impl CommandBar {
         bar.set_center_widget(Some(&center));
         bar.set_end_widget(Some(&end));
 
-        let revealer = gtk::Revealer::builder()
-            .transition_type(gtk::RevealerTransitionType::SlideDown)
-            .reveal_child(true)
-            .child(&bar)
-            .build();
+        let revealer = gtk::Revealer::builder().reveal_child(true).child(&bar).build();
 
         let this = Rc::new(CommandBar {
             revealer,
             bar,
+            groups: [start, center, end],
+            separators,
             pin,
+            name,
             dot,
             status_label,
+            system,
             keys,
             text,
             activity_label,
+            activity_spinner,
             stop_button,
             fullscreen,
-            motion: gtk::EventControllerMotion::new(),
+            profile_name: profile_name.to_owned(),
+            position: Cell::new(BarPosition::Top),
+            stream_text: RefCell::default(),
+            dot_state: Cell::new(DotState::Starting),
+            activity: RefCell::default(),
+            stoppable: Cell::new(false),
             pin_updating: Rc::new(Cell::new(false)),
             pin_toggled: Rc::default(),
             menu_open: Rc::default(),
@@ -193,21 +282,21 @@ impl CommandBar {
             });
         }
 
-        // Reports true when the first of the bar's popovers opens and false when the last one closes.
-        let open = Rc::new(Cell::new(0u32));
-        for button in [&system, &this.keys, &this.text] {
-            let (open, callbacks) = (open.clone(), this.menu_open.clone());
-            button.connect_active_notify(move |b| {
-                let before = open.get();
-                let after = if b.is_active() { before + 1 } else { before.saturating_sub(1) };
-                open.set(after);
-                if (before == 0) != (after == 0) {
-                    emit(&callbacks, after > 0);
+        // Reports true when the first of the bar's popovers opens and false when the last one closes. It looks at
+        // all three buttons each time rather than counting, so a popover closed by a reparent can't leave it stuck.
+        let any_open = Rc::new(Cell::new(false));
+        let buttons = [this.system.downgrade(), this.keys.downgrade(), this.text.downgrade()];
+        for button in [&this.system, &this.keys, &this.text] {
+            let (any_open, callbacks, buttons) = (any_open.clone(), this.menu_open.clone(), buttons.clone());
+            button.connect_active_notify(move |_| {
+                let now = buttons.iter().any(|b| b.upgrade().is_some_and(|b| b.is_active()));
+                if any_open.replace(now) != now {
+                    emit(&callbacks, now);
                 }
             });
         }
 
-        let motion = this.motion.clone();
+        let motion = gtk::EventControllerMotion::new();
         {
             let callbacks = this.pointer_on_bar.clone();
             motion.connect_enter(move |_, _, _| emit(&callbacks, true));
@@ -218,30 +307,80 @@ impl CommandBar {
         }
         this.bar.add_controller(motion);
 
+        this.set_position(BarPosition::Top);
         this
     }
 
-    /// The bar wrapped in a slide-down revealer.
+    /// The bar wrapped in a revealer that slides in from the bar's edge.
     pub fn widget(&self) -> &gtk::Revealer {
         &self.revealer
     }
 
+    /// Lays the bar out for `pos`: a row of words for top and bottom, a column of icons for left and right, with
+    /// menus opening towards the picture and the revealer sliding in from that edge.
+    pub fn set_position(&self, pos: BarPosition) {
+        self.position.set(pos);
+        let vertical = pos.is_vertical();
+        let orientation = if vertical { gtk::Orientation::Vertical } else { gtk::Orientation::Horizontal };
+        self.bar.set_orientation(orientation);
+        for group in &self.groups {
+            group.set_orientation(orientation);
+        }
+        let across = if vertical { gtk::Orientation::Horizontal } else { gtk::Orientation::Vertical };
+        for sep in &self.separators {
+            sep.set_orientation(across);
+        }
+        for side in BarPosition::ALL {
+            self.bar.remove_css_class(side.as_str());
+        }
+        self.bar.add_css_class(pos.as_str());
+
+        let (direction, transition) = match pos {
+            BarPosition::Top => (gtk::ArrowType::Down, gtk::RevealerTransitionType::SlideDown),
+            BarPosition::Bottom => (gtk::ArrowType::Up, gtk::RevealerTransitionType::SlideUp),
+            BarPosition::Left => (gtk::ArrowType::Right, gtk::RevealerTransitionType::SlideRight),
+            BarPosition::Right => (gtk::ArrowType::Left, gtk::RevealerTransitionType::SlideLeft),
+        };
+        self.revealer.set_transition_type(transition);
+        for (button, look) in [(&self.system, &SYSTEM_LOOK), (&self.keys, &KEYS_LOOK), (&self.text, &TEXT_LOOK)] {
+            // `direction` first: it resets the arrow, which `apply_menu_look` may then replace with an icon.
+            button.set_direction(direction);
+            apply_menu_look(button, look, vertical);
+        }
+        if vertical {
+            set_icon(&self.stop_button, STOP_ICONS, "■");
+            self.stop_button.set_tooltip_text(Some("Stop"));
+        } else {
+            self.stop_button.set_label("Stop");
+            self.stop_button.set_tooltip_text(None);
+        }
+        self.name.set_visible(!vertical);
+        self.refresh_status();
+        self.refresh_activity();
+    }
+
     /// The stream text next to the profile name (empty hides it) and the dot's colour.
     pub fn set_stream_status(&self, text: &str, dot: DotState) {
-        self.status_label.set_label(text);
-        self.status_label.set_visible(!text.is_empty());
-        let class = match dot {
-            DotState::Live => "live",
-            DotState::Starting => "starting",
-            DotState::Failed => "failed",
+        self.stream_text.replace(text.to_owned());
+        self.dot_state.set(dot);
+        self.refresh_status();
+    }
+
+    fn refresh_status(&self) {
+        let vertical = self.position.get().is_vertical();
+        let text = self.stream_text.borrow();
+        let dot = self.dot_state.get();
+        self.status_label.set_label(&text);
+        self.status_label.set_visible(!vertical && !text.is_empty());
+        self.dot.set_css_classes(&["dot", dot_class(dot)]);
+        let tooltip = if vertical {
+            // The vertical bar has no labels: the dot names the profile and the stream.
+            let detail = if text.is_empty() { dot_description(dot) } else { text.as_str() };
+            format!("{} — {detail}", self.profile_name)
+        } else {
+            dot_description(dot).to_owned()
         };
-        self.dot.set_css_classes(&["dot", class]);
-        let tooltip = match dot {
-            DotState::Live => "Stream live",
-            DotState::Starting => "Stream starting",
-            DotState::Failed => "Stream failed",
-        };
-        self.dot.set_tooltip_text(Some(tooltip));
+        self.dot.set_tooltip_text(Some(&tooltip));
     }
 
     pub fn set_keys_menu(&self, menu: &gio::MenuModel) {
@@ -271,11 +410,24 @@ impl CommandBar {
         self.pin_toggled.borrow_mut().push(Box::new(f));
     }
 
-    /// Shows `text` (e.g. "Typing…") with an optional Stop button, or hides both for `None`.
+    /// Shows `text` (e.g. "Typing…") with an optional Stop button, or hides both for `None`. A vertical bar shows
+    /// a spinner with `text` as its tooltip instead of the words.
     pub fn set_activity(&self, text: Option<&str>, stoppable: bool) {
+        self.activity.replace(text.map(str::to_owned));
+        self.stoppable.set(stoppable);
+        self.refresh_activity();
+    }
+
+    fn refresh_activity(&self) {
+        let vertical = self.position.get().is_vertical();
+        let activity = self.activity.borrow();
+        let text = activity.as_deref();
         self.activity_label.set_label(text.unwrap_or_default());
-        self.activity_label.set_visible(text.is_some());
-        self.stop_button.set_visible(text.is_some() && stoppable);
+        self.activity_label.set_visible(text.is_some() && !vertical);
+        self.activity_spinner.set_tooltip_text(text);
+        self.activity_spinner.set_visible(text.is_some() && vertical);
+        self.activity_spinner.set_spinning(text.is_some() && vertical);
+        self.stop_button.set_visible(text.is_some() && self.stoppable.get());
     }
 
     /// Calls `f` when the activity's Stop button is pressed.
@@ -293,12 +445,25 @@ impl CommandBar {
         self.pointer_on_bar.borrow_mut().push(Box::new(f));
     }
 
-    /// Whether the pointer is over the bar now, as GTK's crossing tracking sees it.
+    /// Whether the pointer is over the bar now, from its actual position rather than GTK's crossing tracking:
+    /// after a reparent, or a popover closing under the pointer, the bar's motion controller can still report the
+    /// pointer as inside, with no leave to follow. Only meaningful once the bar has been laid out where it is.
     pub fn contains_pointer(&self) -> bool {
-        self.motion.contains_pointer()
+        let bar = &self.bar;
+        if !bar.is_mapped() {
+            return false;
+        }
+        let Some(native) = bar.native() else { return false };
+        let Some(surface) = native.surface() else { return false };
+        let Some(pointer) = bar.display().default_seat().and_then(|seat| seat.pointer()) else { return false };
+        let Some((x, y, _)) = surface.device_position(&pointer) else { return false };
+        let (dx, dy) = native.surface_transform();
+        let at = gtk::graphene::Point::new((x - dx) as f32, (y - dy) as f32);
+        native.compute_point(bar, &at).is_some_and(|p| bar.contains(f64::from(p.x()), f64::from(p.y())))
     }
 
-    /// Floating look (full screen): rounded bottom corners and a shadow; the full-screen button offers to leave.
+    /// Floating look (full screen): rounded corners facing the picture and a shadow; the full-screen button offers
+    /// to leave.
     pub fn set_floating(&self, on: bool) {
         if on {
             self.bar.add_css_class("floating");

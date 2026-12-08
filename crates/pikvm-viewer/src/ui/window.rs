@@ -8,6 +8,7 @@ use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 use kvmd_client::stream::{LocalSupport, StreamMode};
 
+use crate::profiles::BarPosition;
 use crate::ui::bar::{self, CommandBar};
 use crate::ui::bar_reveal::{BarReveal, EDGE_PX};
 use crate::ui::status::DotState;
@@ -34,21 +35,39 @@ pub struct ViewerWindow {
     title: adw::WindowTitle,
     stream_action: gio::SimpleAction,
     fullscreen_action: gio::SimpleAction,
+    bar_position_action: gio::SimpleAction,
     placement: Rc<BarPlacement>,
 }
 
-/// Where the command bar sits and whether it is revealed: under the header when windowed, floating over the
-/// video in full screen, shown and hidden there by `BarReveal`.
+/// Where the command bar sits and whether it is revealed. Windowed, it is part of the layout on its side: under
+/// the header (top), a bottom bar (bottom), or a strip beside the video (left, right). In full screen it floats
+/// over the video on its edge, shown and hidden by `BarReveal`.
 struct BarPlacement {
     bar: Rc<CommandBar>,
-    /// The header and, when windowed, the bar under it.
+    /// The header and, when windowed at the top, the bar under it.
     top: gtk::Box,
+    /// The toolbar's bottom bar: holds the bar when windowed at the bottom, otherwise empty.
+    bottom: gtk::Box,
+    /// The toolbar's content: the video and, when windowed at the left or right, the bar beside it.
+    content: gtk::Box,
     overlay: gtk::Overlay,
+    position: Cell<BarPosition>,
+    fullscreen: Cell<bool>,
     reveal: RefCell<BarReveal>,
     /// The single pending `BarReveal` deadline.
     timer: RefCell<Option<glib::SourceId>>,
     /// Last pointer-at-edge value fed to `reveal`, to skip repeated motion events.
     at_edge: Cell<bool>,
+}
+
+/// Whether the pointer at (`x`, `y`) in a `w`×`h` area is within `EDGE_PX` of the edge a `pos` bar sits on.
+pub fn at_edge(pos: BarPosition, x: f64, y: f64, w: f64, h: f64) -> bool {
+    match pos {
+        BarPosition::Top => y <= EDGE_PX,
+        BarPosition::Bottom => y >= h - EDGE_PX,
+        BarPosition::Left => x <= EDGE_PX,
+        BarPosition::Right => x >= w - EDGE_PX,
+    }
 }
 
 impl BarPlacement {
@@ -81,34 +100,81 @@ impl BarPlacement {
         }
     }
 
-    fn set_fullscreen(self: &Rc<Self>, on: bool) {
+    /// Moves the bar to where the current position and full-screen state put it.
+    fn place(&self) {
         let revealer = self.bar.widget();
-        let in_overlay = revealer.parent().is_some_and(|p| p == *self.overlay.upcast_ref::<gtk::Widget>());
-        if on && !in_overlay {
-            self.top.remove(revealer);
-            revealer.set_halign(gtk::Align::Center);
-            revealer.set_valign(gtk::Align::Start);
+        if let Some(parent) = revealer.parent() {
+            if let Some(overlay) = parent.downcast_ref::<gtk::Overlay>() {
+                overlay.remove_overlay(revealer);
+            } else if let Some(container) = parent.downcast_ref::<gtk::Box>() {
+                container.remove(revealer);
+            }
+        }
+        let pos = self.position.get();
+        if self.fullscreen.get() {
+            let (halign, valign) = match pos {
+                BarPosition::Top => (gtk::Align::Center, gtk::Align::Start),
+                BarPosition::Bottom => (gtk::Align::Center, gtk::Align::End),
+                BarPosition::Left => (gtk::Align::Start, gtk::Align::Center),
+                BarPosition::Right => (gtk::Align::End, gtk::Align::Center),
+            };
+            revealer.set_halign(halign);
+            revealer.set_valign(valign);
             self.overlay.add_overlay(revealer);
-        } else if !on && in_overlay {
-            self.overlay.remove_overlay(revealer);
+        } else {
             revealer.set_halign(gtk::Align::Fill);
             revealer.set_valign(gtk::Align::Fill);
-            self.top.append(revealer);
+            match pos {
+                BarPosition::Top => self.top.append(revealer),
+                BarPosition::Bottom => self.bottom.append(revealer),
+                BarPosition::Left => self.content.prepend(revealer),
+                BarPosition::Right => self.content.append(revealer),
+            }
         }
-        self.bar.set_floating(on);
-        self.bar.set_pin_visible(on);
+    }
+
+    /// Re-places the bar, then lets `f` update the reveal state with the pointer forgotten. Reparenting under the
+    /// pointer (e.g. the bar's own full-screen button, or its System menu) may never deliver a leave, and GTK may
+    /// go on reporting the pointer as inside, so the pointer is forgotten and, once the next frame has laid the bar
+    /// out in its new place, its actual position is checked.
+    fn relocate(self: &Rc<Self>, f: impl FnOnce(&mut BarReveal, Instant)) {
+        self.place();
         self.at_edge.set(false);
-        // Reparenting under the pointer (e.g. the bar's own full-screen button) may never deliver a leave, so
-        // forget the pointer before the change and take GTK's current view of it afterwards.
-        let on_bar = self.bar.contains_pointer();
         self.update(|r, now| {
             r.pointer_on_bar(false, now);
             r.pointer_at_edge(false, now);
-            r.set_fullscreen(on, now);
-            if on_bar {
-                r.pointer_on_bar(true, now);
+            f(r, now);
+        });
+        let Some(clock) = self.overlay.frame_clock() else { return };
+        let handler: Rc<RefCell<Option<glib::SignalHandlerId>>> = Rc::default();
+        let (weak, once) = (Rc::downgrade(self), handler.clone());
+        let id = clock.connect_after_paint(move |clock| {
+            if let Some(id) = once.take() {
+                clock.disconnect(id);
+            }
+            if let Some(this) = weak.upgrade()
+                && this.bar.contains_pointer()
+            {
+                this.update(|r, now| r.pointer_on_bar(true, now));
             }
         });
+        handler.replace(Some(id));
+        self.overlay.queue_draw();
+    }
+
+    fn set_fullscreen(self: &Rc<Self>, on: bool) {
+        self.fullscreen.set(on);
+        self.bar.set_floating(on);
+        self.bar.set_pin_visible(on);
+        self.relocate(|r, now| r.set_fullscreen(on, now));
+    }
+
+    fn set_position(self: &Rc<Self>, pos: BarPosition) {
+        if self.position.replace(pos) == pos {
+            return;
+        }
+        self.bar.set_position(pos);
+        self.relocate(|_, _| {});
     }
 
     fn set_pointer_at_edge(self: &Rc<Self>, at_edge: bool) {
@@ -127,6 +193,7 @@ fn apply_fullscreen(
 ) {
     window.set_fullscreened(on);
     toolbar.set_reveal_top_bars(!on);
+    toolbar.set_reveal_bottom_bars(!on);
     placement.set_fullscreen(on);
     action.set_state(&on.to_variant());
 }
@@ -151,6 +218,23 @@ fn stream_section(local: LocalSupport) -> gio::Menu {
     section
 }
 
+/// The "Bar position" submenu: radio items on `win.bar-position`.
+fn bar_position_menu() -> gio::Menu {
+    let menu = gio::Menu::new();
+    for pos in BarPosition::ALL {
+        let label = match pos {
+            BarPosition::Top => "Top",
+            BarPosition::Bottom => "Bottom",
+            BarPosition::Left => "Left",
+            BarPosition::Right => "Right",
+        };
+        let item = gio::MenuItem::new(Some(label), None);
+        item.set_action_and_target_value(Some("win.bar-position"), Some(&pos.as_str().to_variant()));
+        menu.append_item(&item);
+    }
+    menu
+}
+
 impl ViewerWindow {
     pub fn new(
         app: &adw::Application,
@@ -167,6 +251,9 @@ impl ViewerWindow {
 
         let system_menu = gio::Menu::new();
         system_menu.append_section(Some("Stream"), &stream_section(local));
+        let bar_section = gio::Menu::new();
+        bar_section.append_submenu(Some("Bar position"), &bar_position_menu());
+        system_menu.append_section(None, &bar_section);
         let session_section = gio::Menu::new();
         session_section.append(Some("Reconnect"), Some("win.reconnect"));
         session_section.append(Some("Trust new certificate…"), Some("win.trust-certificate"));
@@ -195,6 +282,8 @@ impl ViewerWindow {
 
         let overlay = gtk::Overlay::builder().child(&picture).css_classes(["video-area"]).build();
         overlay.add_overlay(&card);
+        let content = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        content.append(&overlay);
 
         let header = adw::HeaderBar::new();
         let window_title = adw::WindowTitle::new(title, "");
@@ -212,7 +301,9 @@ impl ViewerWindow {
         stream_banner.set_button_label(Some("Use Auto"));
         stream_banner.set_revealed(false);
         toolbar.add_top_bar(&stream_banner);
-        toolbar.set_content(Some(&overlay));
+        let bottom = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        toolbar.add_bottom_bar(&bottom);
+        toolbar.set_content(Some(&content));
 
         let window = adw::ApplicationWindow::builder()
             .application(app)
@@ -225,7 +316,11 @@ impl ViewerWindow {
         let placement = Rc::new(BarPlacement {
             bar,
             top,
+            bottom,
+            content,
             overlay: overlay.clone(),
+            position: Cell::new(BarPosition::Top),
+            fullscreen: Cell::new(false),
             reveal: RefCell::new(BarReveal::new()),
             timer: RefCell::new(None),
             at_edge: Cell::new(false),
@@ -233,10 +328,11 @@ impl ViewerWindow {
         let motion = gtk::EventControllerMotion::new();
         {
             let weak = Rc::downgrade(&placement);
-            motion.connect_motion(move |_, _, y| {
-                if let Some(p) = weak.upgrade() {
-                    p.set_pointer_at_edge(y <= EDGE_PX);
-                }
+            motion.connect_motion(move |controller, x, y| {
+                let Some(p) = weak.upgrade() else { return };
+                let Some(area) = controller.widget() else { return };
+                let (w, h) = (f64::from(area.width()), f64::from(area.height()));
+                p.set_pointer_at_edge(at_edge(p.position.get(), x, y, w, h));
             });
         }
         {
@@ -292,6 +388,13 @@ impl ViewerWindow {
         unavailable.set_enabled(false);
         window.add_action(&unavailable);
 
+        let bar_position_action = gio::SimpleAction::new_stateful(
+            "bar-position",
+            Some(glib::VariantTy::STRING),
+            &BarPosition::Top.as_str().to_variant(),
+        );
+        window.add_action(&bar_position_action);
+
         Rc::new(ViewerWindow {
             window,
             toolbar,
@@ -302,6 +405,7 @@ impl ViewerWindow {
             title: window_title,
             stream_action,
             fullscreen_action,
+            bar_position_action,
             placement,
         })
     }
@@ -352,6 +456,23 @@ impl ViewerWindow {
         self.placement.update(|r, now| r.set_pinned(on, now));
     }
 
+    /// Calls `f` with the side picked in System → Bar position. Nothing moves until `set_bar_position`.
+    pub fn on_bar_position_chosen(&self, f: impl Fn(BarPosition) + 'static) {
+        let f = Rc::new(f);
+        self.bar_position_action.connect_activate(move |_, target| {
+            let Some(pos) = target.and_then(|t| t.str()).and_then(|s| s.parse().ok()) else { return };
+            // After the popover that picked it has closed: moving the bar reparents the menu button under it.
+            let f = f.clone();
+            glib::idle_add_local_once(move || f(pos));
+        });
+    }
+
+    /// Puts the command bar on side `pos` now, and selects it in the Bar position menu.
+    pub fn set_bar_position(&self, pos: BarPosition) {
+        self.bar_position_action.set_state(&pos.as_str().to_variant());
+        self.placement.set_position(pos);
+    }
+
     /// Shows the failed-stream banner with `text`, or hides it for `None`.
     pub fn show_stream_banner(&self, text: Option<&str>) {
         if let Some(t) = text {
@@ -375,5 +496,22 @@ impl ViewerWindow {
 
     pub fn set_fullscreen(&self, on: bool) {
         apply_fullscreen(&self.window, &self.toolbar, &self.placement, &self.fullscreen_action, on);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn at_edge_per_position() {
+        let (w, h) = (1000.0, 800.0);
+        assert!(at_edge(BarPosition::Top, 500.0, 2.0, w, h));
+        assert!(!at_edge(BarPosition::Top, 500.0, 10.0, w, h));
+        assert!(at_edge(BarPosition::Bottom, 500.0, 798.0, w, h));
+        assert!(!at_edge(BarPosition::Bottom, 500.0, 2.0, w, h));
+        assert!(at_edge(BarPosition::Left, 2.0, 400.0, w, h));
+        assert!(!at_edge(BarPosition::Left, 998.0, 400.0, w, h));
+        assert!(at_edge(BarPosition::Right, 998.0, 400.0, w, h));
     }
 }
