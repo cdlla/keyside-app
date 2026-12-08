@@ -737,3 +737,31 @@ async fn print_text_auth_failure_maps_to_auth_required() {
     let r = tokio::time::timeout(secs(2), print(&h, "x")).await.unwrap().unwrap();
     assert!(matches!(r, Err(kvmd_client::Error::AuthRequired)), "{r:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn print_text_during_long_backoff_errors_immediately() {
+    let ep = Endpoint::new("127.0.0.1", closed_port().port());
+    let config = SessionConfig {
+        timing: Timing { backoff_unit: secs(30), ..common::fast() },
+        ..cfg(&ep, &Fingerprint([0; 32]), admin())
+    };
+    let (h, rec, _sink) = spawn(config);
+    rec.wait_for(|e| matches!(e, SessionEvent::Status(SessionStatus::Reconnecting { .. })), secs(3)).await;
+    let r = tokio::time::timeout(ms(200), print(&h, "x")).await.unwrap().unwrap();
+    assert!(matches!(r, Err(kvmd_client::Error::Unreachable(_))), "{r:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn print_text_queued_at_shutdown_still_completes() {
+    let ep = Endpoint::new("127.0.0.1", closed_port().port());
+    let config = SessionConfig {
+        timing: Timing { backoff_unit: secs(30), ..common::fast() },
+        ..cfg(&ep, &Fingerprint([0; 32]), admin())
+    };
+    let (h, rec, _sink) = spawn(config);
+    rec.wait_for(|e| matches!(e, SessionEvent::Status(SessionStatus::Reconnecting { .. })), secs(3)).await;
+    let rx = print(&h, "x");
+    h.shutdown().await;
+    let r = tokio::time::timeout(secs(1), rx).await.unwrap().expect("done must be called");
+    assert!(matches!(r, Err(kvmd_client::Error::Unreachable(_))), "{r:?}");
+}

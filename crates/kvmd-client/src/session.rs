@@ -135,6 +135,16 @@ enum Cmd {
     PrintText(String, PrintDone),
 }
 
+/// Applies a command received while no connection runs: only a stream change matters then. Keyframe and
+/// WebRTC commands are dropped on purpose: they belong to a leg that no longer exists. A print fails at once.
+fn absorb(video: &mut Video, cmd: Cmd) {
+    match cmd {
+        Cmd::SetStream(mode) => video.set_mode(mode),
+        Cmd::PrintText(_, done) => done(Err(Error::Unreachable("not connected".into()))),
+        _ => {}
+    }
+}
+
 /// Types `text` on the remote machine through `/api/hid/print`. The text is never logged above debug level.
 async fn print_text(ep: Endpoint, pin: Fingerprint, token: Option<AuthToken>, text: String) -> Result<(), Error> {
     let cookie = token.map(|t| t.cookie_header());
@@ -353,19 +363,29 @@ impl Supervisor {
         (self.emit)(SessionEvent::Status(s));
     }
 
-    /// Applies commands queued while no connection runs: only a stream change matters then. Keyframe and WebRTC
-    /// commands are dropped on purpose: they belong to a leg that no longer exists. A print fails at once.
+    /// Applies commands queued while no connection runs.
     fn absorb_commands(&mut self) {
         while let Ok(cmd) = self.cmds.try_recv() {
-            match cmd {
-                Cmd::SetStream(mode) => self.video.set_mode(mode),
-                Cmd::PrintText(_, done) => done(Err(Error::Unreachable("not connected".into()))),
-                _ => {}
+            absorb(&mut self.video, cmd);
+        }
+    }
+
+    /// Ends the session's command intake: queued prints are answered, so every `done` is called once.
+    fn finish(&mut self) {
+        self.cmds.close();
+        while let Ok(cmd) = self.cmds.try_recv() {
+            if let Cmd::PrintText(_, done) = cmd {
+                done(Err(Error::Unreachable("session closed".into())));
             }
         }
     }
 
     async fn run(mut self) {
+        self.run_loop().await;
+        self.finish();
+    }
+
+    async fn run_loop(&mut self) {
         self.status(SessionStatus::Connecting);
         // `None`: not logged in. `Some(None)`: the server has authentication disabled.
         let mut token: Option<Option<AuthToken>> = None;
@@ -390,16 +410,23 @@ impl Supervisor {
                 }
                 None => {
                     let cfg = &self.cfg;
-                    tokio::select! {
-                        r = login(&cfg.endpoint, &cfg.pin, &cfg.credentials) => match r {
-                            Ok(t) => {
-                                token = Some(t);
-                                (self.emit)(SessionEvent::LoginSucceeded);
-                                continue;
-                            }
-                            Err(e) => End::Failed(e),
-                        },
-                        _ = &mut self.shutdown => End::Shutdown,
+                    let attempt_login = login(&cfg.endpoint, &cfg.pin, &cfg.credentials);
+                    tokio::pin!(attempt_login);
+                    let r = loop {
+                        tokio::select! {
+                            r = &mut attempt_login => break Some(r),
+                            _ = &mut self.shutdown => break None,
+                            Some(cmd) = self.cmds.recv() => absorb(&mut self.video, cmd),
+                        }
+                    };
+                    match r {
+                        Some(Ok(t)) => {
+                            token = Some(t);
+                            (self.emit)(SessionEvent::LoginSucceeded);
+                            continue;
+                        }
+                        Some(Err(e)) => End::Failed(e),
+                        None => End::Shutdown,
                     }
                 }
             };
@@ -427,10 +454,15 @@ impl Supervisor {
             attempt += 1;
             let delay = backoff_delay(attempt, self.cfg.timing.backoff_unit);
             self.status(SessionStatus::Reconnecting { attempt, delay });
-            tokio::select! {
-                _ = tokio::time::sleep(delay) => {}
-                _ = self.reconnect.recv() => {}
-                _ = &mut self.shutdown => return,
+            let nap = tokio::time::sleep(delay);
+            tokio::pin!(nap);
+            loop {
+                tokio::select! {
+                    _ = &mut nap => break,
+                    _ = self.reconnect.recv() => break,
+                    _ = &mut self.shutdown => return,
+                    Some(cmd) = self.cmds.recv() => absorb(&mut self.video, cmd),
+                }
             }
             self.status(SessionStatus::Connecting);
         }
