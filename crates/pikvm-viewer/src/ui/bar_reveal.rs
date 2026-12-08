@@ -21,6 +21,8 @@ pub struct BarReveal {
     at_edge: bool,
     on_bar: bool,
     menu: bool,
+    /// A dialog opened from the bar is open.
+    dialog: bool,
     /// Latched visibility while in unpinned full screen.
     shown: bool,
     /// Shown by a handle tap: stays until `tap_outside`.
@@ -44,6 +46,7 @@ impl BarReveal {
             at_edge: false,
             on_bar: false,
             menu: false,
+            dialog: false,
             shown: true,
             tapped: false,
             show_at: None,
@@ -57,7 +60,7 @@ impl BarReveal {
         self.hide_at = None;
         self.tapped = false;
         self.shown = true;
-        if on && !self.pinned && !self.on_bar && !self.menu {
+        if on && !self.pinned && !self.on_bar && !self.held_open() {
             self.hide_at = Some(now + ENTRY_FLASH);
         }
     }
@@ -100,10 +103,25 @@ impl BarReveal {
         }
     }
 
-    /// Covers popovers and dialogs opened from the bar.
+    /// A popover from the bar opened or closed.
     pub fn menu_open(&mut self, open: bool, now: Instant) {
         self.menu = open;
-        if open {
+        self.held_open_changed(now);
+    }
+
+    /// A dialog from the bar (or one of its prompts) opened, or the last one closed. Tracked apart from popovers,
+    /// since a popover may report closing after the dialog it launched has opened.
+    pub fn dialog_open(&mut self, open: bool, now: Instant) {
+        self.dialog = open;
+        self.held_open_changed(now);
+    }
+
+    fn held_open(&self) -> bool {
+        self.menu || self.dialog
+    }
+
+    fn held_open_changed(&mut self, now: Instant) {
+        if self.held_open() {
             self.hide_at = None;
         } else {
             self.schedule_hide(now);
@@ -118,7 +136,7 @@ impl BarReveal {
     }
 
     pub fn tap_outside(&mut self, _now: Instant) {
-        if self.pinned || self.menu {
+        if self.pinned || self.held_open() {
             return;
         }
         self.shown = false;
@@ -137,7 +155,7 @@ impl BarReveal {
         }
         if self.hide_at.is_some_and(|t| now >= t) {
             self.hide_at = None;
-            if !self.on_bar && !self.menu && !self.at_edge {
+            if !self.on_bar && !self.held_open() && !self.at_edge {
                 self.shown = false;
                 self.tapped = false;
             }
@@ -168,7 +186,7 @@ impl BarReveal {
             && self.shown
             && !self.tapped
             && !self.on_bar
-            && !self.menu
+            && !self.held_open()
             && !self.at_edge
             && self.hide_at.is_none()
         {
@@ -266,6 +284,39 @@ mod tests {
         b.menu_open(false, close);
         assert!(b.poll(close + ms(999)));
         assert!(!b.poll(close + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn open_dialog_blocks_hiding_after_its_popover_closes() {
+        let t = Instant::now();
+        let mut b = hidden_fullscreen(t);
+        b.pointer_at_edge(true, t);
+        assert!(b.poll(t + EDGE_DWELL));
+        b.pointer_on_bar(true, t + ms(500));
+        b.pointer_at_edge(false, t + ms(500));
+        b.menu_open(true, t + ms(600));
+        // The menu item opens a dialog; the popover reports closing afterwards, and the pointer moves away.
+        b.dialog_open(true, t + ms(700));
+        b.menu_open(false, t + ms(710));
+        b.pointer_on_bar(false, t + ms(800));
+        assert!(b.poll(t + Duration::from_secs(30)));
+        let close = t + Duration::from_secs(30);
+        b.dialog_open(false, close);
+        assert!(b.poll(close + ms(999)));
+        assert!(!b.poll(close + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn entering_fullscreen_with_a_dialog_open_does_not_flash_hide() {
+        let t = Instant::now();
+        let mut b = BarReveal::new();
+        b.dialog_open(true, t);
+        b.set_fullscreen(true, t);
+        assert_eq!(b.next_deadline(), None);
+        assert!(b.poll(t + Duration::from_secs(10)));
+        b.tap_handle(t);
+        b.tap_outside(t);
+        assert!(b.visible(), "a tap outside leaves the bar while a dialog is open");
     }
 
     #[test]

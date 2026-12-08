@@ -63,6 +63,8 @@ struct BarPlacement {
     on_bar: Cell<bool>,
     /// Whether one of the bar's popovers is open.
     menu: Cell<bool>,
+    /// How many dialogs from the bar (and their prompts) are open.
+    dialogs: Cell<u32>,
     /// Told whenever the pointer-on-bar or menu-open state may have changed.
     use_changed: RefCell<Vec<BarUseCallback>>,
     /// The tablet tab: a tap shows the bar. Offered in unpinned full screen while the bar is hidden, when touch is
@@ -113,8 +115,9 @@ impl BarPlacement {
         }
     }
 
+    /// The bar's use: an open dialog from the bar counts like an open popover.
     fn bar_use(&self) -> BarUse {
-        BarUse { pointer_on_bar: self.on_bar.get(), menu_open: self.menu.get() }
+        BarUse { pointer_on_bar: self.on_bar.get(), menu_open: self.menu.get() || self.dialogs.get() > 0 }
     }
 
     fn notify_use(&self) {
@@ -236,6 +239,23 @@ impl BarPlacement {
     fn set_menu_open(self: &Rc<Self>, open: bool) {
         self.menu.set(open);
         self.update(|r, now| r.menu_open(open, now));
+        self.notify_use();
+        if !open {
+            self.recheck_pointer_after_paint();
+        }
+    }
+
+    /// A dialog from the bar opened (`true`) or closed. While any is open the bar stays up and counts as in use, so
+    /// its opening releases held input; when the last one closes the pointer is re-checked as after a popover.
+    fn dialog_changed(self: &Rc<Self>, opened: bool) {
+        let before = self.dialogs.get();
+        let after = if opened { before + 1 } else { before.saturating_sub(1) };
+        self.dialogs.set(after);
+        if (before > 0) == (after > 0) {
+            return;
+        }
+        let open = after > 0;
+        self.update(|r, now| r.dialog_open(open, now));
         self.notify_use();
         if !open {
             self.recheck_pointer_after_paint();
@@ -414,6 +434,7 @@ impl ViewerWindow {
             at_edge: Cell::new(false),
             on_bar: Cell::new(false),
             menu: Cell::new(false),
+            dialogs: Cell::new(0),
             use_changed: RefCell::default(),
             tab,
             touch: Cell::new(seat_has_touch),
@@ -566,6 +587,18 @@ impl ViewerWindow {
     /// Calls `f` whenever the bar's use (pointer over it, a popover open) may have changed.
     pub fn on_bar_use_changed(&self, f: impl Fn(BarUse) + 'static) {
         self.placement.use_changed.borrow_mut().push(Box::new(f));
+    }
+
+    /// Counts `dialog` as a dialog from the bar until it closes: the bar stays up and in use (held remote input is
+    /// released now) while it is open. Call before presenting it.
+    pub fn track_bar_dialog(&self, dialog: &impl IsA<adw::Dialog>) {
+        self.placement.dialog_changed(true);
+        let weak = Rc::downgrade(&self.placement);
+        dialog.as_ref().connect_closed(move |_| {
+            if let Some(p) = weak.upgrade() {
+                p.dialog_changed(false);
+            }
+        });
     }
 
     /// A touch has arrived on the picture, so the tablet tab is offered from now on.

@@ -14,10 +14,11 @@ use kvmd_client::proto::kvmd::HidState;
 use kvmd_client::session::{SessionConfig, SessionEvent, SessionHandle, SessionStatus, spawn_session};
 use kvmd_client::stream::{LocalSupport, StreamMode};
 use kvmd_client::timing::Timing;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::profiles::{Profile, ProfileStore};
 use crate::secrets::SecretStore;
+use crate::ui::keys::{Playback, playable_schedule};
 use crate::ui::status::StreamUiState;
 use crate::ui::window::ViewerWindow;
 use crate::video::{SinkMode, VideoPipeline, local_support};
@@ -61,6 +62,19 @@ impl BarUse {
     }
 }
 
+/// Whether a session in `status` can no longer deliver a playing macro, so playback stops (and releases what it
+/// pressed) instead of carrying on into a reconnect.
+pub(crate) fn status_ends_playback(status: &SessionStatus) -> bool {
+    matches!(
+        status,
+        SessionStatus::Reconnecting { .. }
+            | SessionStatus::CertificateChanged { .. }
+            | SessionStatus::LoginRefused
+            | SessionStatus::Failed(_)
+            | SessionStatus::Closed
+    )
+}
+
 pub struct Viewer {
     /// The saved profile. `stream` below is what this run uses, which a `--stream` override can change.
     pub(crate) profile: RefCell<Profile>,
@@ -84,6 +98,10 @@ pub struct Viewer {
     /// Held keys and buttons; shared with the input controllers.
     pub(crate) tracker: Rc<RefCell<PressedTracker>>,
     bar_use: Cell<BarUse>,
+    /// The macro playing, if any.
+    playback: RefCell<Playback>,
+    /// The pending timeout of the playing macro's next step.
+    macro_timer: RefCell<Option<glib::SourceId>>,
     tx: async_channel::Sender<UiMsg>,
 }
 
@@ -144,6 +162,8 @@ impl Viewer {
             hid: RefCell::new(None),
             tracker: Rc::new(RefCell::new(PressedTracker::new())),
             bar_use: Cell::new(BarUse::default()),
+            playback: RefCell::default(),
+            macro_timer: RefCell::new(None),
             tx,
         });
 
@@ -230,6 +250,9 @@ impl Viewer {
             UiMsg::Session(generation, _) if generation != self.generation.get() => {}
             UiMsg::Session(_, SessionEvent::Status(status)) => {
                 info!("status {status:?}");
+                if status_ends_playback(&status) {
+                    self.stop_macro();
+                }
                 self.stream.borrow_mut().on_status(&status);
                 *self.status.borrow_mut() = Some(status.clone());
                 self.refresh_stream_ui();
@@ -375,8 +398,10 @@ impl Viewer {
         *self.session.borrow_mut() = Some(handle);
     }
 
-    /// Shuts the current session down and invalidates its pending events.
+    /// Shuts the current session down and invalidates its pending events. A playing macro is stopped first, so its
+    /// releases go out on the session that received its presses.
     pub(crate) fn stop_session(&self) {
+        self.stop_macro();
         self.generation.set(self.generation.get() + 1);
         self.stream.borrow_mut().on_connect();
         *self.status.borrow_mut() = None;
@@ -400,10 +425,77 @@ impl Viewer {
         }
     }
 
-    /// Rebuilds the bar's Keys menu from the profile; call after any edit to its shortcuts or macros.
+    /// Rebuilds the bar's Keys menu from the profile; call after any edit to its shortcuts or macros. A playing
+    /// macro that the edit deleted is stopped.
     pub fn rebuild_keys_menu(&self) {
+        let released = self.playback.borrow_mut().stop_if_removed(&self.profile.borrow().macros);
+        if let Some(released) = released {
+            self.end_playback(released);
+        }
         let menu = crate::ui::keys::keys_menu(&self.profile.borrow());
         self.win.bar().set_keys_menu(menu.upcast_ref());
+    }
+
+    /// Plays the profile's macro at `index`, stopping (and releasing) any macro already playing first. A macro that
+    /// can't be played (unknown key, over the event limit) is ignored.
+    pub fn play_macro(self: &Rc<Self>, index: usize) {
+        let Some(saved) = self.profile.borrow().macros.get(index).cloned() else { return };
+        let Some(schedule) = playable_schedule(&saved) else { return };
+        debug!("playing macro {index} ({} steps)", schedule.len());
+        self.cancel_macro_timer();
+        let released = self.playback.borrow_mut().start(&saved, schedule);
+        for ev in released {
+            self.send(ev);
+        }
+        self.win.bar().set_activity(Some(&format!("Playing {}… Stop", saved.name)), true);
+        self.schedule_macro_step();
+    }
+
+    /// Stops the playing macro, if any: releases what it holds and clears the bar's activity.
+    pub fn stop_macro(&self) {
+        let released = self.playback.borrow_mut().stop();
+        if let Some(released) = released {
+            self.end_playback(released);
+        }
+    }
+
+    pub fn macro_playing(&self) -> bool {
+        self.playback.borrow().is_playing()
+    }
+
+    /// After playback has stopped: cancels its timer, sends `released` and clears the bar's activity.
+    fn end_playback(&self, released: Vec<InputEvent>) {
+        self.cancel_macro_timer();
+        for ev in released {
+            self.send(ev);
+        }
+        self.win.bar().set_activity(None, false);
+    }
+
+    fn cancel_macro_timer(&self) {
+        if let Some(id) = self.macro_timer.borrow_mut().take() {
+            id.remove();
+        }
+    }
+
+    /// Waits for the next step of the playing macro, or ends playback after the last one.
+    fn schedule_macro_step(self: &Rc<Self>) {
+        let Some(delay) = self.playback.borrow().next_delay() else {
+            self.stop_macro();
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(delay, move || {
+            let Some(v) = weak.upgrade() else { return };
+            // The source is gone once it has fired: forget it without removing it.
+            v.macro_timer.borrow_mut().take();
+            let ev = v.playback.borrow_mut().next_event();
+            if let Some(ev) = ev {
+                v.send(ev);
+            }
+            v.schedule_macro_step();
+        });
+        *self.macro_timer.borrow_mut() = Some(id);
     }
 
     pub fn reconnect(&self) {
@@ -458,6 +550,18 @@ mod tests {
         assert!(!BarUse::entering_use(BarUse::default(), BarUse::default()));
         assert!(BarUse::entering_use(MENU, BOTH));
         assert!(BarUse::entering_use(BarUse::default(), MENU));
+    }
+
+    #[test]
+    fn losing_the_session_ends_playback() {
+        use std::time::Duration;
+        assert!(status_ends_playback(&SessionStatus::Reconnecting { attempt: 1, delay: Duration::from_secs(1) }));
+        assert!(status_ends_playback(&SessionStatus::Closed));
+        assert!(status_ends_playback(&SessionStatus::Failed("x".into())));
+        assert!(status_ends_playback(&SessionStatus::LoginRefused));
+        assert!(!status_ends_playback(&SessionStatus::Live));
+        assert!(!status_ends_playback(&SessionStatus::NoSignal));
+        assert!(!status_ends_playback(&SessionStatus::Connecting));
     }
 
     #[test]

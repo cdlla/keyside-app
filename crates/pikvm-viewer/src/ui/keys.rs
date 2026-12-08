@@ -1,11 +1,17 @@
-//! The Keys menu: built-in combinations, saved shortcuts, and the Send combination… dialog.
+//! The Keys menu: built-in combinations, saved shortcuts and macros, and its dialogs (Send combination…,
+//! Record macro…, Manage…).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use gtk::{gio, glib};
-use kvmd_client::hid::combo::{BUILTIN_SHORTCUTS, SavedShortcut, combo_events, combo_label, ctrl_alt_f, resolve_code};
+use kvmd_client::hid::combo::{
+    BUILTIN_SHORTCUTS, MACRO_MAX_EVENTS, MacroRecorder, MacroStep, RecordOutcome, SavedMacro, SavedShortcut,
+    combo_events, combo_label, ctrl_alt_f, resolve_code,
+};
 use kvmd_client::hid::event::InputEvent;
 use kvmd_client::hid::keyboard::{KeyMapper, KeyPlatform};
 use kvmd_client::hid::tracker::PressedTracker;
@@ -16,6 +22,10 @@ use crate::ui::viewer::Viewer;
 
 /// Tooltip on a saved shortcut that names a key code this build doesn't know.
 const UNAVAILABLE_TOOLTIP: &str = "Contains a key this version doesn't know";
+/// Tooltip on a saved macro with more steps than a recording may hold.
+const TOO_LONG_TOOLTIP: &str = "Too many events to play";
+/// Shown in the Record macro dialog when a limit stops the recording.
+const LIMIT_REACHED: &str = "Limit reached — recording stopped";
 
 /// The `win.send-keys` target for `codes`: the codes joined with "+".
 pub fn keys_target(codes: &[&str]) -> String {
@@ -36,8 +46,8 @@ fn send_keys_item(label: &str, codes: &[&str]) -> gio::MenuItem {
     item
 }
 
-/// The Keys menu for `profile`, in four sections: built-ins, saved shortcuts, macros (filled by the macro work),
-/// and the dialogs.
+/// The Keys menu for `profile`, in four sections: built-ins, saved shortcuts, saved macros, and the dialogs. Saved
+/// entries that can't be sent (an unknown key, or a macro over the event limit) are shown disabled.
 pub fn keys_menu(profile: &Profile) -> gio::Menu {
     let builtins = gio::Menu::new();
     for (label, codes) in BUILTIN_SHORTCUTS {
@@ -63,6 +73,22 @@ pub fn keys_menu(profile: &Profile) -> gio::Menu {
     }
 
     let macros = gio::Menu::new();
+    for (i, saved) in profile.macros.iter().enumerate() {
+        let item = match (playable_schedule(saved), u32::try_from(i)) {
+            (Some(_), Ok(index)) => {
+                let item = gio::MenuItem::new(Some(&saved.name), None);
+                item.set_action_and_target_value(Some("win.play-macro"), Some(&index.to_variant()));
+                item
+            }
+            _ => {
+                let item = gio::MenuItem::new(Some(&saved.name), Some("win.keys-unavailable"));
+                let tip = if saved.steps.len() > MACRO_MAX_EVENTS { TOO_LONG_TOOLTIP } else { UNAVAILABLE_TOOLTIP };
+                item.set_attribute_value("tooltip", Some(&tip.to_variant()));
+                item
+            }
+        };
+        macros.append_item(&item);
+    }
 
     let tools = gio::Menu::new();
     tools.append(Some("Send combination…"), Some("win.send-combo"));
@@ -76,17 +102,60 @@ pub fn keys_menu(profile: &Profile) -> gio::Menu {
     menu
 }
 
+/// Local key events mapped to remote codes the way the session would map them, for the capture dialogs. A scratch
+/// tracker filters auto-repeat and releases of keys pressed before the capture began.
+#[derive(Default)]
+struct KeyCapture {
+    tracker: PressedTracker,
+    held: Vec<&'static str>,
+}
+
+/// One captured key event. `alone` is true for a press made with no other key held.
+struct CapturedKey {
+    code: &'static str,
+    pressed: bool,
+    alone: bool,
+}
+
+impl KeyCapture {
+    /// The remote key events for one local key event; `None` for a bare Esc (pressed with no other key held), which
+    /// is not captured.
+    fn key(&mut self, mapper: KeyMapper, keycode: u32, pressed: bool) -> Option<Vec<CapturedKey>> {
+        let Some(events) = mapper.handle(&mut self.tracker, keycode, pressed, true) else {
+            return Some(Vec::new());
+        };
+        let mut out = Vec::new();
+        for ev in events {
+            let InputEvent::Key { code, pressed } = ev else { continue };
+            if pressed && code == "Escape" && self.held.is_empty() {
+                self.tracker.key(code, false);
+                return None;
+            }
+            let alone = pressed && self.held.is_empty();
+            if pressed {
+                self.held.push(code);
+            } else {
+                self.held.retain(|c| *c != code);
+            }
+            out.push(CapturedKey { code, pressed, alone });
+        }
+        Some(out)
+    }
+
+    fn all_released(&self) -> bool {
+        self.held.is_empty()
+    }
+}
+
 /// Captures one key combination from local key events: the remote codes of the presses, in order, until every key
 /// is released. A press after a complete combination starts a new one.
 #[derive(Default)]
 pub struct ComboCapture {
-    /// Scratch tracker: filters auto-repeat and releases of keys pressed before the capture began.
-    tracker: PressedTracker,
+    keys: KeyCapture,
     codes: Vec<&'static str>,
-    held: Vec<&'static str>,
 }
 
-/// What a key event means to the capture dialog.
+/// What a key event means to a capture dialog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureOutcome {
     /// Keep capturing.
@@ -99,25 +168,15 @@ impl ComboCapture {
     /// Feeds one local key event, mapped to remote codes the way the session would map it. A bare Esc is not
     /// recorded and asks for the dialog to close; Esc with another key held is captured like any key.
     pub fn key(&mut self, mapper: KeyMapper, keycode: u32, pressed: bool) -> CaptureOutcome {
-        let Some(events) = mapper.handle(&mut self.tracker, keycode, pressed, true) else {
-            return CaptureOutcome::Continue;
+        let Some(keys) = self.keys.key(mapper, keycode, pressed) else {
+            return CaptureOutcome::Cancel;
         };
-        for ev in events {
-            let InputEvent::Key { code, pressed } = ev else { continue };
-            if pressed && code == "Escape" && self.held.is_empty() {
-                self.tracker.key(code, false);
-                return CaptureOutcome::Cancel;
+        for k in keys.into_iter().filter(|k| k.pressed) {
+            if k.alone {
+                self.codes.clear();
             }
-            if pressed {
-                if self.held.is_empty() {
-                    self.codes.clear();
-                }
-                self.held.push(code);
-                if !self.codes.contains(&code) {
-                    self.codes.push(code);
-                }
-            } else {
-                self.held.retain(|c| *c != code);
+            if !self.codes.contains(&k.code) {
+                self.codes.push(k.code);
             }
         }
         CaptureOutcome::Continue
@@ -125,12 +184,192 @@ impl ComboCapture {
 
     /// The captured codes once every key is released; `None` while keys are held or nothing has been pressed.
     pub fn codes(&self) -> Option<&[&'static str]> {
-        (self.held.is_empty() && !self.codes.is_empty()).then_some(&self.codes[..])
+        (self.keys.all_released() && !self.codes.is_empty()).then_some(&self.codes[..])
     }
 
     /// The combination so far, as shown to the user.
     pub fn label(&self) -> Option<String> {
         (!self.codes.is_empty()).then(|| combo_label(&self.codes))
+    }
+}
+
+/// Where a macro recording stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordState {
+    Recording,
+    /// Stopped by a bare Esc; the user can still Save or Cancel.
+    Stopped,
+    /// Stopped by the 5-minute or 2,000-event limit.
+    LimitReached,
+}
+
+/// Records local key events, mapped like the session would map them, into a macro. A bare Esc ends the recording:
+/// it cancels when nothing has been recorded, and otherwise stops capturing so the user can Save or Cancel. Esc
+/// pressed with another key held is recorded.
+pub struct MacroCapture {
+    keys: KeyCapture,
+    recorder: MacroRecorder,
+    state: RecordState,
+}
+
+impl MacroCapture {
+    pub fn new(start: Instant) -> Self {
+        MacroCapture { keys: KeyCapture::default(), recorder: MacroRecorder::new(start), state: RecordState::Recording }
+    }
+
+    /// Feeds one local key event that happened at `at`. Ignored once the recording has stopped.
+    pub fn key(&mut self, mapper: KeyMapper, keycode: u32, pressed: bool, at: Instant) -> CaptureOutcome {
+        if self.state != RecordState::Recording {
+            return CaptureOutcome::Continue;
+        }
+        let Some(keys) = self.keys.key(mapper, keycode, pressed) else {
+            if self.recorder.is_empty() {
+                return CaptureOutcome::Cancel;
+            }
+            self.state = RecordState::Stopped;
+            return CaptureOutcome::Continue;
+        };
+        for k in keys {
+            if self.recorder.push(k.code, k.pressed, at) == RecordOutcome::LimitReached {
+                self.state = RecordState::LimitReached;
+                break;
+            }
+        }
+        self.tick(at);
+        CaptureOutcome::Continue
+    }
+
+    /// Stops the recording once a limit is reached at `now`; returns true if this call stopped it.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        if self.state == RecordState::Recording && self.recorder.limit_reached(now) {
+            self.state = RecordState::LimitReached;
+            return true;
+        }
+        false
+    }
+
+    pub fn state(&self) -> RecordState {
+        self.state
+    }
+
+    /// Events recorded so far.
+    pub fn len(&self) -> usize {
+        self.recorder.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.recorder.is_empty()
+    }
+
+    /// The recorded macro under `name`.
+    pub fn finish(self, name: String) -> SavedMacro {
+        self.recorder.finish(name)
+    }
+}
+
+/// Adds a recorded macro; a blank name falls back to "Macro <n>".
+pub fn add_macro(profile: &mut Profile, name: &str, capture: MacroCapture) {
+    let name = name.trim();
+    let name = if name.is_empty() { default_macro_name(profile) } else { name.to_owned() };
+    profile.macros.push(capture.finish(name));
+}
+
+fn default_macro_name(profile: &Profile) -> String {
+    format!("Macro {}", profile.macros.len() + 1)
+}
+
+/// The playback schedule of `saved`, or `None` if it can't be played: it is empty, names an unknown key, or holds
+/// more events than a recording may.
+pub fn playable_schedule(saved: &SavedMacro) -> Option<Vec<(Duration, InputEvent)>> {
+    if saved.steps.len() > MACRO_MAX_EVENTS {
+        return None;
+    }
+    saved.schedule()
+}
+
+/// Plays a macro schedule one step at a time, remembering which keys it holds so a stop can release them.
+pub struct MacroPlayer {
+    steps: VecDeque<(Duration, InputEvent)>,
+    held: Vec<&'static str>,
+}
+
+impl MacroPlayer {
+    pub fn new(schedule: Vec<(Duration, InputEvent)>) -> Self {
+        MacroPlayer { steps: schedule.into(), held: Vec::new() }
+    }
+
+    /// The wait before the next step, or `None` when playback is over.
+    pub fn next_delay(&self) -> Option<Duration> {
+        self.steps.front().map(|(d, _)| *d)
+    }
+
+    /// Ends playback: the releases for keys pressed by played steps and not yet released, latest first.
+    pub fn stop(&mut self) -> Vec<InputEvent> {
+        self.steps.clear();
+        self.held.drain(..).rev().map(|code| InputEvent::Key { code, pressed: false }).collect()
+    }
+}
+
+impl Iterator for MacroPlayer {
+    type Item = (Duration, InputEvent);
+
+    /// The next step, counted as played: its wait and the event to send.
+    fn next(&mut self) -> Option<Self::Item> {
+        let step = self.steps.pop_front()?;
+        if let InputEvent::Key { code, pressed } = step.1 {
+            if pressed {
+                if !self.held.contains(&code) {
+                    self.held.push(code);
+                }
+            } else {
+                self.held.retain(|c| *c != code);
+            }
+        }
+        Some(step)
+    }
+}
+
+/// The macro playing in a viewer: at most one at a time.
+#[derive(Default)]
+pub struct Playback {
+    playing: Option<(MacroPlayer, Vec<MacroStep>)>,
+}
+
+impl Playback {
+    /// Starts playing `saved`'s schedule. Returns the releases of the macro it replaces, to be sent before
+    /// anything of the new one.
+    pub fn start(&mut self, saved: &SavedMacro, schedule: Vec<(Duration, InputEvent)>) -> Vec<InputEvent> {
+        let released = self.stop().unwrap_or_default();
+        self.playing = Some((MacroPlayer::new(schedule), saved.steps.clone()));
+        released
+    }
+
+    /// Stops playback: the releases of the keys it held, or `None` if nothing was playing.
+    pub fn stop(&mut self) -> Option<Vec<InputEvent>> {
+        self.playing.take().map(|(mut player, _)| player.stop())
+    }
+
+    /// Stops playback if the playing macro is no longer among `macros` (an edit deleted it): its releases, or `None`
+    /// if nothing stopped.
+    pub fn stop_if_removed(&mut self, macros: &[SavedMacro]) -> Option<Vec<InputEvent>> {
+        match &self.playing {
+            Some((_, steps)) if !macros.iter().any(|m| m.steps == *steps) => self.stop(),
+            _ => None,
+        }
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.playing.is_some()
+    }
+
+    /// The wait before the next step; `None` when nothing plays or the macro has no steps left.
+    pub fn next_delay(&self) -> Option<Duration> {
+        self.playing.as_ref().and_then(|(p, _)| p.next_delay())
+    }
+
+    /// The next event to send.
+    pub fn next_event(&mut self) -> Option<InputEvent> {
+        self.playing.as_mut().and_then(|(p, _)| p.next()).map(|(_, ev)| ev)
     }
 }
 
@@ -177,14 +416,324 @@ pub(crate) fn install(viewer: &Rc<Viewer>) {
     }
     window.add_action(&send_combo);
 
-    // Placeholders: greyed-out items until the macro and manage dialogs exist.
-    for name in ["keys-unavailable", "record-macro", "manage-keys"] {
-        let action = gio::SimpleAction::new(name, None);
-        action.set_enabled(false);
-        window.add_action(&action);
+    // The target of saved entries that can't be sent; never enabled.
+    let unavailable = gio::SimpleAction::new("keys-unavailable", None);
+    unavailable.set_enabled(false);
+    window.add_action(&unavailable);
+
+    let play = gio::SimpleAction::new("play-macro", Some(glib::VariantTy::UINT32));
+    let weak = Rc::downgrade(viewer);
+    play.connect_activate(move |_, target| {
+        let (Some(v), Some(index)) = (weak.upgrade(), target.and_then(|t| t.get::<u32>())) else { return };
+        if let Ok(index) = usize::try_from(index) {
+            v.play_macro(index);
+        }
+    });
+    window.add_action(&play);
+    let weak = Rc::downgrade(viewer);
+    viewer.window().bar().on_stop(move || {
+        if let Some(v) = weak.upgrade() {
+            v.stop_macro();
+        }
+    });
+
+    let record = gio::SimpleAction::new("record-macro", None);
+    match KeyPlatform::current() {
+        Some(platform) => {
+            let weak = Rc::downgrade(viewer);
+            record.connect_activate(move |_, _| {
+                if let Some(v) = weak.upgrade() {
+                    open_record_macro(&v, platform);
+                }
+            });
+        }
+        None => record.set_enabled(false),
     }
+    window.add_action(&record);
+
+    let manage = gio::SimpleAction::new("manage-keys", None);
+    let weak = Rc::downgrade(viewer);
+    manage.connect_activate(move |_, _| {
+        if let Some(v) = weak.upgrade() {
+            open_manage(&v);
+        }
+    });
+    window.add_action(&manage);
 
     viewer.rebuild_keys_menu();
+}
+
+/// A dialog body: `content` above a right-aligned row of `buttons`, inside a header-bar toolbar view.
+fn dialog_view(content: &[&gtk::Widget], buttons: &[&gtk::Button]) -> adw::ToolbarView {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    row.set_halign(gtk::Align::End);
+    for b in buttons {
+        row.append(*b);
+    }
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 18);
+    body.set_margin_top(12);
+    body.set_margin_bottom(18);
+    body.set_margin_start(18);
+    body.set_margin_end(18);
+    for w in content {
+        body.append(*w);
+    }
+    body.append(&row);
+    let view = adw::ToolbarView::new();
+    view.add_top_bar(&adw::HeaderBar::new());
+    view.set_content(Some(&body));
+    view
+}
+
+fn close_on_click(button: &gtk::Button, dialog: &adw::Dialog) {
+    let dialog = dialog.downgrade();
+    button.connect_clicked(move |_| {
+        if let Some(d) = dialog.upgrade() {
+            d.close();
+        }
+    });
+}
+
+fn event_count(n: usize) -> String {
+    if n == 1 { "1 event".to_owned() } else { format!("{n} events") }
+}
+
+/// The Record macro… dialog: records key presses and releases, with their timing, until Save, Cancel, a bare Esc
+/// or a limit. Recorded keys never reach the remote machine.
+fn open_record_macro(viewer: &Rc<Viewer>, platform: KeyPlatform) {
+    let mapper = KeyMapper { platform, swap_cmd_ctrl: viewer.profile.borrow().swap_cmd_ctrl };
+    let capture = Rc::new(RefCell::new(Some(MacroCapture::new(Instant::now()))));
+
+    let count = gtk::Label::new(Some("Type the keys to record"));
+    count.add_css_class("title-2");
+    let state = gtk::Label::new(Some("Recording… Esc stops"));
+    state.add_css_class("dim-label");
+    state.set_wrap(true);
+    let save = gtk::Button::with_label("Save");
+    save.add_css_class("suggested-action");
+    save.set_sensitive(false);
+    let cancel = gtk::Button::with_label("Cancel");
+    let view = dialog_view(&[count.upcast_ref(), state.upcast_ref()], &[&cancel, &save]);
+    let dialog = adw::Dialog::builder().title("Record macro").content_width(360).child(&view).build();
+
+    let refresh = {
+        let (capture, count, state, save) = (capture.clone(), count.clone(), state.clone(), save.clone());
+        move || {
+            let c = capture.borrow();
+            let Some(c) = c.as_ref() else { return };
+            if !c.is_empty() {
+                count.set_label(&event_count(c.len()));
+            }
+            save.set_sensitive(!c.is_empty());
+            match c.state() {
+                RecordState::Recording => {}
+                RecordState::Stopped => state.set_label("Recording stopped"),
+                RecordState::LimitReached => {
+                    state.set_label(LIMIT_REACHED);
+                    state.remove_css_class("dim-label");
+                    state.add_css_class("error");
+                }
+            }
+        }
+    };
+
+    // Capture phase on the dialog: while recording, every key goes to the recorder and none activates a button or
+    // closes the dialog. Once stopped, keys work the dialog as usual (Esc closes it).
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let on_key = {
+        let (capture, refresh, dialog) = (capture.clone(), refresh.clone(), dialog.downgrade());
+        move |keycode: u32, pressed: bool| -> glib::Propagation {
+            let outcome = {
+                let mut c = capture.borrow_mut();
+                let Some(c) = c.as_mut().filter(|c| c.state() == RecordState::Recording) else {
+                    return glib::Propagation::Proceed;
+                };
+                c.key(mapper, keycode, pressed, Instant::now())
+            };
+            if outcome == CaptureOutcome::Cancel {
+                if let Some(d) = dialog.upgrade() {
+                    d.close();
+                }
+            } else {
+                refresh();
+            }
+            glib::Propagation::Stop
+        }
+    };
+    let on_press = on_key.clone();
+    keys.connect_key_pressed(move |_, _, keycode, _| on_press(keycode, true));
+    keys.connect_key_released(move |_, _, keycode, _| {
+        on_key(keycode, false);
+    });
+    dialog.add_controller(keys);
+
+    // The time limit can pass without a key event: check it every second while recording.
+    let closed = Rc::new(Cell::new(false));
+    {
+        let (capture, closed) = (capture.clone(), closed.clone());
+        glib::timeout_add_seconds_local(1, move || {
+            if closed.get() {
+                return glib::ControlFlow::Break;
+            }
+            let recording = {
+                let mut c = capture.borrow_mut();
+                let Some(c) = c.as_mut() else { return glib::ControlFlow::Break };
+                c.tick(Instant::now());
+                c.state() == RecordState::Recording
+            };
+            refresh();
+            if recording { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
+        });
+    }
+    dialog.connect_closed(move |_| closed.set(true));
+
+    close_on_click(&cancel, &dialog);
+    {
+        let (weak, dialog) = (Rc::downgrade(viewer), dialog.downgrade());
+        save.connect_clicked(move |_| {
+            let Some(v) = weak.upgrade() else { return };
+            let Some(recorded) = capture.borrow_mut().take().filter(|c| !c.is_empty()) else { return };
+            if let Some(d) = dialog.upgrade() {
+                d.close();
+            }
+            glib::spawn_future_local(async move { save_macro(&v, recorded).await });
+        });
+    }
+    viewer.window().track_bar_dialog(&dialog);
+    dialog.present(Some(viewer.window().window()));
+}
+
+/// Asks for a name (default "Macro <n>") and saves the recording to the profile.
+async fn save_macro(viewer: &Rc<Viewer>, recorded: MacroCapture) {
+    let initial = default_macro_name(&viewer.profile.borrow());
+    let Some(name) = ask_name(viewer, "Save macro", &initial, "Save").await else { return };
+    debug!("saving a macro of {} events", recorded.len());
+    viewer.edit_profile(|p| add_macro(p, &name, recorded));
+    viewer.rebuild_keys_menu();
+}
+
+/// Which saved list a Manage… row belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavedKind {
+    Shortcut,
+    Macro,
+}
+
+/// Renames the saved entry at `index`; a blank name or a missing entry changes nothing.
+pub fn rename_saved(profile: &mut Profile, kind: SavedKind, index: usize, name: &str) {
+    let name = name.trim();
+    if name.is_empty() {
+        return;
+    }
+    let slot = match kind {
+        SavedKind::Shortcut => profile.shortcuts.get_mut(index).map(|s| &mut s.name),
+        SavedKind::Macro => profile.macros.get_mut(index).map(|m| &mut m.name),
+    };
+    if let Some(slot) = slot {
+        name.clone_into(slot);
+    }
+}
+
+/// Deletes the saved entry at `index`, if there is one.
+pub fn delete_saved(profile: &mut Profile, kind: SavedKind, index: usize) {
+    match kind {
+        SavedKind::Shortcut if index < profile.shortcuts.len() => drop(profile.shortcuts.remove(index)),
+        SavedKind::Macro if index < profile.macros.len() => drop(profile.macros.remove(index)),
+        _ => {}
+    }
+}
+
+/// The Manage… dialog's two lists.
+struct ManageLists {
+    shortcuts: gtk::ListBox,
+    macros: gtk::ListBox,
+}
+
+/// The Manage… dialog: the saved combinations and macros, each with Rename and Delete.
+fn open_manage(viewer: &Rc<Viewer>) {
+    let page = adw::PreferencesPage::new();
+    let list = |title: &str| {
+        let list = gtk::ListBox::new();
+        list.add_css_class("boxed-list");
+        list.set_selection_mode(gtk::SelectionMode::None);
+        let none = gtk::Label::new(Some("None saved"));
+        none.add_css_class("dim-label");
+        none.set_margin_top(12);
+        none.set_margin_bottom(12);
+        list.set_placeholder(Some(&none));
+        let group = adw::PreferencesGroup::builder().title(title).build();
+        group.add(&list);
+        page.add(&group);
+        list
+    };
+    let lists = Rc::new(ManageLists { shortcuts: list("Combinations"), macros: list("Macros") });
+    let view = adw::ToolbarView::new();
+    view.add_top_bar(&adw::HeaderBar::new());
+    view.set_content(Some(&page));
+    let dialog =
+        adw::Dialog::builder().title("Manage keys").content_width(420).content_height(480).child(&view).build();
+    fill_manage(viewer, &lists);
+    viewer.window().track_bar_dialog(&dialog);
+    dialog.present(Some(viewer.window().window()));
+}
+
+/// Fills the Manage… lists from the profile.
+fn fill_manage(viewer: &Rc<Viewer>, lists: &Rc<ManageLists>) {
+    let profile = viewer.profile();
+    let shortcuts = profile.shortcuts.iter().map(|s| s.name.as_str());
+    let macros = profile.macros.iter().map(|m| m.name.as_str());
+    for (kind, list, names) in [
+        (SavedKind::Shortcut, &lists.shortcuts, shortcuts.collect::<Vec<_>>()),
+        (SavedKind::Macro, &lists.macros, macros.collect()),
+    ] {
+        list.remove_all();
+        for (index, name) in names.into_iter().enumerate() {
+            list.append(&manage_row(viewer, lists, kind, index, name));
+        }
+    }
+}
+
+fn manage_row(
+    viewer: &Rc<Viewer>,
+    lists: &Rc<ManageLists>,
+    kind: SavedKind,
+    index: usize,
+    name: &str,
+) -> adw::ActionRow {
+    // Names are user text, not markup.
+    let row = adw::ActionRow::builder().title(name).use_markup(false).build();
+    let rename = gtk::Button::builder().label("Rename").valign(gtk::Align::Center).css_classes(["flat"]).build();
+    let delete = gtk::Button::builder()
+        .label("Delete")
+        .valign(gtk::Align::Center)
+        .css_classes(["flat", "destructive-action"])
+        .build();
+    row.add_suffix(&rename);
+    row.add_suffix(&delete);
+    {
+        let (weak, lists, name) = (Rc::downgrade(viewer), lists.clone(), name.to_owned());
+        rename.connect_clicked(move |_| {
+            let Some(v) = weak.upgrade() else { return };
+            let (lists, current) = (lists.clone(), name.clone());
+            glib::spawn_future_local(async move {
+                let Some(new) = ask_name(&v, "Rename", &current, "Rename").await else { return };
+                v.edit_profile(|p| rename_saved(p, kind, index, &new));
+                v.rebuild_keys_menu();
+                fill_manage(&v, &lists);
+            });
+        });
+    }
+    {
+        let (weak, lists) = (Rc::downgrade(viewer), lists.clone());
+        delete.connect_clicked(move |_| {
+            let Some(v) = weak.upgrade() else { return };
+            v.edit_profile(|p| delete_saved(p, kind, index));
+            v.rebuild_keys_menu();
+            fill_manage(&v, &lists);
+        });
+    }
+    row
 }
 
 /// The Send combination… dialog: captures one combination from the local keyboard and sends it, optionally saving
@@ -207,21 +756,7 @@ fn open_send_combo(viewer: &Rc<Viewer>, platform: KeyPlatform) {
     for b in [&send, &save] {
         b.set_sensitive(false);
     }
-    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    buttons.set_halign(gtk::Align::End);
-    for b in [&cancel, &save, &send] {
-        buttons.append(b);
-    }
-    let body = gtk::Box::new(gtk::Orientation::Vertical, 18);
-    body.set_margin_top(12);
-    body.set_margin_bottom(18);
-    body.set_margin_start(18);
-    body.set_margin_end(18);
-    body.append(&shown);
-    body.append(&buttons);
-    let view = adw::ToolbarView::new();
-    view.add_top_bar(&adw::HeaderBar::new());
-    view.set_content(Some(&body));
+    let view = dialog_view(&[shown.upcast_ref()], &[&cancel, &save, &send]);
     let dialog = adw::Dialog::builder().title("Send combination").content_width(360).child(&view).build();
 
     // Capture phase on the dialog: every key goes to the capture, none activates a button or closes the dialog.
@@ -259,14 +794,7 @@ fn open_send_combo(viewer: &Rc<Viewer>, platform: KeyPlatform) {
         let capture = capture.clone();
         move || capture.borrow().codes().map(<[_]>::to_vec)
     };
-    {
-        let dialog = dialog.downgrade();
-        cancel.connect_clicked(move |_| {
-            if let Some(d) = dialog.upgrade() {
-                d.close();
-            }
-        });
-    }
+    close_on_click(&cancel, &dialog);
     {
         let (weak, dialog, captured) = (Rc::downgrade(viewer), dialog.downgrade(), captured.clone());
         send.connect_clicked(move |_| {
@@ -288,6 +816,7 @@ fn open_send_combo(viewer: &Rc<Viewer>, platform: KeyPlatform) {
             glib::spawn_future_local(async move { save_shortcut(&v, codes).await });
         });
     }
+    viewer.window().track_bar_dialog(&dialog);
     dialog.present(Some(viewer.window().window()));
 }
 
@@ -300,27 +829,34 @@ fn send_combo(viewer: &Viewer, codes: &[&'static str]) {
 
 /// Asks for a name (default: the combination's label) and saves the shortcut to the profile.
 async fn save_shortcut(viewer: &Rc<Viewer>, codes: Vec<&'static str>) {
-    let label = combo_label(&codes);
-    let dialog = adw::AlertDialog::new(Some("Save combination"), None);
-    dialog.add_responses(&[("cancel", "Cancel"), ("save", "Save")]);
-    dialog.set_response_appearance("save", adw::ResponseAppearance::Suggested);
-    dialog.set_default_response(Some("save"));
+    let Some(name) = ask_name(viewer, "Save combination", &combo_label(&codes), "Save").await else { return };
+    viewer.edit_profile(|p| add_shortcut(p, &name, &codes));
+    viewer.rebuild_keys_menu();
+}
+
+/// A name prompt: `heading`, a Name field holding `initial`, Cancel and `accept`. Counts as a bar dialog while open.
+/// Returns the entered name, or `None` if cancelled.
+async fn ask_name(viewer: &Viewer, heading: &str, initial: &str, accept: &str) -> Option<String> {
+    let dialog = adw::AlertDialog::new(Some(heading), None);
+    dialog.add_responses(&[("cancel", "Cancel"), ("ok", accept)]);
+    dialog.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
+    dialog.set_default_response(Some("ok"));
     dialog.set_close_response("cancel");
-    let name = adw::EntryRow::builder().title("Name").text(&label).activates_default(true).build();
+    let name = adw::EntryRow::builder().title("Name").text(initial).activates_default(true).build();
     let group = adw::PreferencesGroup::new();
     group.add(&name);
     dialog.set_extra_child(Some(&group));
-    if dialog.choose_future(Some(viewer.window().window())).await != "save" {
-        return;
-    }
-    viewer.edit_profile(|p| add_shortcut(p, &name.text(), &codes));
-    viewer.rebuild_keys_menu();
+    viewer.window().track_bar_dialog(&dialog);
+    let response = dialog.choose_future(Some(viewer.window().window())).await;
+    (response == "ok").then(|| name.text().to_string())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use gtk::glib;
-    use kvmd_client::hid::combo::{SavedShortcut, combo_events};
+    use kvmd_client::hid::combo::{MACRO_MAX_DURATION, MacroStep, SavedShortcut, combo_events};
     use kvmd_client::hid::keyboard::KeyPlatform;
 
     use super::*;
@@ -334,6 +870,8 @@ mod tests {
     const ALT: u32 = 56 + 8;
     const F2: u32 = 60 + 8;
     const KEY_A: u32 = 30 + 8;
+    const KEY_B: u32 = 48 + 8;
+    const KEY_C: u32 = 46 + 8;
     const LEFT_META: u32 = 125 + 8;
 
     const LINUX: KeyMapper = KeyMapper { platform: KeyPlatform::Linux, swap_cmd_ctrl: false };
@@ -377,6 +915,39 @@ mod tests {
 
     fn label(model: &gio::MenuModel, i: i32) -> Option<String> {
         attr(model, i, gio::MENU_ATTRIBUTE_LABEL).and_then(|v| v.get::<String>())
+    }
+
+    fn sched(steps: &[(&'static str, bool)]) -> Vec<(Duration, InputEvent)> {
+        steps.iter().map(|&(c, p)| (Duration::from_millis(30), key(c, p))).collect()
+    }
+
+    #[test]
+    fn player_yields_schedule_in_order() {
+        let s = sched(&[("KeyA", true), ("KeyA", false), ("KeyB", true), ("KeyB", false)]);
+        let mut player = MacroPlayer::new(s.clone());
+        assert_eq!(player.next_delay(), Some(Duration::from_millis(30)));
+        let played: Vec<_> = player.by_ref().collect();
+        assert_eq!(played, s);
+        assert_eq!(player.next_delay(), None);
+    }
+
+    #[test]
+    fn stopping_playback_releases_held_keys() {
+        let s = sched(&[("ControlLeft", true), ("AltLeft", true), ("AltLeft", false), ("ControlLeft", false)]);
+        let mut player = MacroPlayer::new(s);
+        player.next();
+        player.next();
+        assert_eq!(player.stop(), vec![key("AltLeft", false), key("ControlLeft", false)]);
+        assert_eq!(player.next(), None);
+        assert_eq!(player.stop(), vec![]);
+    }
+
+    #[test]
+    fn stopping_after_completion_releases_nothing() {
+        let s = sched(&[("ControlLeft", true), ("AltLeft", true), ("AltLeft", false), ("ControlLeft", false)]);
+        let mut player = MacroPlayer::new(s);
+        assert_eq!(player.by_ref().count(), 4);
+        assert_eq!(player.stop(), vec![]);
     }
 
     #[test]
@@ -572,5 +1143,243 @@ mod tests {
         // A blank name falls back to the label.
         assert_eq!(label(&saved, 1).as_deref(), Some("Super + L"));
         assert_eq!(target(&saved, 1).as_deref(), Some("MetaLeft+KeyL"));
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// Records `keys` (hardware keycode, pressed) 100 ms apart through the dialog's capture.
+    fn record(mapper: KeyMapper, keys: &[(u32, bool)]) -> (MacroCapture, Instant) {
+        let start = Instant::now();
+        let mut c = MacroCapture::new(start);
+        let mut at = start;
+        for &(keycode, pressed) in keys {
+            at += ms(100);
+            assert_eq!(c.key(mapper, keycode, pressed, at), CaptureOutcome::Continue);
+        }
+        (c, at)
+    }
+
+    fn typed_abc() -> Vec<(u32, bool)> {
+        [KEY_A, KEY_B, KEY_C].iter().flat_map(|&k| [(k, true), (k, false)]).collect()
+    }
+
+    fn saved(name: &str, steps: &[(&str, bool)]) -> SavedMacro {
+        SavedMacro {
+            name: name.into(),
+            steps: steps.iter().map(|&(c, p)| MacroStep { code: c.into(), pressed: p, delay_ms: 30 }).collect(),
+        }
+    }
+
+    #[test]
+    fn recorded_abc_saves_round_trips_and_is_listed() {
+        let (c, _) = record(LINUX, &typed_abc());
+        assert_eq!(c.len(), 6);
+        assert_eq!(c.state(), RecordState::Recording);
+        let mut p = profile();
+        add_macro(&mut p, "abc", c);
+        let (blank, _) = record(LINUX, &[(KEY_A, true), (KEY_A, false)]);
+        add_macro(&mut p, "  ", blank);
+
+        let d = tempfile::tempdir().unwrap();
+        let store = ProfileStore::new(d.path().join("profiles.toml"));
+        store.upsert(&p).unwrap();
+        let loaded = store.get("work").unwrap().unwrap();
+        assert_eq!(loaded, p);
+        let m = &loaded.macros[0];
+        let events: Vec<_> = m.schedule().unwrap().into_iter().map(|(_, ev)| ev).collect();
+        assert_eq!(
+            events,
+            vec![
+                key("KeyA", true),
+                key("KeyA", false),
+                key("KeyB", true),
+                key("KeyB", false),
+                key("KeyC", true),
+                key("KeyC", false),
+            ]
+        );
+        assert!(m.steps.iter().all(|s| s.delay_ms == 100));
+        assert_eq!(loaded.macros[1].name, "Macro 2");
+
+        let macros = section(&keys_menu(&loaded), 2);
+        assert_eq!(macros.n_items(), 2);
+        assert_eq!(label(&macros, 0).as_deref(), Some("abc"));
+        assert_eq!(action(&macros, 0).as_deref(), Some("win.play-macro"));
+        assert_eq!(attr(&macros, 0, gio::MENU_ATTRIBUTE_TARGET).and_then(|v| v.get::<u32>()), Some(0));
+        assert_eq!(attr(&macros, 1, gio::MENU_ATTRIBUTE_TARGET).and_then(|v| v.get::<u32>()), Some(1));
+    }
+
+    #[test]
+    fn recording_never_reaches_the_remote() {
+        let mut session = PressedTracker::new();
+        let mut c = MacroCapture::new(Instant::now());
+        for (keycode, pressed) in typed_abc() {
+            let (sent, _) = route_key(LINUX, &mut session, keycode, pressed, true, BarUse::default());
+            assert!(sent.is_empty());
+            c.key(LINUX, keycode, pressed, Instant::now());
+        }
+        assert_eq!(c.len(), 6);
+    }
+
+    #[test]
+    fn recording_stores_codes_after_the_mapper() {
+        let swapped = KeyMapper { platform: KeyPlatform::Linux, swap_cmd_ctrl: true };
+        let (c, _) = record(swapped, &[(LEFT_META, true), (KEY_A, true), (KEY_A, false), (LEFT_META, false)]);
+        let codes: Vec<_> = c.finish("m".into()).steps.into_iter().map(|s| (s.code, s.pressed)).collect();
+        assert_eq!(
+            codes,
+            vec![
+                ("ControlLeft".into(), true),
+                ("KeyA".into(), true),
+                ("KeyA".into(), false),
+                ("ControlLeft".into(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn bare_esc_cancels_an_empty_recording() {
+        let mut c = MacroCapture::new(Instant::now());
+        assert_eq!(c.key(LINUX, ESC, true, Instant::now()), CaptureOutcome::Cancel);
+        assert!(c.is_empty());
+    }
+
+    #[test]
+    fn bare_esc_stops_a_recording_without_being_recorded() {
+        let (mut c, at) = record(LINUX, &typed_abc());
+        assert_eq!(c.key(LINUX, ESC, true, at), CaptureOutcome::Continue);
+        assert_eq!(c.state(), RecordState::Stopped);
+        // Nothing more is recorded once stopped, not even Esc's release.
+        c.key(LINUX, ESC, false, at);
+        c.key(LINUX, KEY_A, true, at);
+        assert_eq!(c.len(), 6);
+    }
+
+    #[test]
+    fn esc_within_a_chord_is_recorded() {
+        let (c, _) = record(LINUX, &[(CTRL, true), (ESC, true), (ESC, false), (CTRL, false)]);
+        assert_eq!(c.state(), RecordState::Recording);
+        let codes: Vec<_> = c.finish("m".into()).steps.into_iter().map(|s| s.code).collect();
+        assert_eq!(codes, ["ControlLeft", "Escape", "Escape", "ControlLeft"]);
+    }
+
+    #[test]
+    fn recording_stops_at_the_time_limit() {
+        let start = Instant::now();
+        let mut c = MacroCapture::new(start);
+        c.key(LINUX, KEY_A, true, start + ms(10));
+        assert!(!c.tick(start + Duration::from_secs(299)));
+        assert!(c.tick(start + MACRO_MAX_DURATION));
+        assert_eq!(c.state(), RecordState::LimitReached);
+        assert!(!c.tick(start + MACRO_MAX_DURATION), "reported once");
+        c.key(LINUX, KEY_A, false, start + MACRO_MAX_DURATION);
+        assert_eq!(c.len(), 1);
+    }
+
+    #[test]
+    fn recording_stops_at_the_event_limit() {
+        let start = Instant::now();
+        let mut c = MacroCapture::new(start);
+        for i in 0..MACRO_MAX_EVENTS / 2 {
+            assert_eq!(c.state(), RecordState::Recording, "event {i}");
+            c.key(LINUX, KEY_A, true, start);
+            c.key(LINUX, KEY_A, false, start);
+        }
+        assert_eq!(c.len(), MACRO_MAX_EVENTS);
+        assert_eq!(c.state(), RecordState::LimitReached);
+    }
+
+    #[test]
+    fn unplayable_macros_are_disabled() {
+        let mut p = profile();
+        let mut long = saved("Long", &[]);
+        long.steps = (0..=MACRO_MAX_EVENTS)
+            .map(|i| MacroStep { code: "KeyA".into(), pressed: i % 2 == 0, delay_ms: 30 })
+            .collect();
+        p.macros = vec![saved("Odd", &[("Bogus", true)]), long, saved("Empty", &[])];
+        assert!(playable_schedule(&p.macros[1]).is_none());
+        assert!(p.macros[1].schedule().is_some(), "only the limit makes it unplayable");
+        let macros = section(&keys_menu(&p), 2);
+        assert_eq!(macros.n_items(), 3);
+        for i in 0..3 {
+            assert_eq!(action(&macros, i).as_deref(), Some("win.keys-unavailable"));
+            assert_eq!(target(&macros, i), None);
+        }
+        let tip = |i| attr(&macros, i, "tooltip").and_then(|v| v.get::<String>());
+        assert_eq!(tip(0).as_deref(), Some(UNAVAILABLE_TOOLTIP));
+        assert_eq!(tip(1).as_deref(), Some("Too many events to play"));
+    }
+
+    #[test]
+    fn starting_a_second_macro_stops_the_first_releases_first() {
+        let first = saved("first", &[("ControlLeft", true), ("KeyC", true), ("KeyC", false), ("ControlLeft", false)]);
+        let second = saved("second", &[("KeyB", true), ("KeyB", false)]);
+        let mut playback = Playback::default();
+        assert!(!playback.is_playing());
+        assert!(playback.start(&first, first.schedule().unwrap()).is_empty());
+        assert_eq!(playback.next_event(), Some(key("ControlLeft", true)));
+        assert_eq!(playback.next_event(), Some(key("KeyC", true)));
+        // What `Viewer::play_macro` sends, in order: the first macro's releases, then the second's steps.
+        let mut sent = playback.start(&second, second.schedule().unwrap());
+        while playback.next_delay().is_some() {
+            sent.extend(playback.next_event());
+        }
+        assert_eq!(sent, vec![key("KeyC", false), key("ControlLeft", false), key("KeyB", true), key("KeyB", false)]);
+        assert_eq!(playback.stop(), Some(vec![]));
+        assert_eq!(playback.stop(), None);
+    }
+
+    #[test]
+    fn stopping_mid_play_releases_every_held_key() {
+        let m = saved("m", &[("ShiftLeft", true), ("KeyA", true), ("ControlLeft", true), ("KeyA", false)]);
+        let mut playback = Playback::default();
+        playback.start(&m, m.schedule().unwrap());
+        for _ in 0..4 {
+            playback.next_event();
+        }
+        assert_eq!(playback.stop(), Some(vec![key("ControlLeft", false), key("ShiftLeft", false)]));
+        assert!(!playback.is_playing());
+        assert_eq!(playback.next_event(), None);
+    }
+
+    #[test]
+    fn deleting_the_playing_macro_stops_it() {
+        let a = saved("a", &[("KeyA", true), ("KeyA", false)]);
+        let b = saved("b", &[("KeyB", true), ("KeyB", false)]);
+        let mut p = profile();
+        p.macros = vec![a.clone(), b.clone()];
+        let mut playback = Playback::default();
+        playback.start(&b, b.schedule().unwrap());
+        playback.next_event();
+        rename_saved(&mut p, SavedKind::Macro, 1, "renamed");
+        assert_eq!(playback.stop_if_removed(&p.macros), None, "a rename keeps it playing");
+        delete_saved(&mut p, SavedKind::Macro, 0);
+        assert_eq!(playback.stop_if_removed(&p.macros), None, "another macro's deletion keeps it playing");
+        delete_saved(&mut p, SavedKind::Macro, 0);
+        assert_eq!(playback.stop_if_removed(&p.macros), Some(vec![key("KeyB", false)]));
+        assert!(!playback.is_playing());
+    }
+
+    #[test]
+    fn rename_and_delete_saved_entries() {
+        let mut p = profile();
+        add_shortcut(&mut p, "One", &["KeyA"]);
+        add_shortcut(&mut p, "Two", &["KeyB"]);
+        p.macros = vec![saved("M", &[("KeyA", true)])];
+        rename_saved(&mut p, SavedKind::Shortcut, 1, "  Second ");
+        rename_saved(&mut p, SavedKind::Shortcut, 0, "   ");
+        rename_saved(&mut p, SavedKind::Macro, 0, "Mac");
+        rename_saved(&mut p, SavedKind::Macro, 5, "nope");
+        assert_eq!(p.shortcuts.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["One", "Second"]);
+        assert_eq!(p.macros[0].name, "Mac");
+        delete_saved(&mut p, SavedKind::Shortcut, 0);
+        delete_saved(&mut p, SavedKind::Macro, 3);
+        assert_eq!(p.shortcuts.len(), 1);
+        assert_eq!(p.shortcuts[0].name, "Second");
+        assert_eq!(p.macros.len(), 1);
+        delete_saved(&mut p, SavedKind::Macro, 0);
+        assert!(p.macros.is_empty());
     }
 }

@@ -29,6 +29,12 @@ fn pointer_forwarded(viewer: &Viewer) -> bool {
     pointer_enabled(viewer) && forward_pointer(viewer.bar_use())
 }
 
+/// Whether a local key or button event stops the playing macro: any press while one plays. That press is consumed,
+/// never forwarded; releases are routed as usual (the consumed press left nothing held to release).
+pub(crate) fn stops_macro(playing: bool, pressed: bool) -> bool {
+    playing && pressed
+}
+
 /// Routes one key press or release. Presses reach the remote machine only when no dialog is visible and no bar
 /// popover is open; releases of held keys always do, so nothing sticks. With a dialog or popover up the key is
 /// left to it (arrows, Enter and Esc navigate or close the popover). Returns the events to send and whether
@@ -80,6 +86,10 @@ fn attach_keyboard(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<Ref
     let handle = {
         let (viewer, window, tracker) = (viewer.clone(), win.window().clone(), tracker.clone());
         move |keycode: u32, pressed: bool| -> glib::Propagation {
+            if stops_macro(viewer.macro_playing(), pressed) {
+                viewer.stop_macro();
+                return glib::Propagation::Stop;
+            }
             let dialog = window.visible_dialog().is_some();
             let mapper = KeyMapper { platform, swap_cmd_ctrl: viewer.profile.borrow().swap_cmd_ctrl };
             let (events, propagation) =
@@ -134,7 +144,14 @@ fn attach_mouse(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<RefCel
     {
         let (viewer, picture, tracker, held) = (viewer.clone(), picture.clone(), tracker.clone(), held.clone());
         click.connect_pressed(move |g, _, x, y| {
-            if is_touch(g) || !pointer_forwarded(&viewer) {
+            if is_touch(g) {
+                return;
+            }
+            if stops_macro(viewer.macro_playing(), true) {
+                viewer.stop_macro();
+                return;
+            }
+            if !pointer_forwarded(&viewer) {
                 return;
             }
             let Some(button) = MouseButton::from_gdk_button(g.current_button()) else { return };
@@ -190,6 +207,11 @@ fn attach_touch(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<RefCel
             (viewer.clone(), picture.clone(), tracker.clone(), forwarding.clone());
         drag.connect_drag_begin(move |_, x, y| {
             viewer.window().note_touch();
+            if stops_macro(viewer.macro_playing(), true) {
+                viewer.stop_macro();
+                forwarding.set(false);
+                return;
+            }
             let hid_bar = viewer.window().tap_outside_bar();
             forwarding.set(!hid_bar && pointer_forwarded(&viewer));
             if !forwarding.get() {
@@ -346,6 +368,17 @@ mod tests {
         let (events, prop) = route_key(MAPPER, &mut t, KEY_A, true, true, IDLE);
         assert!(events.is_empty());
         assert_eq!(prop, glib::Propagation::Proceed);
+    }
+
+    #[test]
+    fn a_press_while_a_macro_plays_stops_it_and_is_consumed() {
+        assert!(stops_macro(true, true));
+        assert!(!stops_macro(true, false), "releases are routed as usual");
+        assert!(!stops_macro(false, true));
+        // The consumed press never reached the tracker, so its release later sends nothing.
+        let mut t = PressedTracker::new();
+        let (events, _) = route_key(MAPPER, &mut t, KEY_A, false, false, IDLE);
+        assert!(events.is_empty());
     }
 
     #[test]
