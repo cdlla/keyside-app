@@ -298,6 +298,47 @@ mod tests {
     }
 
     #[test]
+    fn saved_entries_with_missing_fields_load_disabled_and_save() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("p.toml");
+        let text = "[[profile]]\nname = \"a\"\nhost = \"h\"\nuser = \"u\"\n\
+            [[profile.shortcut]]\nname = \"No keys\"\n\
+            [[profile.shortcut]]\nname = \"Copy\"\nkeys = [\"ControlLeft\", \"KeyC\"]\n\
+            [[profile.shortcut]]\nkeys = [\"KeyA\"]\n\
+            [[profile.macro]]\nname = \"No steps\"\n\
+            [[profile.macro]]\nname = \"No pressed\"\n[[profile.macro.steps]]\ncode = \"KeyA\"\ndelay_ms = 5\n\
+            [[profile.macro]]\nname = \"No code\"\n[[profile.macro.steps]]\npressed = true\ndelay_ms = 5\n\
+            [[profile.macro]]\nname = \"No delay\"\n[[profile.macro.steps]]\ncode = \"KeyA\"\npressed = true\n\
+            [[profile.macro.steps]]\ncode = \"KeyA\"\npressed = false\n\
+            [[profile.macro]]\nname = \"Hi\"\n[[profile.macro.steps]]\ncode = \"KeyH\"\npressed = true\ndelay_ms = 0\n\
+            [[profile.macro.steps]]\ncode = \"KeyH\"\npressed = false\ndelay_ms = 30\n\
+            [[profile]]\nname = \"b\"\nhost = \"h2\"\nuser = \"u\"\n";
+        std::fs::write(&path, text).unwrap();
+        let s = ProfileStore::new(path);
+        let list = s.list().unwrap();
+        assert_eq!(list.len(), 2, "every profile still loads");
+        let a = &list[0];
+        // The broken entries load disabled; the good ones still work.
+        assert_eq!(a.shortcuts[0].resolve(), None);
+        assert_eq!(a.shortcuts[1].resolve(), Some(vec!["ControlLeft", "KeyC"]));
+        assert_eq!(a.shortcuts[2].name, "");
+        assert_eq!(a.shortcuts[2].resolve(), Some(vec!["KeyA"]));
+        assert!(a.macros[0].schedule().is_none());
+        assert!(a.macros[1].schedule().is_none(), "a step without `pressed` disables its macro");
+        assert!(a.macros[2].schedule().is_none());
+        assert_eq!(a.macros[3].schedule().map(|s| s.len()), Some(2), "a missing delay is the shortest gap");
+        assert_eq!(a.macros[4].schedule().map(|s| s.len()), Some(2));
+        // Saving still works, and the saved file loads again with the same entries.
+        let mut b = list[1].clone();
+        b.port = 8443;
+        s.upsert(&b).unwrap();
+        let again = s.list().unwrap();
+        assert_eq!(again[0], list[0]);
+        assert_eq!(again[1], b);
+        assert!(again[0].macros[1].schedule().is_none(), "still disabled after a save");
+    }
+
+    #[test]
     fn missing_file_lists_empty() {
         let d = tempfile::tempdir().unwrap();
         assert!(ProfileStore::new(d.path().join("p.toml")).list().unwrap().is_empty());

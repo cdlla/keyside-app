@@ -71,8 +71,10 @@ pub fn ctrl_alt_f(n: u8) -> [&'static str; 3] {
     ["ControlLeft", "AltLeft", F[usize::from(n) - 1]]
 }
 
-/// A user-saved key combination, stored by key code.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+/// A user-saved key combination, stored by key code. A field missing from a hand-edited file loads empty, which
+/// leaves the entry disabled rather than failing the whole file.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
 pub struct SavedShortcut {
     pub name: String,
     pub keys: Vec<String>,
@@ -89,15 +91,39 @@ impl SavedShortcut {
 }
 
 /// One recorded key event; `delay_ms` is the wait before it.
+///
+/// Loads from a hand-edited file even with fields missing: a missing `delay_ms` is no wait (the shortest gap), and
+/// a step without `code` or `pressed` has no usable key, so its macro shows disabled. (Without `pressed` the step's
+/// code is dropped: guessing press or release would play something the user never recorded.)
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(from = "StoredStep")]
 pub struct MacroStep {
     pub code: String,
     pub pressed: bool,
     pub delay_ms: u32,
 }
 
-/// A recorded key sequence.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+/// A `MacroStep` as read from the file, every field optional.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct StoredStep {
+    code: String,
+    pressed: Option<bool>,
+    delay_ms: u32,
+}
+
+impl From<StoredStep> for MacroStep {
+    fn from(s: StoredStep) -> Self {
+        match s.pressed {
+            Some(pressed) => MacroStep { code: s.code, pressed, delay_ms: s.delay_ms },
+            None => MacroStep { code: String::new(), pressed: false, delay_ms: s.delay_ms },
+        }
+    }
+}
+
+/// A recorded key sequence. A field missing from a hand-edited file loads empty, which leaves the macro disabled.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
 pub struct SavedMacro {
     pub name: String,
     pub steps: Vec<MacroStep>,
