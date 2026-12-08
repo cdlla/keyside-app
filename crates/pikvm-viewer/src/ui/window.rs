@@ -741,10 +741,6 @@ impl ViewerWindow {
     pub fn window(&self) -> &adw::ApplicationWindow {
         &self.window
     }
-
-    pub fn set_fullscreen(&self, on: bool) {
-        self.window.set_fullscreened(on);
-    }
 }
 
 #[cfg(test)]
