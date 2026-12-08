@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::extract::ws::{Message, WebSocket};
 use serde_json::{Value, json};
+use tokio::sync::broadcast;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::annexb::AccessUnit;
@@ -55,7 +56,6 @@ pub(crate) enum RtcEvent {
 }
 
 /// What the fake Janus records and the options it serves with.
-#[derive(Default)]
 pub(crate) struct JanusState {
     pub opts: JanusOptions,
     pub offer_sdp: Option<String>,
@@ -65,6 +65,23 @@ pub(crate) struct JanusState {
     pub sessions: AtomicUsize,
     pub key_requests: AtomicUsize,
     pub ids: AtomicUsize,
+    /// Asks every open socket to hang its handle up, as Janus does when the media path dies.
+    pub hangups: broadcast::Sender<()>,
+}
+
+impl Default for JanusState {
+    fn default() -> Self {
+        JanusState {
+            opts: JanusOptions::default(),
+            offer_sdp: None,
+            media: None,
+            requests: Mutex::default(),
+            sessions: AtomicUsize::default(),
+            key_requests: AtomicUsize::default(),
+            ids: AtomicUsize::default(),
+            hangups: broadcast::channel(4).0,
+        }
+    }
 }
 
 struct SessionGuard<'a>(&'a JanusState);
@@ -196,6 +213,14 @@ impl Conn {
 }
 
 impl Conn {
+    /// Janus's unsolicited `hangup` for the current handle, stopping its media.
+    fn hangup(&mut self) -> Option<Value> {
+        let (s, h) = (self.session?, self.handle?);
+        self.watched = false;
+        self.stop_media();
+        Some(json!({"janus": "hangup", "session_id": s, "sender": h, "reason": "Close PC"}))
+    }
+
     /// The session in the request must be the live one.
     fn check_session(&self, req: &Value, tx: &str) -> Result<u64, Value> {
         match (self.session, req["session_id"].as_u64()) {
@@ -365,6 +390,7 @@ pub(crate) async fn serve(mut socket: WebSocket, st: &JanusState) {
     let _guard = SessionGuard(st);
     let (events_tx, mut events): (_, UnboundedReceiver<RtcEvent>) = unbounded_channel();
     let mut conn = Conn::new(events_tx);
+    let mut hangups = st.hangups.subscribe();
     loop {
         let out = tokio::select! {
             msg = socket.recv() => {
@@ -383,6 +409,7 @@ pub(crate) async fn serve(mut socket: WebSocket, st: &JanusState) {
             }
             // The sender lives in `conn`, so the channel never closes while this loop runs.
             Some(ev) = events.recv() => conn.frame_for(ev).into_iter().collect(),
+            Ok(()) = hangups.recv() => conn.hangup().into_iter().collect(),
         };
         for v in out {
             if socket.send(Message::text(v.to_string())).await.is_err() {

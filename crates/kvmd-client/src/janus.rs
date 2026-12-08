@@ -48,6 +48,35 @@ pub enum WebRtcEvent {
     Started,
 }
 
+/// The STUN server a WebRTC leg to `host` should use: none when `host` is on the local network or a VPN (a
+/// private, CGNAT, link-local or loopback IP literal, an IPv6 ULA, or a `.local` name), where host candidates
+/// suffice and resolving the server would only delay ICE; otherwise the one the device `offered`.
+pub fn stun_for(host: &str, offered: Option<String>) -> Option<String> {
+    use std::net::{IpAddr, Ipv4Addr};
+    fn local_v4(ip: Ipv4Addr) -> bool {
+        let [a, b, ..] = ip.octets();
+        ip.is_private() || ip.is_loopback() || ip.is_link_local() || (a == 100 && b & 0xc0 == 64)
+    }
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let host = host.split('%').next().unwrap_or(host);
+    let local = match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => local_v4(ip),
+        Ok(IpAddr::V6(ip)) => {
+            let first = ip.segments()[0];
+            ip.is_loopback()
+                || first & 0xfe00 == 0xfc00
+                || first & 0xffc0 == 0xfe80
+                || ip.to_ipv4_mapped().is_some_and(local_v4)
+        }
+        Err(_) => host.trim_end_matches('.').to_ascii_lowercase().ends_with(".local"),
+    };
+    if local && offered.is_some() {
+        tracing::debug!("not using the STUN server for {host}: a local address");
+        return None;
+    }
+    offered
+}
+
 fn connection_failed() -> Error {
     Error::Unreachable("connection failed".into())
 }
@@ -280,6 +309,8 @@ async fn signalling(
             }
             frame = j.recv() => {
                 let Some(v) = frame? else { return Err(Error::Unreachable("connection closed".into())) };
+                let handle = j.handle;
+                let ours = |v: &Value| v["sender"].as_u64() == Some(handle);
                 if let Some(reason) = error_of(&v) {
                     tracing::debug!("janus error: {reason}");
                     return Err(connection_failed());
@@ -300,10 +331,66 @@ async fn signalling(
                         on_event(WebRtcEvent::Started);
                         j.plugin_message(json!({"request": "key_required"}), None).await?;
                     }
-                    // ack, webrtcup, media, slowlink, ...
+                    // The media path is up now; a keyframe asked for before may have been sent into nothing.
+                    Some("webrtcup") if ours(&v) => {
+                        j.plugin_message(json!({"request": "key_required"}), None).await?;
+                    }
+                    Some(kind @ ("hangup" | "detached")) if ours(&v) => {
+                        tracing::debug!("janus {kind}: {}", v["reason"]);
+                        return Err(connection_failed());
+                    }
+                    // ack, media, slowlink, ...
                     _ => {}
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stun_for;
+
+    #[test]
+    fn stun_skipped_on_local_hosts() {
+        let offered = || Some("stun:stun.l.google.com:19302".to_string());
+        for host in [
+            "10.1.2.3",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.10",
+            "100.64.0.1",
+            "100.127.255.254",
+            "169.254.1.1",
+            "127.0.0.1",
+            "::1",
+            "[::1]",
+            "fd12:3456::1",
+            "fc00::1",
+            "fe80::1",
+            "fe80::1%en0",
+            "::ffff:192.168.1.1",
+            "pikvm.local",
+            "PiKVM.Local.",
+        ] {
+            assert_eq!(stun_for(host, offered()), None, "{host}");
+        }
+    }
+
+    #[test]
+    fn stun_kept_on_other_hosts() {
+        let offered = || Some("stun:stun.l.google.com:19302".to_string());
+        for host in [
+            "8.8.8.8",
+            "172.32.0.1",
+            "100.128.0.1",
+            "100.63.255.255",
+            "2001:db8::1",
+            "pikvm.example.com",
+            "localdomain",
+        ] {
+            assert_eq!(stun_for(host, offered()), offered(), "{host}");
+        }
+        assert_eq!(stun_for("8.8.8.8", None), None);
     }
 }

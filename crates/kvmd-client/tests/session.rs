@@ -334,9 +334,8 @@ async fn auto_falls_to_webrtc_when_no_h264_media() {
     .await;
     rec.wait_for(starting(StreamKind::WebRtc), secs(2)).await;
     rec.wait_for(offer, secs(5)).await;
-    assert!(
-        rec.count(|e| matches!(e, SessionEvent::WebRtcOffer { sdp, stun: Some(_), .. } if sdp.contains("H264"))) == 1
-    );
+    // The fake offers a public STUN server; a loopback host doesn't use it.
+    assert!(rec.count(|e| matches!(e, SessionEvent::WebRtcOffer { sdp, stun: None, .. } if sdp.contains("H264"))) == 1);
     h.webrtc_answer(legs(&rec, StreamKind::WebRtc)[0], "v=0\r\nanswer".into());
     rec.wait_for(|e| matches!(e, SessionEvent::WebRtcCandidate { mline: 0, .. }), secs(5)).await;
     sink.seen();
@@ -491,9 +490,11 @@ fn start_requests(f: &FakeKvmd) -> usize {
     f.janus_requests().iter().filter(|r| r["body"]["request"] == "start").count()
 }
 
-/// Fixed WebRTC: the first leg times out (1 s in `fast()`) and the retry starts as a second leg.
+/// Fixed WebRTC: the first leg is answered, times out (1 s in `fast()`) and the retry starts as a second leg.
 async fn webrtc_retry(ep: &Endpoint, pin: &Fingerprint) -> (SessionHandle, Recorder, LegId, LegId) {
     let (h, rec, _sink) = spawn(with_mode(ep, pin, StreamMode::WebRtc));
+    rec.wait_for(offer, secs(5)).await;
+    h.webrtc_answer(legs(&rec, StreamKind::WebRtc)[0], "v=0\r\nfirst".into());
     rec.wait_for(failed, secs(5)).await;
     rec.wait_for_count(starting(StreamKind::WebRtc), 2, secs(2)).await;
     let ids = legs(&rec, StreamKind::WebRtc);
@@ -528,13 +529,15 @@ async fn stale_webrtc_failed_is_ignored() {
 async fn stale_answer_is_ignored() {
     let (f, ep, pin) = common::start(Default::default()).await;
     let (h, _rec, old, new) = webrtc_retry(&ep, &pin).await;
+    // The first leg's own answer was the only one so far.
+    assert_eq!(start_requests(&f), 1);
     h.webrtc_answer(old, "v=0\r\nstale".into());
     tokio::time::sleep(ms(300)).await;
-    assert_eq!(start_requests(&f), 0);
+    assert_eq!(start_requests(&f), 1);
     h.webrtc_answer(new, "v=0\r\nanswer".into());
-    wait_until(|| start_requests(&f) == 1, secs(2)).await;
+    wait_until(|| start_requests(&f) == 2, secs(2)).await;
     let starts: Vec<_> = f.janus_requests().into_iter().filter(|r| r["body"]["request"] == "start").collect();
-    assert_eq!(starts[0]["jsep"]["sdp"], "v=0\r\nanswer");
+    assert_eq!(starts[1]["jsep"]["sdp"], "v=0\r\nanswer");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -545,6 +548,9 @@ async fn stale_frame_report_is_ignored() {
     let direct = legs(&rec, StreamKind::Direct)[0];
     h.set_stream(StreamMode::WebRtc);
     rec.wait_for(starting(StreamKind::WebRtc), secs(2)).await;
+    let webrtc = legs(&rec, StreamKind::WebRtc)[0];
+    rec.wait_for(offer_for(webrtc), secs(5)).await;
+    h.webrtc_answer(webrtc, "v=0\r\nanswer".into());
     let started = std::time::Instant::now();
     // Late frames of the old branch keep arriving while the WebRTC leg waits for its first frame.
     while started.elapsed() < ms(800) {
@@ -584,4 +590,76 @@ async fn sink_is_told_each_leg_before_its_first_frame() {
     let log = log.lock().unwrap().clone();
     assert_eq!(log[0], format!("begin Direct {leg:?}"), "{log:?}");
     h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn silent_network_loss_never_offers_auto() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let (_h, rec, _sink) = spawn(with_mode(&ep, &pin, StreamMode::Direct));
+    rec.wait_for(active(StreamKind::Direct), secs(5)).await;
+    // The network goes silent: no pongs on either socket and no frames. The media heartbeat (5 pings) ends the
+    // leg well before `/api/ws` gives up (15 pings), and every retry fails the same way.
+    f.set_answer_pings(false);
+    f.set_paused(true);
+    rec.wait_for(|e| matches!(e, SessionEvent::Status(SessionStatus::Reconnecting { attempt: 2, .. })), secs(5)).await;
+    let seen = rec.0.lock().unwrap().clone();
+    assert_eq!(
+        seen.iter().filter(|e| matches!(e, SessionEvent::StreamFailed { offer_auto: true, .. })).count(),
+        0,
+        "{seen:#?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failure_count_resets_on_reconnect() {
+    let (f, ep, pin) = common::start(FakeOptions { offer_h264: false, ..Default::default() }).await;
+    let config = SessionConfig {
+        timing: Timing { backoff_unit: secs(1), ..common::fast() },
+        ..with_mode(&ep, &pin, StreamMode::Direct)
+    };
+    let (_h, rec, _sink) = spawn(config);
+    rec.wait_for(failed, secs(5)).await;
+    // One failure, then the connection drops before the retry.
+    f.drop_connections();
+    rec.wait_for(|e| matches!(e, SessionEvent::Status(SessionStatus::Reconnecting { .. })), secs(2)).await;
+    rec.wait_for_count(failed, 2, secs(5)).await;
+    let seen = rec.0.lock().unwrap().clone();
+    let fails: Vec<_> = seen.iter().filter(|e| failed(e)).collect();
+    assert!(fails.iter().all(|e| matches!(e, SessionEvent::StreamFailed { offer_auto: false, .. })), "{seen:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn webrtc_start_timeout_counts_from_the_answer() {
+    let (_f, ep, pin) = common::start(Default::default()).await;
+    let (h, rec, _sink) = spawn(with_mode(&ep, &pin, StreamMode::WebRtc));
+    rec.wait_for(offer, secs(5)).await;
+    // Longer than webrtc_first_frame_timeout (1 s in `fast()`) without an answer: signalling has its own bounds.
+    tokio::time::sleep(ms(1500)).await;
+    assert_eq!(rec.count(failed), 0);
+    let answered = std::time::Instant::now();
+    h.webrtc_answer(legs(&rec, StreamKind::WebRtc)[0], "v=0\r\nanswer".into());
+    rec.wait_for(failed, secs(5)).await;
+    assert!(answered.elapsed() >= ms(900), "failed too early: {:?}", answered.elapsed());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn webrtc_key_requests_repeat_until_live() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let timing = Timing {
+        webrtc_first_frame_timeout: secs(10),
+        live_nudge_after: secs(10),
+        webrtc_key_every: ms(200),
+        ..common::fast()
+    };
+    let (h, rec, sink) = spawn(SessionConfig { timing, ..with_mode(&ep, &pin, StreamMode::WebRtc) });
+    rec.wait_for(offer, secs(5)).await;
+    h.webrtc_answer(legs(&rec, StreamKind::WebRtc)[0], "v=0\r\nanswer".into());
+    // `started` and `webrtcup` ask once each; the session keeps asking while no frame arrives.
+    wait_until(|| f.janus_key_requests() >= 4, secs(3)).await;
+    sink.seen();
+    rec.wait_for(active(StreamKind::WebRtc), secs(2)).await;
+    tokio::time::sleep(ms(100)).await;
+    let live = f.janus_key_requests();
+    tokio::time::sleep(ms(800)).await;
+    assert_eq!(f.janus_key_requests(), live);
 }

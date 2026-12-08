@@ -116,9 +116,10 @@ async fn key_required_after_start() {
     let (f, ep, pin, t) = setup(Default::default()).await;
     let (events, ctl, task) = spawn_webrtc(&ep, &pin, Some(t), false);
     answer_and_start(&events, &ctl).await;
-    wait_until(|| f.janus_key_requests() == 1, secs(5)).await;
-    ctl.send(WebRtcCtl::KeyRequired).unwrap();
+    // `started` and `webrtcup` each ask once.
     wait_until(|| f.janus_key_requests() == 2, secs(5)).await;
+    ctl.send(WebRtcCtl::KeyRequired).unwrap();
+    wait_until(|| f.janus_key_requests() == 3, secs(5)).await;
     drop(ctl);
     assert!(task.await.unwrap().is_ok());
 }
@@ -237,4 +238,26 @@ async fn missing_subprotocol_is_protocol_error() {
     let (_f, ep, pin, t) = setup(opts).await;
     let (_events, _ctl, task) = spawn_webrtc(&ep, &pin, Some(t), false);
     assert!(matches!(task.await.unwrap(), Err(Error::Protocol(_))));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn key_required_on_webrtcup() {
+    let (f, ep, pin, t) = setup(Default::default()).await;
+    let (events, ctl, task) = spawn_webrtc(&ep, &pin, Some(t), false);
+    answer_and_start(&events, &ctl).await;
+    // One for `started`, one for the `webrtcup` the fake sends right after it.
+    wait_until(|| f.janus_key_requests() == 2, secs(5)).await;
+    drop(ctl);
+    assert!(task.await.unwrap().is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn server_hangup_is_connection_failed() {
+    let (f, ep, pin, t) = setup(Default::default()).await;
+    let (events, ctl, task) = spawn_webrtc(&ep, &pin, Some(t), false);
+    answer_and_start(&events, &ctl).await;
+    f.janus_hangup();
+    let r = tokio::time::timeout(secs(5), task).await.expect("run_webrtc ends").unwrap();
+    assert!(matches!(&r, Err(Error::Unreachable(m)) if m == "connection failed"), "{r:?}");
+    drop(ctl);
 }

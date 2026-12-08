@@ -554,6 +554,11 @@ impl FakeKvmd {
         self.shared.janus.key_requests.load(Ordering::SeqCst)
     }
 
+    /// Sends Janus's unsolicited `hangup` for the current handle on every open `/janus/ws` socket.
+    pub fn janus_hangup(&self) {
+        let _ = self.shared.janus.hangups.send(());
+    }
+
     /// When false, binary pings on both websockets go unanswered.
     pub fn set_answer_pings(&self, answer: bool) {
         self.shared.answer_pings.store(answer, Ordering::SeqCst);

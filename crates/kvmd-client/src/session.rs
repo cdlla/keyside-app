@@ -27,10 +27,11 @@ use crate::tls::{Endpoint, Fingerprint};
 /// How long shutdown waits for queued input to be flushed to the server.
 const SHUTDOWN_FLUSH: Duration = Duration::from_millis(500);
 
-/// When a leg's task ends, how long `/api/ws` gets to show that the whole connection went. If `/api/ws` ends
-/// within it, this is a connection drop: the session reconnects and keeps the sticky leg. Otherwise the leg
-/// alone failed and the policy picks the next one (after applying queued `/api/ws` events). While it runs only
-/// `/api/ws` is polled, so commands, frame reports and shutdown wait up to this long.
+/// When a leg's task ends, how long `/api/ws` gets to show that the whole connection was closed. If `/api/ws`
+/// ends within it, this is a connection drop: the session reconnects and keeps the sticky leg. Otherwise the
+/// leg alone failed (or, with `/api/ws` silent too, the network did; see `ConnState::ws_alive`) and the policy
+/// picks the next one after applying queued `/api/ws` events. While it runs only `/api/ws` is polled, so
+/// commands, frame reports and shutdown wait up to this long.
 const LEG_FAIL_GRACE: Duration = Duration::from_millis(250);
 
 /// Back-off before reconnect `attempt` (1-based): unit × 1, 2, 4, 8, 15, then 15 repeating.
@@ -273,15 +274,28 @@ fn leg_end(r: Result<(), Error>) -> Result<String, Error> {
 }
 
 /// `/api/ws` state of the current connection.
-#[derive(Default)]
 struct ConnState {
     hid: HidState,
     no_signal: bool,
+    /// When `/api/ws` last answered a ping (initially: when the connection started).
+    last_pong: Instant,
 }
 
 impl ConnState {
-    fn apply(&mut self, ev: KvmdEvent, video: &mut Video, emit: &OnEvent) {
+    fn new() -> Self {
+        ConnState { hid: HidState::default(), no_signal: false, last_pong: Instant::now() }
+    }
+
+    /// Whether `/api/ws` answered a ping within the last two ping intervals. A leg that fails while it is
+    /// silent most likely lost the network with it, which is no reason to give up on the stream.
+    fn ws_alive(&self, ping_every: Duration) -> bool {
+        self.last_pong.elapsed() <= ping_every * 2
+    }
+
+    /// Applies an event `/api/ws` received `at`.
+    fn apply(&mut self, (at, ev): (Instant, KvmdEvent), video: &mut Video, emit: &OnEvent) {
         match ev {
+            KvmdEvent::Pong => self.last_pong = self.last_pong.max(at),
             KvmdEvent::Hid(p) => {
                 self.hid.apply(&p);
                 emit(SessionEvent::Hid(self.hid.clone()));
@@ -393,7 +407,7 @@ impl Supervisor {
     async fn connect(&mut self, token: Option<&AuthToken>) -> (End, Option<Duration>) {
         let (kvmd_tx, mut kvmd_rx) = unbounded_channel();
         let mut on_kvmd = move |ev: KvmdEvent| {
-            let _ = kvmd_tx.send(ev);
+            let _ = kvmd_tx.send((Instant::now(), ev));
         };
         let (ep, pin, timing) = (&self.cfg.endpoint, &self.cfg.pin, self.cfg.timing);
         let env = LegEnv { ep: ep.clone(), pin: *pin, token: token.cloned(), timing, audio: self.cfg.audio };
@@ -401,8 +415,9 @@ impl Supervisor {
         tokio::pin!(input);
 
         let (emit, video, frames) = (&self.emit, &mut self.video, &self.frames);
+        video.on_connect();
         video.begin(&env).await;
-        let mut st = ConnState::default();
+        let mut st = ConnState::new();
         let (mut live_since, mut shown) = (None::<Instant>, None::<SessionStatus>);
         let end = loop {
             tokio::select! {
@@ -416,14 +431,23 @@ impl Supervisor {
                     Cmd::Keyframe => video.keyframe(),
                     Cmd::SetStream(mode) => video.set_stream(mode, &env).await,
                     Cmd::WebRtc(leg, msg) => video.webrtc(leg, msg),
-                    Cmd::WebRtcFailed(leg, reason) => video.webrtc_failed(leg, reason, &env).await,
+                    Cmd::WebRtcFailed(leg, reason) => {
+                        let alive = st.ws_alive(timing.ping_every);
+                        video.webrtc_failed(leg, reason, alive, &env).await;
+                    }
                 },
                 leg = frames.wait() => {
                     if video.on_frame(leg) {
                         live_since.get_or_insert_with(Instant::now);
                     }
                 }
-                () = sleep_until(video.deadline(st.no_signal)) => video.on_timer(st.no_signal, &env).await,
+                () = sleep_until(video.deadline(st.no_signal)) => {
+                    // Pongs already queued count: the timer may fire while they wait in the channel.
+                    while let Ok(ev) = kvmd_rx.try_recv() {
+                        st.apply(ev, video, emit);
+                    }
+                    video.on_timer(st.no_signal, st.ws_alive(timing.ping_every), &env).await;
+                }
                 (kind, r) = video.done() => match leg_end(r) {
                     Err(e) => break End::Failed(e),
                     Ok(reason) => {
@@ -434,7 +458,7 @@ impl Supervisor {
                         while let Ok(ev) = kvmd_rx.try_recv() {
                             st.apply(ev, video, emit);
                         }
-                        video.fail(kind, reason, &env).await;
+                        video.fail_or_retry(kind, reason, st.ws_alive(timing.ping_every), &env).await;
                     }
                 },
                 Some(ev) = kvmd_rx.recv() => st.apply(ev, video, emit),

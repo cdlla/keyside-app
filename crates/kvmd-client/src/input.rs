@@ -19,8 +19,8 @@ fn lost<E: std::fmt::Display>(e: E) -> Error {
     Error::Unreachable(e.to_string())
 }
 
-/// Runs one input session. The connection has no query string, so kvmd starts the stream.
-/// Returns `Ok(())` only when `events` closes.
+/// Runs one input session. The connection has no query string, so kvmd starts the stream. Every pong is
+/// passed to `on_event` too, as the liveness signal of the connection. Returns `Ok(())` only when `events` closes.
 pub async fn run_input(
     ep: &Endpoint,
     pin: &Fingerprint,
@@ -75,6 +75,7 @@ pub async fn run_input(
                 Some(Ok(Message::Binary(b))) => {
                     if parse_kvmd_binary(&b) == KvmdEvent::Pong {
                         missed = 0;
+                        on_event(KvmdEvent::Pong);
                     }
                 }
                 Some(Ok(Message::Close(_))) | None => return Err(lost("connection closed")),

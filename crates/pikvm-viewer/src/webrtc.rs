@@ -91,6 +91,8 @@ fn stun_server(url: &str) -> String {
 pub(crate) struct Peer {
     webrtcbin: gst::Element,
     answered: AtomicBool,
+    /// Set when the branch is removed: the peer connection closing then is ours, not a failure.
+    stopping: Arc<AtomicBool>,
 }
 
 /// The branch's elements, source first: `webrtcbin`, then `rtph264depay ! h264parse ! decoder` linked
@@ -119,7 +121,7 @@ pub(crate) fn build(decoder: &str) -> Result<(Arc<Peer>, Vec<gst::Element>)> {
             warn!("can't link the WebRTC video pad: {e:?}");
         }
     });
-    let peer = Arc::new(Peer { webrtcbin: webrtcbin.clone(), answered: false.into() });
+    let peer = Arc::new(Peer { webrtcbin: webrtcbin.clone(), answered: false.into(), stopping: Arc::default() });
     Ok((peer, vec![webrtcbin, depay, parse, decoder]))
 }
 
@@ -130,7 +132,12 @@ impl Peer {
             debug!("ignoring a second WebRTC offer on one branch");
             return;
         }
-        answer(&self.webrtcbin, sdp, stun, out);
+        answer(&self.webrtcbin, sdp, stun, out, self.stopping.clone());
+    }
+
+    /// The branch is going away; whatever the connection does from now on is not reported.
+    pub(crate) fn stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
     }
 
     /// Applies a candidate trickled by the device. Valid as soon as the offer is set, also before the answer
@@ -144,12 +151,15 @@ impl Peer {
 
 /// Answers `sdp` on `webrtcbin`: sets the remote offer, creates and sets the answer (handed to `out.answer`
 /// before it is set, so it precedes every local candidate), and forwards local candidates and failures.
-fn answer(webrtcbin: &gst::Element, sdp: &str, stun: Option<&str>, out: WebRtcOut) {
+fn answer(webrtcbin: &gst::Element, sdp: &str, stun: Option<&str>, out: WebRtcOut, stopping: Arc<AtomicBool>) {
     let out = Arc::new(out);
     let failed = Arc::new(AtomicBool::new(false));
     let fail = {
         let (out, failed) = (out.clone(), failed.clone());
         move |why: &str| {
+            if stopping.load(Ordering::SeqCst) {
+                return debug!("WebRTC ended while stopping: {why}");
+            }
             warn!("WebRTC failed: {why}");
             if !failed.swap(true, Ordering::SeqCst) {
                 (out.failed)(NETWORK_FAILED.to_owned());
@@ -203,12 +213,15 @@ fn answer(webrtcbin: &gst::Element, sdp: &str, stun: Option<&str>, out: WebRtcOu
         });
     }
     {
-        // DTLS failures end the peer connection.
+        // DTLS failures end the peer connection; so does the remote closing it (DTLS close), which we didn't
+        // ask for unless the branch is stopping.
         let fail = fail.clone();
         webrtcbin.connect_notify(Some("connection-state"), move |e, _| {
-            let state = e.property::<gst_webrtc::WebRTCPeerConnectionState>("connection-state");
-            if state == gst_webrtc::WebRTCPeerConnectionState::Failed {
-                fail("peer connection failed (DTLS)");
+            use gst_webrtc::WebRTCPeerConnectionState as State;
+            match e.property::<State>("connection-state") {
+                State::Failed => fail("peer connection failed (DTLS)"),
+                State::Closed => fail("peer connection closed"),
+                _ => {}
             }
         });
     }

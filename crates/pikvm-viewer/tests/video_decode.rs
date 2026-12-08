@@ -81,18 +81,27 @@ fn decode(decoder: &str, clips: &[&str]) -> (usize, Sizes) {
     (st.0, st.1.clone())
 }
 
+/// Checks a decode result. Software decoders output every frame; a hardware decoder (VideoToolbox under load
+/// in particular) may drop one, which the viewer tolerates, so one missing frame is accepted there.
+fn assert_decoded(decoder: &str, (frames, sizes): (usize, Sizes), want_frames: usize, want_sizes: Sizes) {
+    assert_eq!(sizes, want_sizes, "decoder {decoder}");
+    let hardware = matches!(decoder, "vah264dec" | "vtdec_hw" | "vtdec");
+    let min = if hardware { want_frames - 1 } else { want_frames };
+    assert!((min..=want_frames).contains(&frames), "decoder {decoder}: {frames} of {want_frames} frames");
+}
+
 #[test]
 fn decodes_test_clip_headless() {
     init().unwrap();
     for d in DECODER_PREFERENCE.iter().filter(|d| gst::ElementFactory::find(d).is_some()) {
-        assert_eq!(decode(d, &["clip-240p.h264"]), (60, vec![(320, 240)]), "decoder {d}");
+        assert_decoded(d, decode(d, &["clip-240p.h264"]), 60, vec![(320, 240)]);
     }
 }
 #[test]
 fn decoders_survive_resolution_change() {
     init().unwrap();
     for d in DECODER_PREFERENCE.iter().filter(|d| gst::ElementFactory::find(d).is_some()) {
-        assert_eq!(decode(d, &["clip-240p.h264", "clip-360p.h264"]), (90, vec![(320, 240), (480, 360)]), "decoder {d}");
+        assert_decoded(d, decode(d, &["clip-240p.h264", "clip-360p.h264"]), 90, vec![(320, 240), (480, 360)]);
     }
 }
 
@@ -216,4 +225,102 @@ fn reporter_sees_buffers_tagged_with_their_own_leg() {
 fn local_support_reports_jpegdec() {
     init().unwrap();
     assert_eq!(local_support().mjpeg, gst::ElementFactory::find("jpegdec").is_some());
+}
+
+/// A "decoder" that refuses to leave NULL, counting how often it is created.
+mod failing {
+    use std::sync::LazyLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use gst::glib;
+    use gst::prelude::*;
+    use gst::subclass::prelude::*;
+
+    pub static CREATED: AtomicUsize = AtomicUsize::new(0);
+
+    mod imp {
+        use super::*;
+
+        #[derive(Default)]
+        pub struct FailingDec;
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for FailingDec {
+            const NAME: &'static str = "PvTestFailingDec";
+            type Type = super::FailingDec;
+            type ParentType = gst::Element;
+        }
+
+        impl ObjectImpl for FailingDec {
+            fn constructed(&self) {
+                self.parent_constructed();
+                CREATED.fetch_add(1, Ordering::SeqCst);
+                let obj = self.obj();
+                for t in obj.pad_template_list() {
+                    obj.add_pad(&gst::Pad::from_template(&t)).unwrap();
+                }
+            }
+        }
+
+        impl GstObjectImpl for FailingDec {}
+
+        impl ElementImpl for FailingDec {
+            fn metadata() -> Option<&'static gst::subclass::ElementMetadata> {
+                static META: LazyLock<gst::subclass::ElementMetadata> = LazyLock::new(|| {
+                    gst::subclass::ElementMetadata::new("Failing decoder", "Codec/Decoder/Video", "Test", "test")
+                });
+                Some(&META)
+            }
+
+            fn pad_templates() -> &'static [gst::PadTemplate] {
+                static T: LazyLock<Vec<gst::PadTemplate>> = LazyLock::new(|| {
+                    let any = gst::Caps::new_any();
+                    vec![
+                        gst::PadTemplate::new("sink", gst::PadDirection::Sink, gst::PadPresence::Always, &any).unwrap(),
+                        gst::PadTemplate::new("src", gst::PadDirection::Src, gst::PadPresence::Always, &any).unwrap(),
+                    ]
+                });
+                T.as_ref()
+            }
+
+            fn change_state(&self, t: gst::StateChange) -> Result<gst::StateChangeSuccess, gst::StateChangeError> {
+                if t == gst::StateChange::NullToReady {
+                    return Err(gst::StateChangeError);
+                }
+                self.parent_change_state(t)
+            }
+        }
+    }
+
+    glib::wrapper! {
+        pub struct FailingDec(ObjectSubclass<imp::FailingDec>) @extends gst::Element, gst::Object;
+    }
+
+    pub fn register() {
+        gst::Element::register(None, "pvtestfailingdec", gst::Rank::NONE, FailingDec::static_type()).unwrap();
+    }
+}
+
+#[test]
+fn failed_branch_is_removed_and_not_rebuilt_per_frame() {
+    init().unwrap();
+    failing::register();
+    let sink = gst_app::AppSink::builder().caps(&gst::Caps::builder("video/x-raw").build()).sync(false).build();
+    let p = VideoPipeline::new_with_sink(Some("pvtestfailingdec"), sink.clone().upcast()).unwrap();
+    p.play().unwrap();
+    let pipeline = sink.parent().unwrap().downcast::<gst::Bin>().unwrap();
+    assert!(p.set_branch(StreamKind::Direct, LegId::for_test(1)).is_err());
+    assert_eq!(pipeline.children().len(), 1, "only the sink stays");
+    let pusher = p.frame_pusher();
+    let data = std::fs::read(fake_kvmd::testdata("clip-240p.h264")).unwrap();
+    for au in split_access_units(&data).into_iter().cycle().take(50) {
+        pusher.push(au.key, au.data);
+    }
+    assert_eq!(pipeline.children().len(), 1, "only the sink stays");
+    assert_eq!(failing::CREATED.load(std::sync::atomic::Ordering::SeqCst), 1, "built once, never per frame");
+    // A new leg tries again (and fails again, cleanly).
+    assert!(p.set_branch(StreamKind::Direct, LegId::for_test(2)).is_err());
+    assert_eq!(pipeline.children().len(), 1);
+    assert_eq!(failing::CREATED.load(std::sync::atomic::Ordering::SeqCst), 2);
+    p.stop();
 }

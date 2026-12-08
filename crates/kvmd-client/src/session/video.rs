@@ -13,7 +13,7 @@ use tokio::time::{Instant, timeout};
 use super::{LegId, OnEvent, SessionEvent, backoff_delay};
 use crate::Error;
 use crate::auth::AuthToken;
-use crate::janus::{WebRtcCtl, WebRtcEvent, run_webrtc};
+use crate::janus::{WebRtcCtl, WebRtcEvent, run_webrtc, stun_for};
 use crate::media::{FrameSink, MediaCtl, run_media};
 use crate::mjpeg::run_mjpeg;
 use crate::stream::{FrameKind, PolicyStep, StreamKind, StreamMode, StreamPolicy};
@@ -111,7 +111,11 @@ struct Leg {
     task: JoinHandle<Result<(), Error>>,
     /// Cleared on stop, so a stopping WebRTC leg can't emit stale signalling events.
     events_on: Arc<AtomicBool>,
-    started: Instant,
+    /// When the start timeout began: at spawn, or for WebRTC when the answer went to the device (signalling
+    /// before it has its own bounds). `None` until then.
+    started: Option<Instant>,
+    /// WebRTC: when to ask for a keyframe again while waiting for the first frame.
+    next_key: Option<Instant>,
     live: bool,
     last_frame: Instant,
     nudged: bool,
@@ -137,7 +141,7 @@ impl Leg {
             }
             StreamKind::WebRtc => {
                 let (tx, mut rx) = unbounded_channel();
-                let (emit, on) = (emit.clone(), events_on.clone());
+                let (emit, on, host) = (emit.clone(), events_on.clone(), env.ep.host.clone());
                 let task = tokio::spawn(async move {
                     let mut on_event = move |ev: WebRtcEvent| {
                         if !on.load(Ordering::Acquire) {
@@ -146,7 +150,7 @@ impl Leg {
                         match ev {
                             WebRtcEvent::Offer { sdp, stun, audio_available } => {
                                 tracing::debug!("webrtc offer (audio {audio_available}): {sdp}");
-                                emit(SessionEvent::WebRtcOffer { leg: id, sdp, stun });
+                                emit(SessionEvent::WebRtcOffer { leg: id, sdp, stun: stun_for(&host, stun) });
                             }
                             WebRtcEvent::Candidate { mline, candidate } => {
                                 emit(SessionEvent::WebRtcCandidate { leg: id, mline, candidate });
@@ -160,7 +164,8 @@ impl Leg {
             }
         };
         let now = Instant::now();
-        Leg { id, kind, ctl, task, events_on, started: now, live: false, last_frame: now, nudged: false }
+        let started = (kind != StreamKind::WebRtc).then_some(now);
+        Leg { id, kind, ctl, task, events_on, started, next_key: None, live: false, last_frame: now, nudged: false }
     }
 
     fn keyframe(&self) {
@@ -241,6 +246,12 @@ impl Video {
         self.failures = 0;
     }
 
+    /// A new connection starts: failures of the previous one don't count (Auto keeps its sticky kind).
+    pub fn on_connect(&mut self) {
+        self.failures = 0;
+        self.policy.reset_failures();
+    }
+
     pub fn set_device_h264(&mut self, h264: Option<bool>) {
         self.policy.set_device_h264(h264);
     }
@@ -302,6 +313,7 @@ impl Video {
             return false;
         }
         leg.live = true;
+        leg.next_key = None;
         let kind = leg.kind;
         self.policy.on_live();
         self.failures = 0;
@@ -312,8 +324,8 @@ impl Video {
 
     /// The video source came back: a leg still waiting for its first frame gets a fresh start timeout.
     pub fn signal_back(&mut self) {
-        if let Some(leg) = self.leg.as_mut().filter(|l| !l.live) {
-            leg.started = Instant::now();
+        if let Some(leg) = self.leg.as_mut().filter(|l| !l.live && l.started.is_some()) {
+            leg.started = Some(Instant::now());
         }
     }
 
@@ -323,15 +335,15 @@ impl Video {
             return Some(at);
         }
         let leg = self.leg.as_ref()?;
-        match (leg.live, leg.nudged) {
-            (true, false) => Some(leg.last_frame + self.timing.live_nudge_after),
-            (true, true) => None,
-            (false, _) if no_signal => None,
-            (false, _) => Some(leg.started + start_timeout(&self.timing, leg.kind)),
+        if leg.live {
+            return (!leg.nudged).then(|| leg.last_frame + self.timing.live_nudge_after);
         }
+        let start = leg.started.filter(|_| !no_signal).map(|t| t + start_timeout(&self.timing, leg.kind));
+        [start, leg.next_key].into_iter().flatten().min()
     }
 
-    pub async fn on_timer(&mut self, no_signal: bool, env: &LegEnv) {
+    /// `ws_alive`: `/api/ws` answered pings lately (see `fail_or_retry`).
+    pub async fn on_timer(&mut self, no_signal: bool, ws_alive: bool, env: &LegEnv) {
         let now = Instant::now();
         if let Some((at, kind)) = self.retry
             && now >= at
@@ -349,12 +361,20 @@ impl Video {
                 leg.nudged = true;
                 leg.keyframe();
             }
-        } else if !no_signal && now >= leg.started + start_timeout(&timing, kind) {
+            return;
+        }
+        if leg.next_key.is_some_and(|t| now >= t) {
+            // A static screen may send no frame at all until the device gets a keyframe request that arrives
+            // after the media path is up.
+            leg.next_key = Some(now + timing.webrtc_key_every);
+            leg.keyframe();
+        }
+        if !no_signal && leg.started.is_some_and(|t| now >= t + start_timeout(&timing, kind)) {
             let reason = match kind {
                 StreamKind::WebRtc => "WebRTC couldn't connect (network)",
                 StreamKind::Direct | StreamKind::Mjpeg => "no video received",
             };
-            self.fail(kind, reason.into(), env).await;
+            self.fail_or_retry(kind, reason.into(), ws_alive, env).await;
         }
     }
 
@@ -364,19 +384,40 @@ impl Video {
         }
     }
 
-    /// Forwards `msg` to the WebRTC leg `id`; dropped when `id` isn't the current leg.
-    pub fn webrtc(&self, id: LegId, msg: WebRtcCtl) {
-        if let Some(Leg { ctl: LegCtl::WebRtc(tx), .. }) = self.leg.as_ref().filter(|l| l.id == id) {
-            let _ = tx.send(msg);
+    /// Forwards `msg` to the WebRTC leg `id`; dropped when `id` isn't the current leg. Forwarding the answer
+    /// starts the leg's start timeout and its keyframe requests.
+    pub fn webrtc(&mut self, id: LegId, msg: WebRtcCtl) {
+        let every = self.timing.webrtc_key_every;
+        let Some(leg) = self.leg.as_mut().filter(|l| l.id == id) else { return };
+        let LegCtl::WebRtc(tx) = &leg.ctl else { return };
+        let answer = matches!(msg, WebRtcCtl::Answer(_));
+        if tx.send(msg).is_ok() && answer && leg.started.is_none() {
+            let now = Instant::now();
+            leg.started = Some(now);
+            leg.next_key = Some(now + every);
         }
     }
 
     /// The viewer's `webrtcbin` gave up (ICE/DTLS).
     /// Ignored unless `id` is the current leg and it is WebRTC.
-    pub async fn webrtc_failed(&mut self, id: LegId, reason: String, env: &LegEnv) {
+    pub async fn webrtc_failed(&mut self, id: LegId, reason: String, ws_alive: bool, env: &LegEnv) {
         if self.leg.as_ref().is_some_and(|l| l.id == id && l.kind == StreamKind::WebRtc) {
-            self.fail(StreamKind::WebRtc, reason, env).await;
+            self.fail_or_retry(StreamKind::WebRtc, reason, ws_alive, env).await;
         }
+    }
+
+    /// A leg of `kind` failed. While `/api/ws` is silent too (`!ws_alive`) the network is the likely cause, not
+    /// the stream: the attempt doesn't count, the same kind runs again after the back-off and `/api/ws` decides
+    /// whether the connection is gone.
+    pub async fn fail_or_retry(&mut self, kind: StreamKind, reason: String, ws_alive: bool, env: &LegEnv) {
+        if ws_alive {
+            return self.fail(kind, reason, env).await;
+        }
+        self.stop().await;
+        tracing::info!("stream lost {}: {reason} (/api/ws silent too, retrying)", kind.label());
+        self.failures += 1;
+        let delay = backoff_delay(self.failures, self.timing.backoff_unit);
+        self.retry = Some((Instant::now() + delay, kind));
     }
 
     /// Records a failed attempt of `kind` and moves on as the policy says.

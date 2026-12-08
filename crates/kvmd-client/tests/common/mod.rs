@@ -32,6 +32,7 @@ pub fn fast() -> Timing {
         janus_keepalive: ms(100),
         first_frame_timeout: ms(500),
         webrtc_first_frame_timeout: ms(1000),
+        webrtc_key_every: ms(250),
         live_nudge_after: ms(500),
     }
 }

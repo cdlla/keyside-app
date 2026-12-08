@@ -124,6 +124,11 @@ impl StreamPolicy {
         self.failures = 0;
     }
 
+    /// A new connection starts: failures of the previous one don't count against it. Auto keeps its sticky kind.
+    pub fn reset_failures(&mut self) {
+        self.failures = 0;
+    }
+
     pub fn set_device_h264(&mut self, h264: Option<bool>) {
         self.device_h264 = h264;
     }
@@ -270,6 +275,24 @@ mod tests {
         assert_eq!(p.on_failed(), PolicyStep::Retry { kind: Direct, offer_auto: true });
         p.on_live();
         assert_eq!(p.on_failed(), PolicyStep::Retry { kind: Direct, offer_auto: false });
+    }
+
+    #[test]
+    fn reset_failures_keeps_sticky() {
+        let mut p = StreamPolicy::new(StreamMode::Direct, ALL);
+        assert_eq!(p.start_kind(), Ok(Direct));
+        assert_eq!(p.on_failed(), PolicyStep::Retry { kind: Direct, offer_auto: false });
+        p.reset_failures();
+        assert_eq!(p.on_failed(), PolicyStep::Retry { kind: Direct, offer_auto: false });
+
+        let mut p = StreamPolicy::new(StreamMode::Auto, ALL);
+        assert_eq!(p.start_kind(), Ok(Direct));
+        assert_eq!(p.on_failed(), PolicyStep::Switch(WebRtc));
+        p.on_live();
+        assert_eq!(p.on_failed(), PolicyStep::Switch(Mjpeg));
+        p.reset_failures();
+        assert_eq!(p.start_kind(), Ok(WebRtc));
+        assert_eq!(p.on_failed(), PolicyStep::Switch(Mjpeg));
     }
 
     #[test]

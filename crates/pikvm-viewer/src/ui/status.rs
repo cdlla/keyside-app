@@ -39,50 +39,63 @@ pub fn banner_text(kind: StreamKind, reason: &str) -> String {
     format!("{} isn't working: {reason}", kind.label())
 }
 
-/// What the stream parts of the window show: the chosen mode, the active stream, liveness and the failure banner.
+/// What the stream parts of the window show: the chosen mode, the active stream, liveness, the failure banner
+/// and, once Auto has tried everything, the last failure on the status card.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StreamUiState {
     pub mode: StreamMode,
     active: Option<StreamKind>,
     live: bool,
     banner: Option<String>,
+    /// Kinds that failed since the stream was last active.
+    failed: Vec<StreamKind>,
+    last_failure: Option<(StreamKind, String)>,
+    /// Auto started a kind that had already failed: every kind failed at least once.
+    wrapped: bool,
 }
 
 impl StreamUiState {
     pub fn new(mode: StreamMode) -> Self {
-        Self { mode, active: None, live: false, banner: None }
+        Self { mode, active: None, live: false, banner: None, failed: Vec::new(), last_failure: None, wrapped: false }
     }
 
     /// A session is (re)started: nothing of the previous one applies.
     pub fn on_connect(&mut self) {
-        self.active = None;
-        self.live = false;
-        self.banner = None;
+        *self = Self::new(self.mode);
     }
 
-    pub fn on_starting(&mut self) {
+    pub fn on_starting(&mut self, kind: StreamKind) {
         self.active = None;
+        self.wrapped |= self.mode == StreamMode::Auto && self.failed.contains(&kind);
     }
 
-    pub fn on_live(&mut self, live: bool) {
-        self.live = live;
+    /// The session's status. While it (re)connects, the fixed-choice banner is hidden: a lost connection says
+    /// nothing about the stream choice.
+    pub fn on_status(&mut self, status: &SessionStatus) {
+        self.live = *status == SessionStatus::Live;
+        if matches!(status, SessionStatus::Connecting | SessionStatus::Reconnecting { .. }) {
+            self.banner = None;
+        }
     }
 
     pub fn on_active(&mut self, kind: StreamKind) {
         self.active = Some(kind);
         self.banner = None;
+        self.failed.clear();
+        self.last_failure = None;
+        self.wrapped = false;
     }
 
     pub fn on_failed(&mut self, kind: StreamKind, reason: &str, offer_auto: bool) {
         if offer_auto {
             self.banner = Some(banner_text(kind, reason));
         }
+        self.failed.push(kind);
+        self.last_failure = Some((kind, reason.to_owned()));
     }
 
     pub fn on_choose(&mut self, mode: StreamMode) {
-        self.mode = mode;
-        self.active = None;
-        self.banner = None;
+        *self = Self { live: self.live, ..Self::new(mode) };
     }
 
     pub fn subtitle(&self) -> String {
@@ -91,6 +104,16 @@ impl StreamUiState {
 
     pub fn banner(&self) -> Option<&str> {
         self.banner.as_deref()
+    }
+
+    /// The status card for `status`: `status_text`, plus the last failure while Auto keeps failing.
+    pub fn status_text(&self, status: &SessionStatus, profile_name: &str) -> Option<String> {
+        match (status, &self.last_failure) {
+            (SessionStatus::Connecting, Some((kind, reason))) if self.wrapped => {
+                Some(format!("Connecting to {profile_name}… (last: {}: {reason})", kind.label()))
+            }
+            _ => status_text(status, profile_name),
+        }
     }
 }
 
@@ -115,7 +138,7 @@ mod tests {
     #[test]
     fn new_connect_clears_banner_and_subtitle() {
         let mut s = StreamUiState::new(StreamMode::Direct);
-        s.on_live(true);
+        s.on_status(&SessionStatus::Live);
         s.on_active(StreamKind::Direct);
         assert_eq!(s.subtitle(), "Direct H.264");
         s.on_failed(StreamKind::Direct, "no video received", true);
@@ -130,13 +153,59 @@ mod tests {
     #[test]
     fn choose_clears_old_kind_and_banner() {
         let mut s = StreamUiState::new(StreamMode::Direct);
-        s.on_live(true);
+        s.on_status(&SessionStatus::Live);
         s.on_active(StreamKind::Direct);
         s.on_failed(StreamKind::Direct, "x", true);
         s.on_choose(StreamMode::Auto);
         assert_eq!((s.subtitle().as_str(), s.banner()), ("", None));
         s.on_failed(StreamKind::Mjpeg, "x", false);
         assert_eq!(s.banner(), None);
+    }
+
+    #[test]
+    fn reconnecting_hides_banner() {
+        for status in
+            [SessionStatus::Reconnecting { attempt: 1, delay: Duration::from_secs(1) }, SessionStatus::Connecting]
+        {
+            let mut s = StreamUiState::new(StreamMode::Direct);
+            s.on_status(&SessionStatus::Connecting);
+            s.on_failed(StreamKind::Direct, "connection failed", true);
+            assert_eq!(s.banner(), Some("Direct H.264 isn't working: connection failed"));
+            s.on_status(&status);
+            assert_eq!(s.banner(), None, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn auto_wrap_shows_last_failure() {
+        let connecting = SessionStatus::Connecting;
+        let mut s = StreamUiState::new(StreamMode::Auto);
+        s.on_status(&connecting);
+        s.on_starting(StreamKind::Direct);
+        s.on_failed(StreamKind::Direct, "not offered by this PiKVM", false);
+        s.on_starting(StreamKind::WebRtc);
+        s.on_failed(StreamKind::WebRtc, "WebRTC couldn't connect (network)", false);
+        s.on_starting(StreamKind::Mjpeg);
+        s.on_failed(StreamKind::Mjpeg, "no video received", false);
+        // Still walking the order: plain text.
+        assert_eq!(s.status_text(&connecting, "work").as_deref(), Some("Connecting to work…"));
+        s.on_starting(StreamKind::Direct);
+        assert_eq!(
+            s.status_text(&connecting, "work").as_deref(),
+            Some("Connecting to work… (last: Legacy MJPEG: no video received)")
+        );
+        assert_eq!(s.status_text(&SessionStatus::NoSignal, "work"), status_text(&SessionStatus::NoSignal, "work"));
+        s.on_active(StreamKind::Direct);
+        assert_eq!(s.status_text(&connecting, "work").as_deref(), Some("Connecting to work…"));
+    }
+
+    #[test]
+    fn fixed_retry_keeps_plain_status() {
+        let mut s = StreamUiState::new(StreamMode::Direct);
+        s.on_starting(StreamKind::Direct);
+        s.on_failed(StreamKind::Direct, "no video received", false);
+        s.on_starting(StreamKind::Direct);
+        assert_eq!(s.status_text(&SessionStatus::Connecting, "work").as_deref(), Some("Connecting to work…"));
     }
 
     #[test]

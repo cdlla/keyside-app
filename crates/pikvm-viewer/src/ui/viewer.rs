@@ -18,7 +18,7 @@ use tracing::{error, info, warn};
 
 use crate::profiles::{Profile, ProfileStore};
 use crate::secrets::SecretStore;
-use crate::ui::status::{StreamUiState, status_text};
+use crate::ui::status::StreamUiState;
 use crate::ui::window::ViewerWindow;
 use crate::video::{SinkMode, VideoPipeline, local_support};
 use crate::webrtc::{WebRtcSignal, on_session_event};
@@ -44,6 +44,8 @@ pub struct Viewer {
     /// The saved profile. `stream` below is what this run uses, which a `--stream` override can change.
     pub(crate) profile: RefCell<Profile>,
     stream: RefCell<StreamUiState>,
+    /// The current session's latest status; `None` without a session.
+    status: RefCell<Option<SessionStatus>>,
     /// What this machine's GStreamer can play.
     local: LocalSupport,
     pub(crate) store: ProfileStore,
@@ -106,6 +108,7 @@ impl Viewer {
         let viewer = Rc::new(Viewer {
             profile: RefCell::new(profile),
             stream: RefCell::new(StreamUiState::new(stream)),
+            status: RefCell::new(None),
             local,
             store,
             secrets,
@@ -182,10 +185,9 @@ impl Viewer {
             UiMsg::Session(generation, _) if generation != self.generation.get() => {}
             UiMsg::Session(_, SessionEvent::Status(status)) => {
                 info!("status {status:?}");
-                self.stream.borrow_mut().on_live(status == SessionStatus::Live);
+                self.stream.borrow_mut().on_status(&status);
+                *self.status.borrow_mut() = Some(status.clone());
                 self.refresh_stream_ui();
-                let name = self.profile.borrow().name.clone();
-                self.win.show_status(status_text(&status, &name).as_deref());
                 if status == SessionStatus::LoginRefused {
                     self.stop_session();
                     let this = self.clone();
@@ -200,7 +202,7 @@ impl Viewer {
             UiMsg::Session(_, SessionEvent::StreamStarting { kind, leg }) => {
                 // The pipeline already switched its branch, on the session's thread, before this event.
                 info!("starting {} ({leg:?})", kind.label());
-                self.stream.borrow_mut().on_starting();
+                self.stream.borrow_mut().on_starting(kind);
                 self.refresh_stream_ui();
             }
             UiMsg::Session(_, SessionEvent::StreamActive(kind)) => {
@@ -237,11 +239,15 @@ impl Viewer {
         }
     }
 
-    /// Shows the stream state's subtitle and banner.
+    /// Shows the stream state's subtitle and banner, and the status card of the current session.
     fn refresh_stream_ui(&self) {
         let s = self.stream.borrow();
         self.win.set_subtitle(&s.subtitle());
         self.win.show_stream_banner(s.banner());
+        if let Some(status) = self.status.borrow().as_ref() {
+            let name = self.profile.borrow().name.clone();
+            self.win.show_status(s.status_text(status, &name).as_deref());
+        }
     }
 
     /// The user picked `mode` (menu or "Use Auto"): switch the running session, remember it in the profile.
@@ -324,6 +330,7 @@ impl Viewer {
     pub(crate) fn stop_session(&self) {
         self.generation.set(self.generation.get() + 1);
         self.stream.borrow_mut().on_connect();
+        *self.status.borrow_mut() = None;
         self.refresh_stream_ui();
         if let Some(old) = self.session.borrow_mut().take() {
             self.rt.spawn(old.shutdown());

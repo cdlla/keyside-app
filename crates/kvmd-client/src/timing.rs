@@ -13,6 +13,8 @@ pub struct Timing {
     pub janus_keepalive: Duration,
     pub first_frame_timeout: Duration,
     pub webrtc_first_frame_timeout: Duration,
+    /// How often a WebRTC leg asks for a keyframe between its answer and its first frame.
+    pub webrtc_key_every: Duration,
     pub live_nudge_after: Duration,
 }
 
@@ -28,6 +30,7 @@ impl Default for Timing {
             janus_keepalive: Duration::from_secs(25),
             first_frame_timeout: Duration::from_secs(5),
             webrtc_first_frame_timeout: Duration::from_secs(10),
+            webrtc_key_every: Duration::from_secs(1),
             live_nudge_after: Duration::from_secs(10),
         }
     }

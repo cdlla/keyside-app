@@ -82,6 +82,9 @@ struct Shared {
     decoder: String,
     probe: BufferProbe,
     current: Mutex<Option<Branch>>,
+    /// The kind whose branch last failed to build. Its frames are dropped instead of rebuilding the branch for
+    /// every frame, until the next leg's `set_branch`.
+    failed: Mutex<Option<StreamKind>>,
 }
 
 impl Shared {
@@ -90,10 +93,24 @@ impl Shared {
     /// leg's id.
     fn set_branch(&self, kind: StreamKind, leg: Option<LegId>) -> Result<Option<gst_app::AppSrc>> {
         let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
-        let branch = self.build(kind, leg)?;
+        let mut failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
+        *failed = None;
+        let branch = self.build(kind, leg).inspect_err(|_| *failed = Some(kind))?;
         if let Some(old) = current.take() {
             self.remove(old);
         }
+        if let Err(e) = self.start(&branch) {
+            *failed = Some(kind);
+            self.remove(branch);
+            return Err(e);
+        }
+        let appsrc = branch.appsrc.clone();
+        *current = Some(branch);
+        Ok(appsrc)
+    }
+
+    /// Links a built branch to the sink and brings it to the pipeline's state.
+    fn start(&self, branch: &Branch) -> Result<()> {
         let last = branch.elements.last().expect("a branch has elements");
         last.link(&self.sink).context("linking the branch to the sink")?;
         let unprerolled = matches!(self.pipeline.current_state(), gst::State::Null | gst::State::Ready)
@@ -109,9 +126,7 @@ impl Shared {
                 e.sync_state_with_parent().context("starting the branch")?;
             }
         }
-        let appsrc = branch.appsrc.clone();
-        *current = Some(branch);
-        Ok(appsrc)
+        Ok(())
     }
 
     fn build(&self, kind: StreamKind, leg: Option<LegId>) -> Result<Branch> {
@@ -160,7 +175,11 @@ impl Shared {
         }
         if let Some(leg) = leg {
             let last = branch.elements.last().expect("a branch has elements");
-            let pad = last.static_pad("src").ok_or_else(|| anyhow!("{} has no src pad", last.name()))?;
+            let Some(pad) = last.static_pad("src") else {
+                let e = anyhow!("{} has no src pad", last.name());
+                self.remove(branch);
+                return Err(e);
+            };
             let probe = self.probe.clone();
             pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
                 if let Some(f) = probe.read().unwrap_or_else(PoisonError::into_inner).as_ref() {
@@ -173,6 +192,9 @@ impl Shared {
     }
 
     fn remove(&self, branch: Branch) {
+        if let Some(peer) = &branch.peer {
+            peer.stop();
+        }
         // Stopped source first, and only then unlinked, so no element pushes into an unlinked pad.
         for e in &branch.elements {
             let _ = e.set_state(gst::State::Null);
@@ -189,11 +211,17 @@ impl Shared {
         current.as_ref().filter(|b| b.leg == Some(leg)).and_then(|b| b.peer.clone())
     }
 
-    /// The appsrc feeding `kind`, switching to that branch first when it isn't the current one.
+    /// The appsrc feeding `kind`, switching to that branch first when it isn't the current one. Never retries a
+    /// branch that failed to build: its frames are dropped until the next leg, which then fails for lack of
+    /// video.
     fn appsrc_for(&self, kind: StreamKind) -> Option<gst_app::AppSrc> {
         let current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(b) = current.as_ref().filter(|b| b.kind == kind) {
             return b.appsrc.clone();
+        }
+        if *self.failed.lock().unwrap_or_else(PoisonError::into_inner) == Some(kind) {
+            debug!("dropping a {kind:?} frame: its branch failed to build");
+            return None;
         }
         drop(current);
         match self.set_branch(kind, None) {
@@ -307,7 +335,14 @@ impl VideoPipeline {
         info!("using decoder {decoder}");
         let pipeline = gst::Pipeline::new();
         pipeline.add(&sink)?;
-        let shared = Shared { pipeline, sink, decoder, probe: Arc::default(), current: Mutex::new(None) };
+        let shared = Shared {
+            pipeline,
+            sink,
+            decoder,
+            probe: Arc::default(),
+            current: Mutex::new(None),
+            failed: Mutex::new(None),
+        };
         Ok(Self { shared: Arc::new(shared), sink_mode: None })
     }
 
