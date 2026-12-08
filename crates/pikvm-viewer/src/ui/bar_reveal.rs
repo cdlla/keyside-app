@@ -57,7 +57,7 @@ impl BarReveal {
         self.hide_at = None;
         self.tapped = false;
         self.shown = true;
-        if on && !self.on_bar && !self.menu {
+        if on && !self.pinned && !self.on_bar && !self.menu {
             self.hide_at = Some(now + ENTRY_FLASH);
         }
     }
@@ -65,6 +65,7 @@ impl BarReveal {
     pub fn set_pinned(&mut self, on: bool, now: Instant) {
         self.pinned = on;
         if on {
+            self.shown = true;
             self.hide_at = None;
         } else {
             self.schedule_hide(now);
@@ -158,6 +159,7 @@ impl BarReveal {
 
     fn schedule_hide(&mut self, now: Instant) {
         if self.fullscreen
+            && !self.pinned
             && self.shown
             && !self.tapped
             && !self.on_bar
@@ -286,11 +288,31 @@ mod tests {
     }
 
     #[test]
+    fn unpinning_keeps_bar_until_normal_hide() {
+        let t = Instant::now();
+        let mut b = BarReveal::new();
+        b.set_pinned(true, t);
+        b.set_fullscreen(true, t);
+        assert!(b.poll(t + Duration::from_secs(3)));
+        b.set_pinned(false, t + Duration::from_secs(3));
+        let u = t + Duration::from_secs(3);
+        assert!(b.poll(u));
+        assert!(b.poll(u + ms(999)));
+        assert!(!b.poll(u + Duration::from_secs(1)));
+    }
+
+    #[test]
     fn next_deadline_matches_pending_transition() {
         let t = Instant::now();
         let mut b = hidden_fullscreen(t);
         assert_eq!(b.next_deadline(), None);
         b.pointer_at_edge(true, t);
         assert_eq!(b.next_deadline(), Some(t + EDGE_DWELL));
+        b.pointer_at_edge(false, t + ms(100));
+        b.tap_handle(t);
+        b.tap_outside(t);
+        let mut c = BarReveal::new();
+        c.set_fullscreen(true, t);
+        assert_eq!(c.next_deadline(), Some(t + ENTRY_FLASH));
     }
 }
