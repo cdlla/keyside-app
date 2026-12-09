@@ -77,7 +77,9 @@ What the script does, in order:
 10. Writes `Resources/licenses/THIRD-PARTY.md` (formula, version, licence and homepage of each
     bundled library) and copies each formula's licence files. Runs
     `packaging/third-party-crates.sh` to write `Resources/licenses/rust-crates/` (the Rust crates
-    linked into the binary, including MPL-2.0 `gst-plugin-gtk4`, with their licence texts).
+    linked into the binary, including MPL-2.0 `gst-plugin-gtk4`, with their licence texts). An MIT
+    crate that publishes no licence file gets a generated MIT notice with its Cargo.toml authors; any
+    other crate without one stops the build.
 11. Fails if any Mach-O file is under `Contents/Resources`, or if `otool` still shows a
     `/opt/homebrew` or `/usr/local` path, or an `@rpath` library that is not bundled, in any Mach-O
     file. Also fails if any file in the bundle is named `liblzo2*` or links it, if any Mach-O file is not
