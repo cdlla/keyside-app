@@ -23,7 +23,7 @@ cargo test --workspace
 - Tests talk to `fake-kvmd`, the in-repo test server, only. Never point a test at a real PiKVM.
 - A test that can't run on the current host (no loopback UDP, missing GStreamer elements, no display) prints one line to stderr and passes: `SKIPPED <test> [<need>]: <reason>`, where `<need>` is `self-udp`, `gst-elements` or `display`. A skip is not a pass; look for these lines.
 - Set `PIKVM_TEST_REQUIRE` to make a skip fail instead: a comma-separated list of needs, for example `PIKVM_TEST_REQUIRE=self-udp,gst-elements,display`, or `PIKVM_TEST_REQUIRE=all`. CI uses `all` on Linux.
-- The GTK checks are in `crates/pikvm-viewer/tests/gtk_widgets.rs`. They run on the main thread (the test target has its own harness), and skip when there is no display. Run them alone with `cargo test -p pikvm-viewer --test gtk_widgets`.
+- The GTK checks are in `crates/pikvm-desktop-viewer/tests/gtk_widgets.rs`. They run on the main thread (the test target has its own harness), and skip when there is no display. Run them alone with `cargo test -p pikvm-desktop-viewer --test gtk_widgets`.
 - On Linux without a display, run the whole suite under a virtual one: `xvfb-run -a cargo test --workspace`.
 
 ## Safety rules
@@ -37,12 +37,12 @@ cargo test --workspace
 
 - `crates/kvmd-client`: the protocol client, with no GTK. Pinned TLS, HTTP, the WebSockets and the stream sources live here.
 - `crates/fake-kvmd`: the test server and the test-skip helpers.
-- `crates/pikvm-viewer`: the GTK application.
+- `crates/pikvm-desktop-viewer`: the GTK application.
 - `packaging/`: Flatpak and macOS packaging. `data/`: desktop file and AppStream metadata.
 
 ## Icons
 
-Draw new icons by the rules in [`crates/pikvm-viewer/resources/icons/README.md`](crates/pikvm-viewer/resources/icons/README.md). Don't add third-party icons unless their licence is compatible and recorded in that file.
+Draw new icons by the rules in [`crates/pikvm-desktop-viewer/resources/icons/README.md`](crates/pikvm-desktop-viewer/resources/icons/README.md). Don't add third-party icons unless their licence is compatible and recorded in that file.
 
 ## Commits
 

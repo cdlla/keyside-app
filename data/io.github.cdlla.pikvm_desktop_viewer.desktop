@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=PiKVM Desktop Viewer
+Comment=View and control computers through a PiKVM
+Exec=pikvm-desktop-viewer
+Icon=io.github.cdlla.pikvm_desktop_viewer
+Terminal=false
+Categories=Network;RemoteAccess;GTK;
+Keywords=KVM;remote;desktop;console;IP-KVM;
+StartupNotify=true
+SingleMainWindow=false

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds a self-contained "PiKVM Viewer.app" from Homebrew's GTK and GStreamer (spec §5.8).
+# Builds a self-contained "PiKVM Desktop Viewer.app" from Homebrew's GTK and GStreamer (spec §5.8).
 # Run from anywhere on a Mac with the Homebrew packages already installed; see README.md.
 # It never installs anything, never signs with an identity (ad-hoc only) and never notarises.
 #
@@ -7,8 +7,8 @@
 # build only. THIRD-PARTY.md is then stamped NOT REDISTRIBUTABLE.
 set -euo pipefail
 
-APP_NAME="PiKVM Viewer"
-BUNDLE_ID="io.github.cdlla.pikvm-viewer"
+APP_NAME="PiKVM Desktop Viewer"
+BUNDLE_ID="io.github.cdlla.pikvm-desktop-viewer"
 OUT="target/macos/$APP_NAME.app"
 PLUGINS=(coreelements app typefindfunctions videoparsersbad applemedia jpeg videoconvertscale opengl webrtc nice rtp rtpmanager srtp dtls sctp opus audioconvert audioresample volume autodetect osxaudio)
 BREW="$(brew --prefix)"
@@ -232,17 +232,17 @@ copy_deps() {
 }
 
 echo "==> 1. cargo build"
-cargo build --release -p pikvm-viewer
+cargo build --release -p pikvm-desktop-viewer
 VERSION="$(cargo metadata --no-deps --format-version 1 | ruby -rjson -e '
-  print JSON.parse(STDIN.read)["packages"].find { |p| p["name"] == "pikvm-viewer" }["version"]')"
+  print JSON.parse(STDIN.read)["packages"].find { |p| p["name"] == "pikvm-desktop-viewer" }["version"]')"
 
 echo "==> 2. bundle folders (staged in $STAGE)"
 mkdir -p "$CONTENTS/MacOS" "$FW" "$RES/lib/gstreamer-1.0" "$RES/share" "$RES/libexec" "$LICENSES"
 
 echo "==> 3. binary and launcher"
-cp target/release/pikvm-viewer "$CONTENTS/MacOS/pikvm-viewer-bin"
-cp packaging/macos/launcher.sh "$CONTENTS/MacOS/pikvm-viewer"
-chmod 755 "$CONTENTS/MacOS/pikvm-viewer" "$CONTENTS/MacOS/pikvm-viewer-bin"
+cp target/release/pikvm-desktop-viewer "$CONTENTS/MacOS/pikvm-desktop-viewer-bin"
+cp packaging/macos/launcher.sh "$CONTENTS/MacOS/pikvm-desktop-viewer"
+chmod 755 "$CONTENTS/MacOS/pikvm-desktop-viewer" "$CONTENTS/MacOS/pikvm-desktop-viewer-bin"
 
 echo "==> 4. GStreamer plugins and scanner"
 for p in "${PLUGINS[@]}"; do
@@ -256,7 +256,7 @@ check_licence "$SCANNER"
 cp "$(realpath "$SCANNER")" "$RES/libexec/gst-plugin-scanner"
 
 echo "==> 5-6. Homebrew dependencies (with licence check)"
-copy_deps "$CONTENTS/MacOS/pikvm-viewer-bin" "$ROOT/target/release/pikvm-viewer"
+copy_deps "$CONTENTS/MacOS/pikvm-desktop-viewer-bin" "$ROOT/target/release/pikvm-desktop-viewer"
 for p in "${PLUGINS[@]}"; do
   copy_deps "$RES/lib/gstreamer-1.0/libgst$p.dylib" "$(realpath "$BREW/lib/gstreamer-1.0/libgst$p.dylib")"
 done

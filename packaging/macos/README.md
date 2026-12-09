@@ -1,6 +1,6 @@
 # macOS app bundle
 
-`make-app.sh` builds a self-contained `PiKVM Viewer.app` from Homebrew's GTK 4, libadwaita and
+`make-app.sh` builds a self-contained `PiKVM Desktop Viewer.app` from Homebrew's GTK 4, libadwaita and
 GStreamer. The result runs on a Mac without Homebrew.
 
 ## Prerequisites
@@ -20,14 +20,14 @@ example `libgstnice.dylib`, which comes from `libnice-gstreamer`).
 packaging/macos/make-app.sh
 ```
 
-Output: `target/macos/PiKVM Viewer.app` (about 70 MB). It is under `target/`, so git ignores it.
+Output: `target/macos/PiKVM Desktop Viewer.app` (about 70 MB). It is under `target/`, so git ignores it.
 
 What the script does, in order:
 
-1. `cargo build --release -p pikvm-viewer`.
+1. `cargo build --release -p pikvm-desktop-viewer`.
 2. Creates the bundle folders.
-3. Copies the binary to `Contents/MacOS/pikvm-viewer-bin` and installs `launcher.sh` as
-   `Contents/MacOS/pikvm-viewer`.
+3. Copies the binary to `Contents/MacOS/pikvm-desktop-viewer-bin` and installs `launcher.sh` as
+   `Contents/MacOS/pikvm-desktop-viewer`.
 4. Copies a fixed list of GStreamer plugins and `gst-plugin-scanner`:
    `coreelements app typefindfunctions videoparsersbad applemedia jpeg videoconvertscale opengl
    webrtc nice rtp rtpmanager srtp dtls sctp`. H.264 is decoded by `vtdec` (VideoToolbox, in
@@ -39,8 +39,8 @@ What the script does, in order:
 6. Checks the licence of every copied file (see below).
 7. Copies the GDK-Pixbuf loaders with a `loaders.cache` that uses bundle-relative paths, and
    GLib's `gschemas.compiled`.
-8. Builds `PiKVM Viewer.icns` from the app SVG (`rsvg-convert`, `iconutil`).
-9. Writes `Info.plist` (bundle ID `io.github.cdlla.pikvm-viewer`, version from `Cargo.toml`,
+8. Builds `PiKVM Desktop Viewer.icns` from the app SVG (`rsvg-convert`, `iconutil`).
+9. Writes `Info.plist` (bundle ID `io.github.cdlla.pikvm-desktop-viewer`, version from `Cargo.toml`,
    macOS 13.0 or later).
 10. Writes `Resources/licenses/THIRD-PARTY.md` (formula, version, licence and homepage of each
     bundled library) and copies each formula's licence files. Runs
@@ -52,7 +52,7 @@ What the script does, in order:
     not run modified binaries without a signature. An ad-hoc signature carries no identity.
 
 At start, the launcher points GStreamer (plugins, scanner and a registry in
-`~/Library/Caches/io.github.cdlla.pikvm-viewer/`), GDK-Pixbuf, GIO modules and
+`~/Library/Caches/io.github.cdlla.pikvm-desktop-viewer/`), GDK-Pixbuf, GIO modules and
 `XDG_DATA_DIRS` at the bundle. Then it runs the real binary.
 
 ## Licence policy
@@ -89,7 +89,7 @@ A downloaded copy carries the quarantine flag. Gatekeeper blocks it because it h
 signature. To open it, right-click the app and choose Open, or run:
 
 ```sh
-xattr -dr com.apple.quarantine "PiKVM Viewer.app"
+xattr -dr com.apple.quarantine "PiKVM Desktop Viewer.app"
 ```
 
 ## Public release
@@ -98,13 +98,13 @@ A public release needs a Developer ID signature with the hardened runtime, and n
 the owner can do this, and the script never does it:
 
 ```sh
-codesign --force --deep --options runtime --sign "Developer ID Application: …" "PiKVM Viewer.app"
-xcrun notarytool submit "PiKVM Viewer.zip" --keychain-profile … --wait
-xcrun stapler staple "PiKVM Viewer.app"
+codesign --force --deep --options runtime --sign "Developer ID Application: …" "PiKVM Desktop Viewer.app"
+xcrun notarytool submit "PiKVM Desktop Viewer.zip" --keychain-profile … --wait
+xcrun stapler staple "PiKVM Desktop Viewer.app"
 ```
 
 The app uses the microphone only when the user turns it on, so `Info.plist` carries
-`NSMicrophoneUsageDescription` ("PiKVM Viewer sends your microphone to the remote computer when you
+`NSMicrophoneUsageDescription` ("PiKVM Desktop Viewer sends your microphone to the remote computer when you
 turn the microphone on."). A Developer ID build with the hardened runtime (`--options runtime`) also
 needs the `com.apple.security.device.audio-input` entitlement, passed to `codesign --entitlements`;
 ad-hoc builds don't.

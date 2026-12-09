@@ -1,10 +1,10 @@
 #!/bin/bash
-# Launcher for PiKVM Viewer.app, installed as Contents/MacOS/pikvm-viewer by make-app.sh.
+# Launcher for PiKVM Desktop Viewer.app, installed as Contents/MacOS/pikvm-desktop-viewer by make-app.sh.
 # Points GStreamer, GDK-Pixbuf and GLib at the bundled copies, then runs the real binary.
 set -euo pipefail
 
 RES="$(cd "$(dirname "$0")/../Resources" && pwd)"
-CACHE="$HOME/Library/Caches/io.github.cdlla.pikvm-viewer"
+CACHE="$HOME/Library/Caches/io.github.cdlla.pikvm-desktop-viewer"
 mkdir -p "$CACHE"
 
 export GST_PLUGIN_SYSTEM_PATH_1_0="$RES/lib/gstreamer-1.0"
@@ -23,4 +23,4 @@ sed "s|@BUNDLE_RESOURCES@|$res_escaped|g" "$RES/lib/gdk-pixbuf-2.0/2.10.0/loader
 mv -f "$CACHE/loaders.cache.$$" "$CACHE/loaders.cache"
 export GDK_PIXBUF_MODULE_FILE="$CACHE/loaders.cache"
 
-exec "$(dirname "$0")/pikvm-viewer-bin" "$@"
+exec "$(dirname "$0")/pikvm-desktop-viewer-bin" "$@"

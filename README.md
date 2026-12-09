@@ -1,8 +1,10 @@
-<img src="crates/pikvm-viewer/resources/icons/scalable/apps/io.github.cdlla.pikvm_viewer.svg" width="96" alt="">
+<img src="crates/pikvm-desktop-viewer/resources/icons/scalable/apps/io.github.cdlla.pikvm_desktop_viewer.svg" width="96" alt="">
 
-# pikvm-viewer
+# PiKVM Desktop Viewer
 
 A native desktop viewer for PiKVM devices. It shows the H.264 video stream and sends keyboard and mouse input over the kvmd WebSocket API, without a browser.
+
+**Renamed from pikvm-viewer.** The binary is now `pikvm-desktop-viewer` and the app ID `io.github.cdlla.pikvm_desktop_viewer`. On first start it copies your profiles from the old `pikvm-viewer` config directory (the old one is kept) and copies saved passwords from the old `pikvm-viewer` keyring entry when it reads them. For one release the old `PIKVM_VIEWER_*` environment variables still work when the new `PIKVM_DESKTOP_VIEWER_*` ones are unset.
 
 Free and open source. If it saves you time, you can [buy me a coffee](https://buymeacoffee.com/codilla) ☕
 
@@ -20,15 +22,15 @@ The screenshots show a made-up desktop served by the test server; [`docs/screens
 
 **Flatpak.** Until it is on Flathub, build it yourself from `packaging/flatpak/`; see [`packaging/flatpak/README.md`](packaging/flatpak/README.md) for the prerequisites and commands.
 
-**macOS.** There is no downloadable app yet; build from source as below. `packaging/macos/make-app.sh` bundles a self-contained `PiKVM Viewer.app` from Homebrew's libraries, but with today's Homebrew GTK it refuses to build a redistributable bundle: GTK links the GPL library `liblzo2` (through cairo), and the app is MIT OR Apache-2.0. `ALLOW_GPL=lzo packaging/macos/make-app.sh` builds one for your own use only, marked not redistributable. See [`packaging/macos/README.md`](packaging/macos/README.md) for the licence and Gatekeeper notes.
+**macOS.** There is no downloadable app yet; build from source as below. `packaging/macos/make-app.sh` bundles a self-contained `PiKVM Desktop Viewer.app` from Homebrew's libraries, but with today's Homebrew GTK it refuses to build a redistributable bundle: GTK links the GPL library `liblzo2` (through cairo), and the app is MIT OR Apache-2.0. `ALLOW_GPL=lzo packaging/macos/make-app.sh` builds one for your own use only, marked not redistributable. See [`packaging/macos/README.md`](packaging/macos/README.md) for the licence and Gatekeeper notes.
 
 **From source.** Install Rust and the packages for your system, then:
 
 ```sh
-cargo build --release -p pikvm-viewer
+cargo build --release -p pikvm-desktop-viewer
 ```
 
-The binary is `target/release/pikvm-viewer`. The build needs `glib-compile-resources` (GLib's development tools) to compile the icons into the binary.
+The binary is `target/release/pikvm-desktop-viewer`. The build needs `glib-compile-resources` (GLib's development tools) to compile the icons into the binary.
 
 - Fedora: `sudo dnf install gtk4-devel libadwaita-devel gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-bad-free-devel`
 - Debian and Ubuntu (the packages CI installs):
@@ -51,16 +53,16 @@ The playback plugins each stream mode needs are listed under [Stream modes](#str
 Add a profile (replace `HOST` and `USER` with your PiKVM's address and user name):
 
 ```sh
-pikvm-viewer --add work --host HOST --user USER
+pikvm-desktop-viewer --add work --host HOST --user USER
 ```
 
 This saves the profile and opens it. The viewer shows the certificate your PiKVM presents and asks you to confirm it before pinning it; check the fingerprint against one you trust. If the system keyring has no password for that user and address yet, it asks for one; with "Remember password in the system keyring" on (the default), the password is kept there, and later starts connect with it without asking. A profile that uses two-factor authentication asks every time, with the saved password filled in. Open the saved profile later with:
 
 ```sh
-pikvm-viewer --profile work
+pikvm-desktop-viewer --profile work
 ```
 
-Started with no arguments, the viewer opens the only profile, or lets you pick one when there are several. `pikvm-viewer --list` shows the saved profiles.
+Started with no arguments, the viewer opens the only profile, or lets you pick one when there are several. `pikvm-desktop-viewer --list` shows the saved profiles.
 
 ## macOS keyboard
 
@@ -113,7 +115,7 @@ A grey bar like the PiKVM web UI's holds the viewer's controls: the profile name
 
 While the pointer is on the bar or one of its menus or dialogs is open, held keys and buttons are released on the remote machine, and the mouse isn't forwarded.
 
-**Storage:** the bar position, the pin, saved combinations (`[[profile.shortcut]]`) and macros (`[[profile.macro]]`) are kept per profile in `profiles.toml`, in `pikvm-viewer` under your user config directory (for example `~/.config/pikvm-viewer/profiles.toml` on Linux), or in `$PIKVM_VIEWER_CONFIG_DIR` if that is set.
+**Storage:** the bar position, the pin, saved combinations (`[[profile.shortcut]]`) and macros (`[[profile.macro]]`) are kept per profile in `profiles.toml`, in `pikvm-desktop-viewer` under your user config directory (for example `~/.config/pikvm-desktop-viewer/profiles.toml` on Linux), or in `$PIKVM_DESKTOP_VIEWER_CONFIG_DIR` if that is set.
 
 ## Device controls
 

@@ -71,5 +71,5 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends desktop-file-utils appstream
-      - run: desktop-file-validate data/io.github.cdlla.pikvm_viewer.desktop
-      - run: appstreamcli validate --no-net data/io.github.cdlla.pikvm_viewer.metainfo.xml
+      - run: desktop-file-validate data/io.github.cdlla.pikvm_desktop_viewer.desktop
+      - run: appstreamcli validate --no-net data/io.github.cdlla.pikvm_desktop_viewer.metainfo.xml

@@ -3,7 +3,7 @@
 The PNGs here are used by the README and the AppStream metainfo. To regenerate them, run this from the repository root:
 
 ```sh
-cargo run -p pikvm-viewer --example screenshots
+cargo run -p pikvm-desktop-viewer --example screenshots
 ```
 
 The command opens a real viewer window for a few seconds and writes `viewer.png`, `viewer-dark.png`, `command-bar.png` and `device-controls.png` at 2× scale (2560×1600). It then closes the window and exits.
@@ -25,7 +25,7 @@ The command opens a real viewer window for a few seconds and writes `viewer.png`
 ## From your own PiKVM
 
 ```sh
-cargo run -p pikvm-viewer --example screenshots -- --profile <name>
+cargo run -p pikvm-desktop-viewer --example screenshots -- --profile <name>
 ```
 
 This uses a saved profile instead of the fake and connects the way the viewer does. The TLS pin comes from the profile and the password from the OS keyring.

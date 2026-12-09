@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Writes the licence notices for the Rust crates linked into the pikvm-viewer binary.
+# Writes the licence notices for the Rust crates linked into the pikvm-desktop-viewer binary.
 #
 #   packaging/third-party-crates.sh OUT_DIR [TARGET_TRIPLE]
 #
@@ -7,7 +7,7 @@
 # in the binary's dependency tree) and crates/<name>-<version>/ with the LICENSE*, LICENCE*,
 # COPYING* and NOTICE* files from each crate's source. TARGET_TRIPLE defaults to the host's.
 #
-# The crate set is `cargo tree -e normal,no-proc-macro` for pikvm-viewer on that target, with the
+# The crate set is `cargo tree -e normal,no-proc-macro` for pikvm-desktop-viewer on that target, with the
 # features the binary is built with: build dependencies and proc-macro crates run at build time and
 # are not in the binary. `cargo metadata` gives each crate's licence, repository and source folder
 # (the registry, or Flatpak's vendored sources). It runs offline and needs only cargo and python3. The output is generated at package time; it is not committed.
@@ -26,7 +26,7 @@ META="$(mktemp)"
 TREE="$(mktemp)"
 trap 'rm -f "$META" "$TREE"' EXIT
 cargo metadata --format-version 1 --locked --offline --filter-platform "$TARGET" > "$META"
-cargo tree --locked --offline -p pikvm-viewer -e normal,no-proc-macro --target "$TARGET" \
+cargo tree --locked --offline -p pikvm-desktop-viewer -e normal,no-proc-macro --target "$TARGET" \
   --prefix none --format '{p}' > "$TREE"
 
 rm -rf "$OUT"
@@ -78,8 +78,8 @@ for p in crates:
     rows.append(f'| {p["name"]} | {p["version"]} | {licence or "?"} | {repo} | {files} |')
 
 with open(os.path.join(out, "RUST-CRATES.md"), "w") as f:
-    f.write("# Rust crates in pikvm-viewer\n\n")
-    f.write(f"The pikvm-viewer binary (built for `{target}`) statically links these {len(crates)} crates from crates.io, ")
+    f.write("# Rust crates in pikvm-desktop-viewer\n\n")
+    f.write(f"The pikvm-desktop-viewer binary (built for `{target}`) statically links these {len(crates)} crates from crates.io, ")
     f.write("and the Rust standard library (MIT OR Apache-2.0, https://github.com/rust-lang/rust")
     if os.path.exists(std_copyright):
         f.write("; its notices are in `rust-std-COPYRIGHT.html`")
