@@ -262,8 +262,9 @@ impl ProfilesWindow {
     }
 
     /// The Add PiKVM dialog, not presented. A successful Add opens the new PiKVM, then closes this window once the
-    /// dialog has closed.
-    pub(crate) fn add_dialog(self: &Rc<Self>) -> Rc<ProfileDialog> {
+    /// dialog has closed. Public for the screenshots example.
+    #[doc(hidden)]
+    pub fn add_dialog(self: &Rc<Self>) -> Rc<ProfileDialog> {
         let env = self.env.clone();
         let added = Rc::new(Cell::new(false));
         let flag = added.clone();

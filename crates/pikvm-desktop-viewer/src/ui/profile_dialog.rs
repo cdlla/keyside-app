@@ -26,8 +26,11 @@ type SubmitFn = Box<dyn Fn(&ValidForm) -> Result<(), String>>;
 
 pub struct ProfileDialog {
     dialog: adw::Dialog,
-    pub(crate) name: adw::EntryRow,
-    pub(crate) address: adw::EntryRow,
+    /// Public for the screenshots example, which fills the form.
+    #[doc(hidden)]
+    pub name: adw::EntryRow,
+    #[doc(hidden)]
+    pub address: adw::EntryRow,
     pub(crate) port: adw::SpinRow,
     pub(crate) user: adw::EntryRow,
     pub(crate) video: adw::ComboRow,

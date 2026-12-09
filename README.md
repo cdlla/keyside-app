@@ -48,19 +48,25 @@ The playback plugins each stream mode needs are listed under [Stream modes](#str
 
 ## First run
 
-Add a profile (replace `HOST` and `USER` with your PiKVM's address and user name):
+Start the app and choose **Add PiKVM…**. Fill in a name, your PiKVM's address and your user name, then choose **Add and Connect**.
+
+The viewer shows the certificate your PiKVM presents and asks you to confirm it before pinning it; check the fingerprint against one you trust. If the system keyring has no password for that user and address yet, it asks for one; with "Remember password in the system keyring" on (the default), the password is kept there, and later starts connect with it without asking. A profile that uses two-factor authentication asks every time, with the saved password filled in.
+
+**Edit…** and **Remove…** are on each PiKVM's row menu in the PiKVMs window. The viewer's System menu has **PiKVMs…** to get back to the list.
+
+From a terminal (replace `HOST` and `USER` with your PiKVM's address and user name):
 
 ```sh
 pikvm-desktop-viewer --add work --host HOST --user USER
 ```
 
-This saves the profile and opens it. The viewer shows the certificate your PiKVM presents and asks you to confirm it before pinning it; check the fingerprint against one you trust. If the system keyring has no password for that user and address yet, it asks for one; with "Remember password in the system keyring" on (the default), the password is kept there, and later starts connect with it without asking. A profile that uses two-factor authentication asks every time, with the saved password filled in. Open the saved profile later with:
+This saves the profile and opens it. Open the saved profile later with:
 
 ```sh
 pikvm-desktop-viewer --profile work
 ```
 
-Started with no arguments, the viewer opens the only profile, or lets you pick one when there are several. `pikvm-desktop-viewer --list` shows the saved profiles.
+Started with no arguments, the viewer opens your PiKVM if only one is saved; otherwise it shows the PiKVMs window. `pikvm-desktop-viewer --list` shows the saved profiles.
 
 ## macOS keyboard
 

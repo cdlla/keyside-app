@@ -29,6 +29,10 @@ const CHECKS: &[(&str, fn())] = &[
     ("profile_dialog_keeps_itself_alive_while_shown", profile_dialog::profile_dialog_keeps_itself_alive_while_shown),
     ("remove_alert_copy", chooser::remove_alert_copy),
     ("text_menu_layouts_fill", pikvm_desktop_viewer::ui::text::widget_checks::text_menu_layouts_fill),
+    (
+        "viewer_saves_nothing_once_its_window_closed",
+        pikvm_desktop_viewer::ui::viewer::widget_checks::viewer_saves_nothing_once_its_window_closed,
+    ),
 ];
 
 fn main() {

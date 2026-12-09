@@ -24,7 +24,7 @@ flatpak run io.github.cdlla.pikvm_desktop_viewer
 
 `update-cargo-sources.sh` downloads `flatpak-cargo-generator.py` at a pinned commit and writes `cargo-sources.json` from `Cargo.lock`. That file is generated and gitignored; regenerate it whenever `Cargo.lock` changes.
 
-Inside the sandbox the profiles live in the Flatpak's own config directory, so add them with `flatpak run ... --add` as above.
+Inside the sandbox the profiles live in the Flatpak's own config directory, so add them in the app, or with `flatpak run ... --add` as above.
 
 ## Permissions
 

@@ -367,6 +367,14 @@ fn device_section() -> gio::Menu {
     section
 }
 
+/// The System menu's last section: "PiKVMs…" (app.profiles) above "Quit" (app.quit).
+fn app_section() -> gio::Menu {
+    let section = gio::Menu::new();
+    section.append(Some("PiKVMs…"), Some("app.profiles"));
+    section.append(Some("Quit"), Some("app.quit"));
+    section
+}
+
 impl ViewerWindow {
     pub fn new(
         app: &adw::Application,
@@ -393,9 +401,7 @@ impl ViewerWindow {
         session_section.append(Some("Reconnect"), Some("win.reconnect"));
         session_section.append(Some("Trust new certificate…"), Some("win.trust-certificate"));
         system_menu.append_section(None, &session_section);
-        let quit_section = gio::Menu::new();
-        quit_section.append(Some("Quit"), Some("app.quit"));
-        system_menu.append_section(None, &quit_section);
+        system_menu.append_section(None, &app_section());
         let bar = CommandBar::new(title, &system_menu);
 
         let picture = gtk::Picture::for_paintable(paintable);
@@ -755,6 +761,17 @@ mod tests {
             ("Reset video stream", "win.reset-stream"),
             ("Save screenshot…", "win.save-screenshot"),
         ];
+        assert_eq!(got, want.map(|(a, b)| (a.to_owned(), b.to_owned())));
+    }
+
+    #[test]
+    fn app_section_items() {
+        let m = app_section();
+        let attr = |i, name| m.item_attribute_value(i, name, None).and_then(|v| v.get::<String>());
+        let got: Vec<_> = (0..m.n_items())
+            .map(|i| (attr(i, gio::MENU_ATTRIBUTE_LABEL).unwrap(), attr(i, gio::MENU_ATTRIBUTE_ACTION).unwrap()))
+            .collect();
+        let want = [("PiKVMs…", "app.profiles"), ("Quit", "app.quit")];
         assert_eq!(got, want.map(|(a, b)| (a.to_owned(), b.to_owned())));
     }
 

@@ -6,7 +6,7 @@ The PNGs here are used by the README and the AppStream metainfo. To regenerate t
 cargo run -p pikvm-desktop-viewer --example screenshots
 ```
 
-The command opens a real viewer window for a few seconds and writes `viewer.png`, `viewer-dark.png`, `command-bar.png` and `device-controls.png` at 2× scale (2560×1600). It then closes the window and exits.
+The command opens a real viewer window for a few seconds and writes `viewer.png`, `viewer-dark.png`, `command-bar.png` and `device-controls.png` at 2× scale (2560×1600). It then shows the PiKVMs window over an empty scratch profile store and writes `pikvms-empty.png` and `pikvms-add.png` (the Add PiKVM dialog, filled in but never submitted) at 1280×1120. It then closes the windows and exits.
 
 ## How the shots are made
 

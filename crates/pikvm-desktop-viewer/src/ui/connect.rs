@@ -87,11 +87,12 @@ impl Viewer {
         {
             return PinOutcome::Cancelled;
         }
+        if self.closed() {
+            return PinOutcome::Cancelled;
+        }
         let mut updated = self.profile();
         updated.fingerprint = Some(presented.to_hex());
-        if let Err(e) = self.store.upsert(&updated) {
-            warn!("saving the pinned certificate: {e:#}");
-        }
+        self.save_profile(&updated);
         *self.profile.borrow_mut() = updated;
         PinOutcome::Trusted
     }
@@ -124,6 +125,9 @@ impl Viewer {
     /// Saves what the successful login taught us: the password, 2FA use and a changed user name.
     pub(crate) fn login_succeeded(&self) {
         let Some(pending) = self.pending.borrow_mut().take() else { return };
+        if self.closed() {
+            return;
+        }
         let mut profile = self.profile();
         let mut changed = false;
         if pending.user != profile.user {
@@ -135,9 +139,7 @@ impl Viewer {
             changed = true;
         }
         if changed {
-            if let Err(e) = self.store.upsert(&profile) {
-                warn!("saving the profile: {e:#}");
-            }
+            self.save_profile(&profile);
             *self.profile.borrow_mut() = profile.clone();
         }
         if pending.remember

@@ -8,7 +8,8 @@
 //! It opens a real viewer window, waits for the stream to go live, then turns the window (and an open popover, drawn
 //! where it sits) into a texture with GTK's own renderer and saves it as PNG. It never grabs the screen, never sends
 //! input to the device (every event controller in the window is switched off), never prompts for a password and
-//! never touches the clipboard or audio devices.
+//! never touches the clipboard or audio devices. Last, it renders the PiKVMs window over an empty scratch store, then
+//! with the Add PiKVM dialog filled in (never submitted).
 //!
 //! By default the device is an in-process fake kvmd on a free local port that serves `--image` (the mock desktop in
 //! `docs/screenshots/source/`) as a static MJPEG screen. With `--profile`, it connects to that saved profile the way
@@ -31,7 +32,9 @@ use kvmd_client::stream::StreamMode;
 use pikvm_desktop_viewer::profiles::{Profile, ProfileStore, migrate_legacy_config_dir};
 use pikvm_desktop_viewer::runtime::start_runtime;
 use pikvm_desktop_viewer::secrets::{KeyringStore, MemoryStore, SecretStore};
+use pikvm_desktop_viewer::ui::chooser::{ProfilesEnv, ProfilesWindow};
 use pikvm_desktop_viewer::ui::icons;
+use pikvm_desktop_viewer::ui::open_viewers::OpenViewers;
 use pikvm_desktop_viewer::ui::viewer::Viewer;
 use pikvm_desktop_viewer::video;
 
@@ -42,6 +45,9 @@ const HEIGHT: i32 = 800;
 const LIVE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Frames to wait for once live, so the picture is a settled one.
 const FRAMES: u32 = 5;
+/// The PiKVMs window's size in logical pixels: wide enough for the Add dialog to float over it.
+const PIKVMS_WIDTH: i32 = 640;
+const PIKVMS_HEIGHT: i32 = 560;
 
 #[derive(Parser)]
 #[command(about = "Render the pikvm-desktop-viewer screenshots from the app's own widgets")]
@@ -93,6 +99,8 @@ fn main() -> ExitCode {
         Err(e) => return fail(&e),
     };
     let store_path = scratch.path().join("profiles.toml");
+    // The PiKVMs window's shots start from no saved PiKVMs.
+    let empty_store = scratch.path().join("empty/profiles.toml");
     if let Err(e) = ProfileStore::new(store_path.clone()).upsert(&target.profile) {
         return fail(&format!("cannot write the scratch profile: {e:#}"));
     }
@@ -136,9 +144,13 @@ fn main() -> ExitCode {
         let start = viewer.clone();
         let password = password.clone();
         glib::spawn_future_local(async move { start.start(Some(password)).await });
-        let (out, ok) = (out.clone(), ok2.clone());
+        let (out, ok, app, empty_store) = (out.clone(), ok2.clone(), app.clone(), empty_store.clone());
         glib::spawn_future_local(async move {
-            match shoot(&viewer, &out, scale).await {
+            let shot = match shoot(&viewer, &out, scale).await {
+                Ok(()) => shoot_pikvms(&app, &empty_store, &out, scale).await,
+                Err(e) => Err(e),
+            };
+            match shot {
                 Ok(()) => ok.set(true),
                 Err(e) => eprintln!("screenshots: {e}"),
             }
@@ -305,6 +317,35 @@ async fn shoot(viewer: &Rc<Viewer>, out: &Path, scale: f64) -> Result<(), String
     window.activate_action("win.mass-storage", None).map_err(|e| format!("opening Mass storage: {e}"))?;
     sleep(1000).await;
     save(&capture(&window, None, scale).await?, &out.join("device-controls.png"))?;
+    Ok(())
+}
+
+/// Renders the PiKVMs window over `empty_store` (no saved PiKVMs), then with the Add PiKVM dialog filled in. Nothing
+/// is saved: the dialog is never submitted, and the keyring is an in-memory one.
+async fn shoot_pikvms(app: &adw::Application, empty_store: &Path, out: &Path, scale: f64) -> Result<(), String> {
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemoryStore::default());
+    let env = ProfilesEnv::new(empty_store.to_owned(), secrets, OpenViewers::default(), |_| {});
+    let pikvms = ProfilesWindow::new(env);
+    let window: gtk::Window = pikvms.window().clone().upcast();
+    window.set_application(Some(app));
+    window.set_default_size(PIKVMS_WIDTH, PIKVMS_HEIGHT);
+    window.present();
+    mute_input(window.upcast_ref());
+    sleep(1000).await;
+    save(&capture(&window, None, scale).await?, &out.join("pikvms-empty.png"))?;
+
+    let add = pikvms.add_dialog();
+    add.name.set_text("office-pikvm");
+    add.address.set_text("pikvm.local");
+    add.present(&window);
+    mute_input(window.upcast_ref());
+    sleep(1000).await;
+    // Focus selects the name; show it as typed, with the cursor after it.
+    add.name.set_position(-1);
+    sleep(300).await;
+    save(&capture(&window, None, scale).await?, &out.join("pikvms-add.png"))?;
+    add.dialog().force_close();
+    window.close();
     Ok(())
 }
 

@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::io::Read;
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -122,42 +121,67 @@ fn main() -> ExitCode {
     let rt = start_runtime();
     icons::register();
     let app = adw::Application::builder().application_id(APP_ID).flags(gio::ApplicationFlags::NON_UNIQUE).build();
-    let holder: Rc<RefCell<Option<Rc<Viewer>>>> = Rc::default();
-    // Quit closes the window, which runs the same shutdown as the window's close button.
+    // Built once: every activation (a Dock click on macOS) shares the open viewers and the PiKVMs window.
+    let viewers = OpenViewers::default();
+    let opener = Rc::new(ViewerOpener {
+        store_path: store_path.clone(),
+        secrets: secrets.clone(),
+        handle: rt.handle().clone(),
+        viewers: viewers.clone(),
+    });
+    let env = {
+        let (opener, app) = (opener.clone(), app.downgrade());
+        ProfilesEnv::new(store_path, secrets, viewers, move |p| {
+            if let Some(app) = app.upgrade() {
+                opener.open_viewer(&app, p, None, None);
+            }
+        })
+    };
+    // Quit closes every window, which runs each one's own close handling (a viewer's shutdown).
     let quit = gio::SimpleAction::new("quit", None);
     {
-        let app = app.clone();
-        let holder = holder.clone();
-        quit.connect_activate(move |_, _| match holder.borrow().as_ref() {
-            Some(v) => v.window().window().close(),
-            None => app.quit(),
+        let app = app.downgrade();
+        quit.connect_activate(move |_, _| {
+            let Some(app) = app.upgrade() else { return };
+            let windows = app.windows();
+            if windows.is_empty() {
+                app.quit();
+            }
+            for w in windows {
+                w.close();
+            }
         });
     }
     app.add_action(&quit);
-    // GTK's macOS backend binds Cmd+Q to `app.quit` at startup, which would steal the key from the remote.
-    // The System menu's Quit item stays.
+    // System → PiKVMs…, and on macOS the app menu's Preferences, which GTK binds to `app.preferences`.
+    let names: &[&str] = if cfg!(target_os = "macos") { &["profiles", "preferences"] } else { &["profiles"] };
+    for name in names {
+        let action = gio::SimpleAction::new(name, None);
+        let (weak, env) = (app.downgrade(), env.clone());
+        action.connect_activate(move |_, _| {
+            if let Some(app) = weak.upgrade() {
+                present_profiles(&app, &env);
+            }
+        });
+        app.add_action(&action);
+    }
+    // GTK's macOS backend binds Cmd+Q to `app.quit` and Cmd+, to `app.preferences` at startup, which would steal the
+    // keys from the remote. The menu items stay.
     app.connect_startup(|app| {
         app.set_accels_for_action("app.quit", &[]);
+        #[cfg(target_os = "macos")]
+        app.set_accels_for_action("app.preferences", &[]);
         if let Some(display) = gtk::gdk::Display::default() {
             icons::install(&display);
         }
         gtk::Window::set_default_icon_name(APP_ID);
     });
 
-    let opener = Rc::new(ViewerOpener { store_path, secrets, handle: rt.handle().clone(), holder });
     app.connect_activate(move |app| match &start {
         Start::Viewer { profile, stream_override, .. } => {
             opener.open_viewer(app, profile.clone(), *stream_override, stdin_password.clone());
         }
-        Start::Profiles => {
-            let (store_path, secrets) = (opener.store_path.clone(), opener.secrets.clone());
-            let opener = opener.clone();
-            let app2 = app.clone();
-            let env = ProfilesEnv::new(store_path, secrets, OpenViewers::default(), move |p| {
-                opener.open_viewer(&app2, p, None, None)
-            });
-            present_profiles(app, &env);
-        }
+        Start::Profiles => present_profiles(app, &env),
     });
     let code = app.run_with_args(&[argv0]);
     rt.shutdown_timeout(Duration::from_secs(2));
@@ -169,7 +193,8 @@ struct ViewerOpener {
     store_path: std::path::PathBuf,
     secrets: Arc<dyn SecretStore>,
     handle: tokio::runtime::Handle,
-    holder: Rc<RefCell<Option<Rc<Viewer>>>>,
+    /// Holds each viewer until its window closes.
+    viewers: OpenViewers,
 }
 
 impl ViewerOpener {
@@ -180,6 +205,11 @@ impl ViewerOpener {
         stream_override: Option<StreamMode>,
         stdin_password: Option<Password>,
     ) {
+        // One viewer per profile: an activation that asks again brings the open one forward.
+        if self.viewers.present(&profile.name) {
+            return;
+        }
+        let name = profile.name.clone();
         let viewer = Viewer::new(
             app,
             profile,
@@ -188,7 +218,7 @@ impl ViewerOpener {
             self.secrets.clone(),
             self.handle.clone(),
         );
-        *self.holder.borrow_mut() = Some(viewer.clone());
+        self.viewers.add(&name, viewer.window().window(), viewer.clone());
         gtk::glib::spawn_future_local(async move { viewer.start(stdin_password).await });
     }
 }

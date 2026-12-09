@@ -24,6 +24,7 @@ use crate::secrets::SecretStore;
 use crate::ui::device::DeviceSnapshot;
 use crate::ui::drive::DriveDialog;
 use crate::ui::keys::Playback;
+use crate::ui::open_viewers::is_destroyed;
 use crate::ui::settings::SettingsDialog;
 use crate::ui::status::StreamUiState;
 use crate::ui::window::ViewerWindow;
@@ -481,11 +482,22 @@ impl Viewer {
         let mut profile = self.profile.borrow_mut();
         let before = profile.clone();
         f(&mut profile);
-        if *profile != before
-            && let Err(e) = self.store.upsert(&profile)
-        {
+        if *profile != before {
+            self.save_profile(&profile);
+        }
+    }
+
+    /// Saves `profile` to the store while this viewer's window is open; see `save_while_open`.
+    pub(crate) fn save_profile(&self, profile: &Profile) {
+        if let Err(e) = save_while_open(&self.store, self.win.window(), profile) {
             warn!("saving the profile: {e:#}");
         }
+    }
+
+    /// Whether this viewer's window is closed. A future that outlives it (a certificate or login prompt) must then
+    /// neither save the profile nor start a session.
+    pub(crate) fn closed(&self) -> bool {
+        is_destroyed(self.win.window())
     }
 
     /// Shows `text` on the status card (`None` hides it).
@@ -500,6 +512,9 @@ impl Viewer {
     /// Starts a session with `creds`, using the profile's pinned certificate. Any previous session is
     /// shut down first and its late events are ignored.
     pub(crate) fn connect(self: &Rc<Self>, creds: Credentials, pending: Option<PendingLogin>) {
+        if self.closed() {
+            return;
+        }
         *self.pending.borrow_mut() = pending;
         let profile = self.profile.borrow().clone();
         let pin = match (profile.pin(), &profile.fingerprint) {
@@ -616,5 +631,80 @@ impl Viewer {
         if let Some(p) = &self.pipeline {
             p.stop();
         }
+    }
+}
+
+/// Saves `profile` to `store` unless its viewer `window` is closed, and says whether it did. Once the window is
+/// closed the PiKVMs window may edit or remove the profile, and a late save from the closed viewer (a certificate
+/// trusted, a login learnt) would undo that edit or bring the removed profile back.
+pub(crate) fn save_while_open(
+    store: &ProfileStore,
+    window: &impl IsA<gtk::Window>,
+    profile: &Profile,
+) -> anyhow::Result<bool> {
+    if is_destroyed(window) {
+        debug!("not saving profile {:?}: its window is closed", profile.name);
+        return Ok(false);
+    }
+    store.upsert(profile)?;
+    Ok(true)
+}
+
+/// Checks run by `tests/gtk_widgets.rs` on the main thread. They use a window that is never shown and a scratch
+/// profile file.
+#[doc(hidden)]
+pub mod widget_checks {
+    use super::*;
+
+    fn profile(name: &str) -> Profile {
+        Profile {
+            name: name.into(),
+            host: "pikvm.local".into(),
+            port: 443,
+            user: "admin".into(),
+            fingerprint: None,
+            uses_2fa: false,
+            swap_cmd_ctrl: false,
+            stream: Default::default(),
+            bar_pinned: false,
+            bar_position: Default::default(),
+            shortcuts: vec![],
+            macros: vec![],
+            play_audio: false,
+            paste_keymap: None,
+        }
+    }
+
+    pub fn viewer_saves_nothing_once_its_window_closed() {
+        let dir = std::env::temp_dir().join(format!("pikvm-widget-checks-{}-late-save", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        let store = ProfileStore::new(dir.join("profiles.toml"));
+        let office = profile("office-pikvm");
+        store.upsert(&office).expect("scratch store");
+        let pinned = Profile { fingerprint: Some("ab".repeat(32)), ..office.clone() };
+
+        // While the window is open, a trusted certificate is saved.
+        let window = gtk::Window::new();
+        assert!(save_while_open(&store, &window, &pinned).expect("save"));
+        assert_eq!(store.get("office-pikvm").expect("read"), Some(pinned.clone()));
+
+        // The window closes; the PiKVMs window then edits one profile and removes the other.
+        let lab = profile("lab-pikvm");
+        store.upsert(&lab).expect("scratch store");
+        let lab_window = gtk::Window::new();
+        window.destroy();
+        lab_window.destroy();
+        let edited = Profile { host: "pikvm-2.local".into(), fingerprint: None, ..office.clone() };
+        store.upsert(&edited).expect("edit");
+        store.remove("lab-pikvm").expect("remove");
+
+        // The closed viewers' late saves change nothing: the edit stays, and the removed profile stays removed.
+        assert!(!save_while_open(&store, &window, &pinned).expect("late save"));
+        let lab_pinned = Profile { fingerprint: Some("cd".repeat(32)), ..lab };
+        assert!(!save_while_open(&store, &lab_window, &lab_pinned).expect("late save"));
+        assert_eq!(store.list().expect("read"), vec![edited]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
