@@ -27,6 +27,12 @@ pub enum Error {
     Unavailable,
     #[error("cancelled")]
     Cancelled,
+    /// A download didn't finish in time.
+    #[error("timed out")]
+    TimedOut,
+    /// An upload stopped moving: the PiKVM took no data for the stall limit.
+    #[error("the upload stalled")]
+    Stalled,
     /// A local file could not be read, or changed while it was being sent.
     #[error("{0}")]
     LocalFile(String),

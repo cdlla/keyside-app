@@ -237,7 +237,8 @@ pub fn reply_error(status: u16, body: &[u8]) -> Error {
         409 => Error::Busy,
         503 => Error::Unavailable,
         400 => Error::Refused(refused_message(body).unwrap_or_else(|| "HTTP 400".into())),
-        _ => Error::Protocol(format!("HTTP {status}")),
+        // kvmd answers an unexpected exception (a GPIO driver failure, say) with 500 and the same JSON.
+        _ => refused_message(body).map_or_else(|| Error::Protocol(format!("HTTP {status}")), Error::Refused),
     }
 }
 
@@ -282,7 +283,7 @@ pub async fn snapshot_to_file(
     };
     let result = match tokio::time::timeout(SNAPSHOT_TIMEOUT, work).await {
         Ok(r) => r,
-        Err(_) => Err(Error::Unreachable("timed out".into())),
+        Err(_) => Err(Error::TimedOut),
     };
     if result.is_err() {
         let _ = tokio::fs::remove_file(&part).await;
@@ -428,7 +429,7 @@ pub async fn upload(
                 if now != last_sent {
                     (last_sent, last_change) = (now, tokio::time::Instant::now());
                 } else if now < size && last_change.elapsed() >= UPLOAD_STALL {
-                    return Err(Error::Unreachable("upload stalled".into()));
+                    return Err(Error::Stalled);
                 }
             }
             _ = tick.tick() => {
@@ -622,6 +623,10 @@ mod tests {
         assert!(matches!(reply_error(401, b""), Error::AuthRequired));
         assert!(matches!(reply_error(403, b""), Error::AuthRequired));
         assert!(matches!(reply_error(500, b""), Error::Protocol(m) if m == "HTTP 500"));
+        let body =
+            br#"{"ok": false, "result": {"error": "GpioDriverOfflineError", "error_msg": "GPIO driver is offline"}}"#;
+        assert!(matches!(reply_error(500, body), Error::Refused(m) if m == "GPIO driver is offline"));
+        assert!(matches!(reply_error(502, b"<html>Bad Gateway</html>"), Error::Protocol(m) if m == "HTTP 502"));
 
         let body = br#"{"ok":false,"result":{"error":"MsdConnectedError","error_msg":"MSD is connected to Server, but shouldn't for this operation"}}"#;
         assert!(

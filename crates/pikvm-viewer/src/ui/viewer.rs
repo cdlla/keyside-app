@@ -1026,6 +1026,7 @@ impl Viewer {
     fn upload_done(self: &Rc<Self>, id: u64, name: &str, result: Result<(), kvmd_client::Error>) {
         match &result {
             Ok(()) => info!("upload finished"),
+            Err(kvmd_client::Error::Cancelled) => debug!("upload cancelled"),
             Err(e) => warn!("upload failed: {e}"),
         }
         debug!("upload of {name} ended");
@@ -1095,6 +1096,7 @@ fn upload_notice(name: &str, result: &Result<(), kvmd_client::Error>) -> String 
     match result {
         Ok(()) => format!("Uploaded {name}"),
         Err(kvmd_client::Error::Cancelled) => "Upload cancelled".into(),
+        Err(kvmd_client::Error::Stalled) => format!("Upload of {name} stalled: the PiKVM stopped taking data"),
         Err(e) => format!("Couldn't upload {name}: {e}"),
     }
 }
@@ -1239,6 +1241,10 @@ mod tests {
         assert_eq!(upload_notice("a.iso", &Err(kvmd_client::Error::Cancelled)), "Upload cancelled");
         let e = kvmd_client::Error::LocalFile("the file changed while uploading".into());
         assert_eq!(upload_notice("a.iso", &Err(e)), "Couldn't upload a.iso: the file changed while uploading");
+        assert_eq!(
+            upload_notice("a.iso", &Err(kvmd_client::Error::Stalled)),
+            "Upload of a.iso stalled: the PiKVM stopped taking data"
+        );
     }
 
     #[test]

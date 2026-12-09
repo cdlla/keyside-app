@@ -457,6 +457,7 @@ mod tests {
         assert_eq!(screenshot_notice(&Ok(5)), "Screenshot saved");
         assert_eq!(screenshot_notice(&Err(Error::Unavailable)), "Couldn't save the screenshot: no video signal");
         assert!(screenshot_notice(&Err(Error::Busy)).starts_with("Couldn't save the screenshot: "));
+        assert_eq!(screenshot_notice(&Err(Error::TimedOut)), "Couldn't save the screenshot: timed out");
     }
 
     /// The MSD state of spec section 4.4, without the upload.
