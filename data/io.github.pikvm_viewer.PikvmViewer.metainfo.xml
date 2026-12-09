@@ -4,7 +4,7 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT OR Apache-2.0</project_license>
   <name>PiKVM Viewer</name>
-  <summary>View and control computers through a PiKVM</summary>
+  <summary>Native viewer for PiKVM devices</summary>
   <description>
     <p>
       PiKVM Viewer is a native viewer for PiKVM. It shows the H.264 video

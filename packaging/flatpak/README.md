@@ -8,7 +8,7 @@ Install these yourself; nothing here installs them:
 
 - `flatpak` and `flatpak-builder`
 - the GNOME 49 platform and SDK, and the Rust extension:
-  `flatpak install flathub org.gnome.Platform//49 org.gnome.Sdk//49 org.freedesktop.Sdk.Extension.rust-stable//49`
+  `flatpak install flathub org.gnome.Platform//49 org.gnome.Sdk//49 org.freedesktop.Sdk.Extension.rust-stable//25.08`
 - Python 3 with `aiohttp` and `tomlkit`, for the cargo sources generator
 
 ## Build and run
@@ -29,5 +29,5 @@ Inside the sandbox the profiles live in the Flatpak's own config directory, so a
 ## Notes
 
 - H.264 decoding: the runtime decodes H.264 through the `openh264` extension (downloaded from Cisco at install time) or the `ffmpeg-full` extension. The viewer falls back from `avdec_h264` to `openh264dec`. Which one your runtime provides is not confirmed.
-- Bumping the runtime: change `runtime-version` (and the `sdk-extensions` branch to match), rebuild, and check that libnice is still needed.
+- Bumping the runtime: change `runtime-version`, then install the `rust-stable` extension branch of the freedesktop SDK release that GNOME version is based on (GNOME 49 uses freedesktop-sdk 25.08, so `//25.08`; the extension is branched by freedesktop SDK release, not GNOME version). Rebuild and check that libnice is still needed.
 - The libnice `sha256` was computed locally; verify it against upstream before submitting to Flathub.

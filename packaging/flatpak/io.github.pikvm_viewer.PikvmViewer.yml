@@ -42,5 +42,6 @@ modules:
       - install -Dm644 crates/pikvm-viewer/resources/icons/scalable/apps/io.github.pikvm_viewer.PikvmViewer.svg /app/share/icons/hicolor/scalable/apps/io.github.pikvm_viewer.PikvmViewer.svg
     sources:
       - type: dir
+        skip: [target, .git, .superpowers]
         path: ../..
       - cargo-sources.json
