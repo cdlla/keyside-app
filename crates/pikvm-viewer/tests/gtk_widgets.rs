@@ -6,9 +6,11 @@ use pikvm_viewer::ui::bar::widget_checks;
 const CHECKS: &[(&str, fn())] = &[
     ("bar_builds_and_shows_activity", widget_checks::bar_builds_and_shows_activity),
     ("bar_tracks_all_menu_buttons", widget_checks::bar_tracks_all_menu_buttons),
+    ("bundled_icons_resolve", pikvm_viewer::ui::icons::check_bundled_icons_resolve),
 ];
 
 fn main() {
+    pikvm_viewer::ui::icons::register();
     if gtk::init().is_err() {
         skip("gtk_widgets", Need::Display, "GTK could not initialise (no display?)");
         return;

@@ -12,6 +12,7 @@ use pikvm_viewer::cli::{Command, parse_args, unknown_profile_message};
 use pikvm_viewer::profiles::ProfileStore;
 use pikvm_viewer::runtime::start_runtime;
 use pikvm_viewer::secrets::{KeyringStore, MemoryStore, SecretStore};
+use pikvm_viewer::ui::icons;
 use pikvm_viewer::ui::viewer::Viewer;
 use pikvm_viewer::video;
 
@@ -82,6 +83,7 @@ fn main() -> ExitCode {
     let stdin_password = if password_stdin { read_stdin_password().map(Password::new) } else { None };
 
     let rt = start_runtime();
+    icons::register();
     let app = adw::Application::builder().application_id(APP_ID).flags(gio::ApplicationFlags::NON_UNIQUE).build();
     let holder: Rc<RefCell<Option<Rc<Viewer>>>> = Rc::default();
     // Quit closes the window, which runs the same shutdown as the window's close button.
@@ -97,7 +99,13 @@ fn main() -> ExitCode {
     app.add_action(&quit);
     // GTK's macOS backend binds Cmd+Q to `app.quit` at startup, which would steal the key from the remote.
     // The System menu's Quit item stays.
-    app.connect_startup(|app| app.set_accels_for_action("app.quit", &[]));
+    app.connect_startup(|app| {
+        app.set_accels_for_action("app.quit", &[]);
+        if let Some(display) = gtk::gdk::Display::default() {
+            icons::install(&display);
+        }
+        gtk::Window::set_default_icon_name(APP_ID);
+    });
 
     let handle = rt.handle().clone();
     app.connect_activate(move |app| {

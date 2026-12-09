@@ -12,6 +12,7 @@ use gtk::prelude::*;
 
 use crate::profiles::BarPosition;
 use crate::ui::device::{DeviceView, ItemState};
+use crate::ui::icons;
 use crate::ui::status::DotState;
 
 /// Colours from kvmd's web UI (`web/share/css/vars.css`, the `--cs-navbar-*` values used by `navbar.css`).
@@ -114,51 +115,29 @@ pub struct CommandBar {
     pointer_on_bar: BoolCallbacks,
 }
 
-fn item_button(icons: &[&str], fallback: &str, tooltip: &str) -> gtk::Button {
+fn item_button(icon: &str, tooltip: &str) -> gtk::Button {
     let button = gtk::Button::builder().tooltip_text(tooltip).css_classes(["bar-item"]).build();
-    set_icon(&button, icons, fallback);
+    set_icon(&button, icon);
     button
 }
 
-/// The first of `icons` the display's icon theme has. Without the Adwaita icon theme (e.g. a Homebrew GTK on
-/// macOS) only GTK's built-in icons exist.
-fn themed_icon<'a>(widget: &impl IsA<gtk::Widget>, icons: &[&'a str]) -> Option<&'a str> {
-    let theme = gtk::IconTheme::for_display(&widget.as_ref().display());
-    icons.iter().copied().find(|name| theme.has_icon(name))
+/// Shows one of the app's own icons (`ui::icons`), which every platform has.
+fn set_icon(button: &impl IsA<gtk::Button>, icon: &str) {
+    button.as_ref().set_icon_name(icon);
 }
 
-/// Shows the first of `icons` the icon theme has, or `fallback` text.
-fn set_icon(button: &impl IsA<gtk::Button>, icons: &[&str], fallback: &str) {
-    let button = button.as_ref();
-    match themed_icon(button, icons) {
-        Some(name) => button.set_icon_name(name),
-        None => button.set_label(fallback),
-    }
-}
-
-const FULLSCREEN_ICONS: &[&str] = &["view-fullscreen-symbolic", "window-maximize-symbolic"];
-// Without a restore icon, the full-screen icon (its tooltip still says "Leave full screen").
-const RESTORE_ICONS: &[&str] = &["view-restore-symbolic", "view-fullscreen-symbolic"];
-const SYSTEM_ICONS: &[&str] = &["emblem-system-symbolic", "preferences-system-symbolic"];
-const KEYS_ICONS: &[&str] = &["input-keyboard-symbolic"];
-const TEXT_ICONS: &[&str] = &["insert-text-symbolic", "format-text-plaintext-symbolic"];
-const STOP_ICONS: &[&str] = &["media-playback-stop-symbolic", "process-stop-symbolic"];
-
-/// How a menu button looks on a horizontal bar (its word) and on a vertical one (an icon, or a glyph).
+/// How a menu button looks on a horizontal bar (its word) and on a vertical one (an icon).
 struct MenuLook {
     label: &'static str,
-    icons: &'static [&'static str],
-    glyph: &'static str,
+    icon: &'static str,
 }
 
-const SYSTEM_LOOK: MenuLook = MenuLook { label: "System", icons: SYSTEM_ICONS, glyph: "⚙" };
-const KEYS_LOOK: MenuLook = MenuLook { label: "Keys", icons: KEYS_ICONS, glyph: "⌨" };
-const TEXT_LOOK: MenuLook = MenuLook { label: "Text", icons: TEXT_ICONS, glyph: "T" };
-const POWER_LOOK: MenuLook = MenuLook { label: "Power", icons: &["system-shutdown-symbolic"], glyph: "⏻" };
-const DRIVE_LOOK: MenuLook =
-    MenuLook { label: "Drive", icons: &["drive-optical-symbolic", "media-optical-symbolic"], glyph: "◎" };
-const GPIO_LOOK: MenuLook =
-    MenuLook { label: "GPIO", icons: &["network-wired-symbolic", "preferences-other-symbolic"], glyph: "⎍" };
+const SYSTEM_LOOK: MenuLook = MenuLook { label: "System", icon: icons::SYSTEM };
+const KEYS_LOOK: MenuLook = MenuLook { label: "Keys", icon: icons::KEYS };
+const TEXT_LOOK: MenuLook = MenuLook { label: "Text", icon: icons::TEXT };
+const POWER_LOOK: MenuLook = MenuLook { label: "Power", icon: icons::POWER };
+const DRIVE_LOOK: MenuLook = MenuLook { label: "Drive", icon: icons::DRIVE };
+const GPIO_LOOK: MenuLook = MenuLook { label: "GPIO", icon: icons::GPIO };
 /// The looks of `CommandBar::menu_buttons`, in the same order.
 const MENU_LOOKS: [&MenuLook; 6] = [&SYSTEM_LOOK, &KEYS_LOOK, &TEXT_LOOK, &POWER_LOOK, &DRIVE_LOOK, &GPIO_LOOK];
 
@@ -175,11 +154,7 @@ fn menu_button(label: &str, menu: &gio::MenuModel) -> gtk::MenuButton {
 
 fn apply_menu_look(button: &gtk::MenuButton, look: &MenuLook, vertical: bool) {
     if vertical {
-        match themed_icon(button, look.icons) {
-            Some(name) => button.set_icon_name(name),
-            // A custom child, because a menu button's own label always comes with an arrow.
-            None => button.set_child(Some(&gtk::Label::new(Some(look.glyph)))),
-        }
+        button.set_icon_name(look.icon);
         button.set_always_show_arrow(false);
         button.set_tooltip_text(Some(look.label));
     } else {
@@ -216,7 +191,7 @@ impl CommandBar {
             .css_classes(["bar-item"])
             .visible(false)
             .build();
-        set_icon(&pin, &["view-pin-symbolic"], "📌");
+        set_icon(&pin, icons::PIN);
         let name = gtk::Label::builder().label(profile_name).css_classes(["bar-name"]).build();
         let dot = gtk::Box::builder()
             .halign(gtk::Align::Center)
@@ -257,9 +232,9 @@ impl CommandBar {
         center.append(&activity_spinner);
         center.append(&stop_button);
 
-        let fullscreen = item_button(FULLSCREEN_ICONS, "⤢", "Full screen");
+        let fullscreen = item_button(icons::FULLSCREEN, "Full screen");
         fullscreen.set_action_name(Some("win.fullscreen"));
-        let disconnect = item_button(&["window-close-symbolic"], "✕", "Disconnect");
+        let disconnect = item_button(icons::DISCONNECT, "Disconnect");
         disconnect.add_css_class("bar-end");
         disconnect.connect_clicked(|b| {
             if let Some(window) = b.root().and_downcast::<gtk::Window>() {
@@ -392,7 +367,7 @@ impl CommandBar {
             apply_menu_look(button, look, vertical);
         }
         if vertical {
-            set_icon(&self.stop_button, STOP_ICONS, "■");
+            set_icon(&self.stop_button, icons::STOP);
             self.stop_button.set_tooltip_text(Some("Stop"));
         } else {
             self.stop_button.set_label("Stop");
@@ -574,9 +549,9 @@ impl CommandBar {
         } else {
             self.bar.remove_css_class("floating");
         }
-        let (icons, fallback, tooltip) =
-            if on { (RESTORE_ICONS, "⤡", "Leave full screen") } else { (FULLSCREEN_ICONS, "⤢", "Full screen") };
-        set_icon(&self.fullscreen, icons, fallback);
+        let (icon, tooltip) =
+            if on { (icons::RESTORE, "Leave full screen") } else { (icons::FULLSCREEN, "Full screen") };
+        set_icon(&self.fullscreen, icon);
         self.fullscreen.set_tooltip_text(Some(tooltip));
     }
 }

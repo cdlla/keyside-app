@@ -1,0 +1,1 @@
+These icons were drawn for pikvm-viewer on 2026-12-09 from rectangles, circles and arcs. They are original work, licensed like the rest of the project under MIT OR Apache-2.0. Rules: 16×16, fills only, one colour (#222222), no strokes, text or gradients, so GTK recolours them. The app icon is a 128×128 full-colour SVG and doesn't use PiKVM's logo.

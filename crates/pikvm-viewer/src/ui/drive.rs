@@ -402,7 +402,7 @@ impl DriveDialog {
             let row = adw::ActionRow::builder().title(name).use_markup(false).subtitle(image_subtitle(img)).build();
             if img.removable {
                 let button = gtk::Button::builder()
-                    .icon_name("user-trash-symbolic")
+                    .icon_name(crate::ui::icons::TRASH)
                     .tooltip_text("Remove…")
                     .valign(gtk::Align::Center)
                     .css_classes(["flat"])

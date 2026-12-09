@@ -566,7 +566,7 @@ pub(crate) fn open(viewer: &Rc<Viewer>) {
     }
     let dialog = adw::PreferencesDialog::builder().title("Device settings").build();
 
-    let video = adw::PreferencesPage::builder().title("Video").icon_name("video-display-symbolic").build();
+    let video = adw::PreferencesPage::builder().title("Video").icon_name(crate::ui::icons::DISPLAY).build();
     let stream_group = group("Stream");
     stream_group.set_description(Some("Changing these restarts the PiKVM's video stream."));
     let quality = spin_row("JPEG quality", None, 5.0);
@@ -583,7 +583,7 @@ pub(crate) fn open(viewer: &Rc<Viewer>) {
     video.add(&stream_group);
     video.add(&h264_group);
 
-    let hid = adw::PreferencesPage::builder().title("Keyboard & mouse").icon_name("input-keyboard-symbolic").build();
+    let hid = adw::PreferencesPage::builder().title("Keyboard & mouse").icon_name(crate::ui::icons::KEYS).build();
     let mouse_group = group("Mouse");
     let mouse = Choice::new("Mode");
     let mouse_fixed = adw::ActionRow::builder().subtitle("This PiKVM can't switch the mouse mode").build();
