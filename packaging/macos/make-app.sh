@@ -320,9 +320,8 @@ packaging/third-party-crates.sh "$LICENSES/rust-crates"
   echo "into its binary, with their licence texts, are listed in rust-crates/RUST-CRATES.md; one of"
   echo "them, gst-plugin-gtk4, is MPL-2.0, and its source code is at https://crates.io/crates/gst-plugin-gtk4."
   echo
-  echo "The bundle also contains"
-  echo "these Homebrew formulae, copied as built by Homebrew. Their licence files are in the folder named"
-  echo "after each formula, where Homebrew installed any."
+  echo "The bundle also contains these Homebrew formulae, copied as built by Homebrew. Their licence"
+  echo "files are in the folder named after each formula, where Homebrew installed any."
   echo
   echo "| Formula | Version | Licence | Homepage |"
   echo "|---|---|---|---|"
