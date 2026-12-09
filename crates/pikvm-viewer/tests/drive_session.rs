@@ -191,7 +191,13 @@ fn upload_flow_against_fake() {
     let name = upload_check(&m, true, false, " small.iso", 64 * 1024).expect("small.iso can be uploaded");
     let (_cancel, done) = upload(&h, &small, &name);
     done.recv_timeout(WAIT).expect("the upload answers").expect("the upload succeeds");
-    let m = last.wait("small.iso", |m| m.storage.as_ref().is_some_and(|s| s.images.contains_key("small.iso")));
+    // The image is listed (incomplete) from the upload's start, and kvmd's reply can come before the event that
+    // ends the upload: wait for the ended state.
+    let m = last.wait("small.iso complete", |m| {
+        m.storage
+            .as_ref()
+            .is_some_and(|s| s.uploading.is_none() && s.images.get("small.iso").is_some_and(|i| i.complete))
+    });
     assert_eq!(upload_check(&m, true, false, "small.iso", 1), Err(UploadProblem::Exists("small.iso".into())));
 
     for p in [big, small] {

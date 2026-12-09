@@ -24,9 +24,9 @@ WebRTC uses the STUN server the PiKVM announces, except when the PiKVM's address
 
 ## Command bar
 
-A grey bar like the PiKVM web UI's holds the viewer's controls: the profile name, the stream kind with a status dot, the System, Keys and Text menus, full screen and disconnect.
+A grey bar like the PiKVM web UI's holds the viewer's controls: the profile name, the stream kind with a status dot, the System, Keys and Text menus, the Power, Drive and GPIO menus (see [Device controls](#device-controls)), full screen and disconnect.
 
-- **System:** the stream choice, Bar position, Reconnect, Trust new certificate…, and Quit.
+- **System:** the stream choice, Device settings…, Save screenshot…, Bar position, Reconnect, Trust new certificate…, and Quit.
 - **Keys:** built-in combinations (Ctrl+Alt+Del, Ctrl+Alt+Backspace, Alt+Tab, Alt+F4, Super, Print Screen, Ctrl+Alt+F1…F12), your saved combinations and macros, and:
   - **Send combination…** captures one combination from your keyboard and sends it, optionally saving it under a name. This is also how to send a combination your own system would otherwise intercept.
   - **Record macro…** records key presses with their timing (up to 5 minutes or 2,000 events). Choosing a saved macro plays it; the bar shows "Playing <name>… Stop", and any key press or click also stops it.
@@ -45,6 +45,23 @@ A grey bar like the PiKVM web UI's holds the viewer's controls: the profile name
 While the pointer is on the bar or one of its menus or dialogs is open, held keys and buttons are released on the remote machine, and the mouse isn't forwarded.
 
 **Storage:** the bar position, the pin, saved combinations (`[[profile.shortcut]]`) and macros (`[[profile.macro]]`) are kept per profile in `profiles.toml`, in `pikvm-viewer` under your user config directory (for example `~/.config/pikvm-viewer/profiles.toml` on Linux), or in `$PIKVM_VIEWER_CONFIG_DIR` if that is set.
+
+## Device controls
+
+The Power, Drive and GPIO menus come after Text on the bar, in the PiKVM web UI's order. Each one is hidden when the PiKVM doesn't have the feature: no ATX board (or ATX disabled), no mass storage drive, or no GPIO view configured. A kvmd-compatible device that reports none of them shows none of these menus. While the connection to the PiKVM is down they stay on the bar, greyed out, with "Not connected" as their tooltip.
+
+- **Power:** the power and HDD LEDs, then Power on (only while the power LED is off), Power off… (only while it is on), Force off (long press)… and Reset…. Power off, Force off and Reset ask first. The actions are unavailable while the PiKVM's ATX is busy or an action from the viewer hasn't finished.
+- **Drive:** the drive's status, Connect to remote machine, Disconnect from remote machine… (it asks first only for a connected read-write flash drive), and Mass storage…, which opens a dialog to:
+  - choose the drive's image (or None), its mode (CD-ROM or Flash) and Read-write, and connect it. These can only change while the drive is disconnected;
+  - see the images on the PiKVM and remove one (asked first);
+  - upload an image with Upload image….
+
+  Drive is greyed out with "Storage not found" when the PiKVM's mass storage has no storage.
+- **GPIO:** the PiKVM's own GPIO view: the labels, LEDs, switches and buttons it lists, in its table layout. A switch shows the state the PiKVM reports, not your click: it changes once the PiKVM says it has. Items the PiKVM marks for confirmation ask "Are you sure you want to perform this action?" first, and items it marks to hide close the menu after the click. A control is greyed out while its channel is busy or offline.
+- **System → Device settings…:** the PiKVM's video stream (JPEG quality, frame rate limit, resolution, H.264 bitrate and keyframe interval; changing these restarts the stream) and its keyboard and mouse (mouse mode, mouse jiggler, keyboard output, whether they are connected to the remote machine, and a reset). Only the settings the PiKVM supports are shown. These settings live on the PiKVM, not in the viewer's profile: they apply to every client, including the web UI. When the PiKVM mouse is in relative mode, a banner says so and, where the PiKVM can switch, offers "Use absolute".
+- **System → Save screenshot…:** saves the PiKVM's current frame as a JPEG. The file dialog opens in your Pictures folder (`~/Pictures` on macOS; the XDG Pictures folder, or your home folder without one, elsewhere) with a name like `<profile>-2026-12-09-140322.jpg`.
+
+**Uploads:** the image streams from disk, so even a large ISO isn't read into memory. The file name becomes the image name on the PiKVM; the upload is refused before it starts if that name can't be used, an image with that name is already there, the PiKVM hasn't enough free space, the drive is connected, or another upload is running. Progress shows in the Mass storage dialog and on the bar ("Uploading <name>… <n>%"). Cancel in the dialog or Stop on the bar cancels it, and the partial image is removed from the PiKVM. Closing the window during an upload asks first: "Keep uploading" or "Cancel upload and close".
 
 Status: early development.
 

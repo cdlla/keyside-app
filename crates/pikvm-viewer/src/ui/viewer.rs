@@ -477,6 +477,7 @@ impl Viewer {
         crate::ui::text::install(&viewer);
         crate::ui::power::install(&viewer);
         crate::ui::drive::install(&viewer);
+        crate::ui::gpio::install(&viewer);
         crate::ui::input::attach(&viewer, &viewer.win);
         viewer.win.window().present();
         viewer
@@ -986,7 +987,8 @@ impl Viewer {
             };
             s.upload_image(req, progress, done)
         };
-        info!("uploading {name} ({size} bytes)");
+        info!("upload started ({size} bytes)");
+        debug!("uploading {name}");
         *self.upload.borrow_mut() = Some(RunningUpload { id, name: name.clone(), sent: 0, total: size, cancel });
         self.activity.borrow_mut().upload_started(&name);
         self.refresh_activity();
@@ -997,7 +999,8 @@ impl Viewer {
     /// connection drops, kvmd removes the partial image, and the late `Cancelled` outcome shows "Upload cancelled".
     pub(crate) fn cancel_upload(&self) {
         let Some(upload) = self.upload.borrow_mut().take() else { return };
-        info!("cancelling the upload of {}", upload.name);
+        info!("cancelling the upload");
+        debug!("cancelling the upload of {}", upload.name);
         upload.cancel.cancel();
         self.activity.borrow_mut().upload_ended();
         self.refresh_activity();
@@ -1022,9 +1025,10 @@ impl Viewer {
     /// The upload `id` has ended. A cancelled one was already forgotten by `cancel_upload`: only its notice shows.
     fn upload_done(self: &Rc<Self>, id: u64, name: &str, result: Result<(), kvmd_client::Error>) {
         match &result {
-            Ok(()) => info!("uploaded {name}"),
-            Err(e) => warn!("upload of {name}: {e}"),
+            Ok(()) => info!("upload finished"),
+            Err(e) => warn!("upload failed: {e}"),
         }
+        debug!("upload of {name} ended");
         let current = self.upload.borrow().as_ref().is_some_and(|u| u.id == id);
         if current {
             // Finished: dropping its `UploadCancel` now cancels nothing.
