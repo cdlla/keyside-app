@@ -104,6 +104,10 @@ pub struct AudioState {
     mic_on: bool,
     /// The leg the permission prompt was opened on, while it is open.
     asking: Option<LegId>,
+    /// The current leg was asked for the microphone but its offer can't carry it (no audio section): the
+    /// session keeps its mic flag, so another click would be dropped and leave the button busy. Hidden for this
+    /// leg instead.
+    mic_unusable: bool,
 }
 
 impl AudioState {
@@ -113,7 +117,11 @@ impl AudioState {
     }
 
     pub fn buttons(&self) -> AudioButtons {
-        audio_buttons(&self.ui)
+        let mut b = audio_buttons(&self.ui);
+        if self.mic_unusable {
+            b.mic = ButtonLook::Hidden;
+        }
+        b
     }
 
     /// Follows a session event (spec 5.7, preflight A17).
@@ -124,6 +132,7 @@ impl AudioState {
                 ui.webrtc_live = false;
                 ui.sent = AvRequest::default();
                 self.leg = Some(*leg);
+                self.mic_unusable = false;
                 if self.mic_restart && *kind == StreamKind::WebRtc {
                     // The restart our `set_mic` asked for: still busy until its offer.
                     self.mic_restart = false;
@@ -148,6 +157,7 @@ impl AudioState {
                 ui.sent = *sent;
                 ui.mic_busy = false;
                 self.mic_restart = false;
+                self.mic_unusable = self.mic_on && !sent.mic;
                 self.mic_on = sent.mic;
             }
             SessionEvent::Status(status) if !matches!(status, SessionStatus::Live | SessionStatus::NoSignal) => {
@@ -155,6 +165,16 @@ impl AudioState {
             }
             _ => {}
         }
+    }
+
+    /// System → Reconnect: if a sound fault turned sound off for this session while the profile still wants it
+    /// (`wanted`), sound is back on. True when the session must be told `set_audio(true)`.
+    pub fn rearm_sound(&mut self, wanted: bool) -> bool {
+        if wanted && !self.ui.play_audio {
+            self.ui.play_audio = true;
+            return true;
+        }
+        false
     }
 
     /// Play sound was turned on or off in the menu.
@@ -429,6 +449,39 @@ mod tests {
         let mut s = live_state(1, false);
         s.mic_sent(true);
         assert_eq!(s.fault(&f), FaultAction::MicOff("no input".into()));
+    }
+
+    #[test]
+    fn reconnect_rearms_sound_after_a_fault() {
+        let mut s = live_state(1, false);
+        s.set_muted(true);
+        assert!(!s.rearm_sound(true), "sound is on: nothing to re-arm");
+        let f = PipelineFault::AudioOut("no device".into());
+        assert_eq!(s.fault(&f), FaultAction::SoundOff("no device".into()));
+        assert!(!s.rearm_sound(false), "the profile turned it off: stays off");
+        assert!(!s.ui.play_audio);
+        assert!(s.rearm_sound(true));
+        assert!(s.ui.play_audio && s.ui.muted, "back on, with the user's mute");
+        assert!(!s.rearm_sound(true), "only once");
+        // The next failure is handled again.
+        assert_eq!(s.fault(&f), FaultAction::SoundOff("no device".into()));
+    }
+
+    #[test]
+    fn mic_hidden_when_the_offer_cant_carry_it() {
+        let mut s = live_state(1, false);
+        s.mic_sent(true);
+        s.on_event(&starting(StreamKind::WebRtc, 2));
+        // The device has a mic, but this leg's offer came without an audio section, so `sent.mic` is false.
+        s.on_event(&offer(2, false));
+        s.on_event(&SessionEvent::StreamActive(StreamKind::WebRtc));
+        assert!(!s.ui.mic_busy);
+        assert_eq!(s.buttons().mic, ButtonLook::Hidden, "no click that the session would drop");
+        // A leg started afresh offers it again.
+        s.on_event(&starting(StreamKind::WebRtc, 3));
+        s.on_event(&offer(3, false));
+        s.on_event(&SessionEvent::StreamActive(StreamKind::WebRtc));
+        assert_eq!(s.buttons().mic, toggle(false, icons::MIC, MIC_SEND));
     }
 
     #[test]

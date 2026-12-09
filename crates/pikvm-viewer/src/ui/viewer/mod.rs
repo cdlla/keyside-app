@@ -563,9 +563,11 @@ impl Viewer {
     }
 
     /// System → Reconnect. A playing macro is stopped first, so its releases are queued while the connection that
-    /// received its presses is still up (the status only goes to `Connecting`, which doesn't end playback).
+    /// received its presses is still up (the status only goes to `Connecting`, which doesn't end playback). Sound
+    /// that a fault turned off for this session is turned back on.
     pub fn reconnect(&self) {
         self.stop_macro();
+        self.rearm_sound();
         if let Some(s) = self.session.borrow().as_ref() {
             s.reconnect_now();
         }

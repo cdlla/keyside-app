@@ -60,6 +60,20 @@ impl Viewer {
         self.refresh_audio();
     }
 
+    /// System → Reconnect: sound that a fault turned off for this session comes back if the profile still wants
+    /// it ("Sound is off until you reconnect"). Call before the session reconnects.
+    pub(super) fn rearm_sound(&self) {
+        let wanted = self.session_audio();
+        if self.audio.update(|s| s.rearm_sound(wanted)) {
+            info!("sound on");
+            self.apply_mute();
+            if let Some(s) = self.session.borrow().as_ref() {
+                s.set_audio(true);
+            }
+            self.refresh_audio();
+        }
+    }
+
     /// Follows the session events that change the toggles.
     pub(super) fn on_audio_event(&self, ev: &SessionEvent) {
         self.audio.update(|s| s.on_event(ev));
