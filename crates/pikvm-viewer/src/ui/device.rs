@@ -3,7 +3,7 @@
 
 use gtk::glib;
 use kvmd_client::proto::device::{AtxState, GpioState, MsdState, StreamerSettings};
-use kvmd_client::proto::kvmd::HidState;
+use kvmd_client::proto::kvmd::{HidState, Keymaps};
 
 /// The reason a device menu is disabled while `/api/ws` is down.
 pub const NOT_CONNECTED: &str = "Not connected";
@@ -21,6 +21,8 @@ pub struct DeviceSnapshot {
     pub gpio: Option<GpioState>,
     pub streamer: Option<StreamerSettings>,
     pub hid: Option<HidState>,
+    /// The keyboard layouts `/api/hid/print` accepts (`hid_keymaps`); `None` until the event arrives.
+    pub keymaps: Option<Keymaps>,
 }
 
 /// How a device menu shows in the bar.
@@ -370,6 +372,7 @@ mod tests {
             gpio: gpio(vec![None, label_row()]),
             streamer: Some(StreamerSettings::default()),
             hid: Some(HidState::default()),
+            keymaps: None,
         };
         let v = device_view(&d);
         assert_eq!(v.power, ItemState::Disabled("Not connected"));
@@ -392,6 +395,7 @@ mod tests {
             gpio: gpio(vec![label_row()]),
             streamer: Some(StreamerSettings::default()),
             hid: None,
+            keymaps: None,
         };
         let v = device_view(&d);
         assert_eq!(v.power, ItemState::Enabled);

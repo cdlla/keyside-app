@@ -88,6 +88,7 @@ pub mod widget_checks {
             shortcuts: vec![],
             macros: vec![],
             play_audio: false,
+            paste_keymap: None,
         }
     }
 

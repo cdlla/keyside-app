@@ -11,6 +11,7 @@ const CHECKS: &[(&str, fn())] = &[
     ("bundled_icons_resolve", pikvm_viewer::ui::icons::check_bundled_icons_resolve),
     ("chooser_lists_profiles_and_opens_one", chooser::chooser_lists_profiles_and_opens_one),
     ("no_profiles_page_builds", chooser::no_profiles_page_builds),
+    ("text_menu_layouts_fill", pikvm_viewer::ui::text::widget_checks::text_menu_layouts_fill),
 ];
 
 fn main() {

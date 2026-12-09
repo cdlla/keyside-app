@@ -8,6 +8,7 @@ use gtk::glib;
 use tracing::{debug, warn};
 
 use super::{UiMsg, Viewer};
+use crate::ui::text::print_keymap;
 
 /// The bar's activity while text sent to kvmd's typer hasn't been accepted yet (the remote may go on typing after).
 const TYPING: &str = "Typing…";
@@ -182,10 +183,11 @@ impl Viewer {
         };
         self.activity.borrow_mut().typing_started();
         self.refresh_activity();
+        let keymap = print_keymap(self.profile.borrow().paste_keymap.as_deref(), self.device().keymaps.as_ref());
         let tx = self.tx.clone();
         s.print_text(
             text,
-            None,
+            keymap,
             Box::new(move |result| {
                 let _ = tx.send_blocking(UiMsg::Printed(result));
             }),

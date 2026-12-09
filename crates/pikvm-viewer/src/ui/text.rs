@@ -1,10 +1,13 @@
 //! The Text menu: Paste clipboard and Type text…. Both type the text on the remote machine through kvmd's own
-//! typer (`/api/hid/print`), in the PiKVM's keyboard layout.
+//! typer (`/api/hid/print`), in the keyboard layout picked under Text → Keyboard layout (saved per profile), else
+//! the PiKVM's default one.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use adw::prelude::*;
-use gtk::{gdk, gio};
+use gtk::{gdk, gio, glib};
+use kvmd_client::proto::kvmd::Keymaps;
 use tracing::debug;
 
 use crate::ui::dialogs::{close_on_click, dialog_view};
@@ -54,12 +57,56 @@ fn thousands(n: usize) -> String {
     out
 }
 
-/// The bar's Text menu.
-pub fn text_menu() -> gio::Menu {
+/// The window action whose string state is the picked keyboard layout (`""` = the PiKVM's default).
+const KEYMAP_ACTION: &str = "paste-keymap";
+
+/// The keymap Paste and Type text send to kvmd (`None` = no `keymap` param, the device default), from the
+/// profile's `saved` one and the device's list `k`. A saved name is sent while the list is unknown or empty (kvmd's
+/// listing failed) or holds it; a name missing from a non-empty list falls back to the device default, and the
+/// profile keeps it.
+pub fn print_keymap(saved: Option<&str>, k: Option<&Keymaps>) -> Option<String> {
+    let saved = saved?;
+    match k {
+        Some(k) if !k.available.is_empty() && !k.available.iter().any(|n| n == saved) => None,
+        _ => Some(saved.to_owned()),
+    }
+}
+
+/// The Keyboard layout submenu's items, `(label, target)`: the PiKVM's default (target `""`), then each available
+/// name as kvmd spells it.
+pub fn layout_items(k: Option<&Keymaps>) -> Vec<(String, String)> {
+    let default = match k {
+        Some(k) => format!("PiKVM default ({})", k.default),
+        None => "PiKVM default".to_owned(),
+    };
+    let names = k.into_iter().flat_map(|k| &k.available).map(|n| (n.clone(), n.clone()));
+    std::iter::once((default, String::new())).chain(names).collect()
+}
+
+/// The bar's Text menu: Paste clipboard and Type text…, then a section with the Keyboard layout submenu `layouts`.
+pub fn text_menu(layouts: &gio::Menu) -> gio::Menu {
     let menu = gio::Menu::new();
     menu.append(Some("Paste clipboard"), Some("win.paste-clipboard"));
     menu.append(Some("Type text…"), Some("win.type-text"));
+    let section = gio::Menu::new();
+    section.append_submenu(Some("Keyboard layout"), layouts);
+    menu.append_section(None, &section);
     menu
+}
+
+/// Replaces `menu`'s items with radio items on `win.paste-keymap`, one per `(label, target)`.
+fn fill_layouts(menu: &gio::Menu, items: &[(String, String)]) {
+    menu.remove_all();
+    for (label, target) in items {
+        let item = gio::MenuItem::new(Some(label), None);
+        item.set_action_and_target_value(Some(&format!("win.{KEYMAP_ACTION}")), Some(&target.to_variant()));
+        menu.append_item(&item);
+    }
+}
+
+/// The radio state for `viewer`'s profile and device: the keymap typing sends, or `""` for the default.
+fn keymap_state(viewer: &Viewer) -> String {
+    print_keymap(viewer.profile().paste_keymap.as_deref(), viewer.device().keymaps.as_ref()).unwrap_or_default()
 }
 
 /// Installs the Text menu's window actions and the menu itself.
@@ -104,7 +151,34 @@ pub(crate) fn install(viewer: &Rc<Viewer>) {
     });
     window.add_action(&type_text);
 
-    viewer.window().bar().set_text_menu(text_menu().upcast_ref());
+    let keymap = gio::SimpleAction::new_stateful(
+        KEYMAP_ACTION,
+        Some(glib::VariantTy::STRING),
+        &keymap_state(viewer).to_variant(),
+    );
+    let weak = Rc::downgrade(viewer);
+    keymap.connect_activate(move |a, param| {
+        let (Some(v), Some(s)) = (weak.upgrade(), param.and_then(|p| p.get::<String>())) else { return };
+        debug!("keyboard layout for typing: {s:?}");
+        a.set_state(&s.to_variant());
+        v.edit_profile(|p| p.paste_keymap = (!s.is_empty()).then(|| s.to_owned()));
+    });
+    window.add_action(&keymap);
+
+    let layouts = gio::Menu::new();
+    let shown = RefCell::new(viewer.device().keymaps.clone());
+    fill_layouts(&layouts, &layout_items(shown.borrow().as_ref()));
+    viewer.window().bar().set_text_menu(text_menu(&layouts).upcast_ref());
+    viewer.on_device_changed(move |v| {
+        let device = v.device();
+        if *shown.borrow() == device.keymaps {
+            return;
+        }
+        *shown.borrow_mut() = device.keymaps.clone();
+        drop(device);
+        fill_layouts(&layouts, &layout_items(shown.borrow().as_ref()));
+        keymap.set_state(&keymap_state(v).to_variant());
+    });
 }
 
 /// Types `text` on the remote machine, asking first when it is long.
@@ -183,6 +257,36 @@ fn open_type_text(viewer: &Rc<Viewer>) {
     view.grab_focus();
 }
 
+/// GTK widget checks, run on the main thread by the `gtk_widgets` test binary. Each panics on failure and assumes
+/// GTK is already initialised. They only build menus: no clipboard, no input.
+#[doc(hidden)]
+pub mod widget_checks {
+    use super::*;
+    use crate::ui::bar::CommandBar;
+
+    pub fn text_menu_layouts_fill() {
+        let bar = CommandBar::new("work", &gio::Menu::new());
+        let k = Keymaps { default: "en-us".into(), available: vec!["de".into(), "en-us".into(), "fr".into()] };
+        let layouts = gio::Menu::new();
+        // Filled twice: a refill replaces the items.
+        fill_layouts(&layouts, &layout_items(None));
+        fill_layouts(&layouts, &layout_items(Some(&k)));
+        bar.set_text_menu(text_menu(&layouts).upcast_ref());
+        assert!(bar.text.is_sensitive());
+        let model = bar.text.menu_model().expect("the Text button has a menu");
+        let section = model.item_link(2, "section").expect("item 2 is a section");
+        let submenu = section.item_link(0, "submenu").expect("Keyboard layout is a submenu");
+        assert_eq!(submenu.n_items(), 4);
+        for (i, target) in ["", "de", "en-us", "fr"].into_iter().enumerate() {
+            let i = i32::try_from(i).unwrap();
+            let action = submenu.item_attribute_value(i, "action", None).and_then(|v| v.get::<String>());
+            assert_eq!(action.as_deref(), Some("win.paste-keymap"));
+            let t = submenu.item_attribute_value(i, "target", None).and_then(|v| v.get::<String>());
+            assert_eq!(t.as_deref(), Some(target));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,16 +319,45 @@ mod tests {
         assert!(!too_many_chars(s.chars().count()) && too_long(s.len()));
     }
 
+    fn k() -> Keymaps {
+        Keymaps { default: "en-us".into(), available: vec!["de".into(), "en-us".into(), "fr".into()] }
+    }
+
+    #[test]
+    fn print_keymap_rules() {
+        let k = k();
+        assert_eq!(print_keymap(None, Some(&k)), None);
+        assert_eq!(print_keymap(Some("de"), Some(&k)).as_deref(), Some("de"));
+        assert_eq!(print_keymap(Some("ru"), Some(&k)), None);
+        assert_eq!(print_keymap(Some("ru"), None).as_deref(), Some("ru"));
+        let empty = Keymaps { default: "en-us".into(), available: vec![] };
+        assert_eq!(print_keymap(Some("ru"), Some(&empty)).as_deref(), Some("ru"));
+    }
+
+    #[test]
+    fn layout_items_lists_default_then_names() {
+        let pair = |l: &str, t: &str| (l.to_owned(), t.to_owned());
+        assert_eq!(
+            layout_items(Some(&k())),
+            vec![pair("PiKVM default (en-us)", ""), pair("de", "de"), pair("en-us", "en-us"), pair("fr", "fr")]
+        );
+        assert_eq!(layout_items(None), vec![pair("PiKVM default", "")]);
+    }
+
     #[test]
     fn text_menu_items() {
-        let menu = text_menu();
-        assert_eq!(menu.n_items(), 2);
+        let menu = text_menu(&gio::Menu::new());
+        assert_eq!(menu.n_items(), 3);
         let action = |i| menu.item_attribute_value(i, "action", None).and_then(|v| v.get::<String>());
         let label = |i| menu.item_attribute_value(i, "label", None).and_then(|v| v.get::<String>());
         assert_eq!(label(0).as_deref(), Some("Paste clipboard"));
         assert_eq!(action(0).as_deref(), Some("win.paste-clipboard"));
         assert_eq!(label(1).as_deref(), Some("Type text…"));
         assert_eq!(action(1).as_deref(), Some("win.type-text"));
+        let section = menu.item_link(2, "section").expect("item 2 is a section");
+        let section_label = section.item_attribute_value(0, "label", None).and_then(|v| v.get::<String>());
+        assert_eq!(section_label.as_deref(), Some("Keyboard layout"));
+        assert!(section.item_link(0, "submenu").is_some());
     }
 
     #[test]

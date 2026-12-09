@@ -94,7 +94,8 @@ pub struct CommandBar {
     status_label: gtk::Label,
     system: gtk::MenuButton,
     keys: gtk::MenuButton,
-    text: gtk::MenuButton,
+    /// The Text menu's button; `pub(crate)` for `ui::text::widget_checks`.
+    pub(crate) text: gtk::MenuButton,
     power: gtk::MenuButton,
     drive: gtk::MenuButton,
     gpio: gtk::MenuButton,

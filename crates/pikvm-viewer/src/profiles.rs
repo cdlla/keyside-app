@@ -88,6 +88,9 @@ pub struct Profile {
     /// Play the device's sound over WebRTC (System → Play sound). Off unless the user turns it on.
     #[serde(default)]
     pub play_audio: bool,
+    /// kvmd keymap for Paste and Type text; `None` = the PiKVM's default.
+    #[serde(default)]
+    pub paste_keymap: Option<String>,
     /// User-saved key combinations.
     #[serde(default, rename = "shortcut")]
     pub shortcuts: Vec<SavedShortcut>,
@@ -210,6 +213,7 @@ mod tests {
             shortcuts: vec![],
             macros: vec![],
             play_audio: false,
+            paste_keymap: None,
         }
     }
 
@@ -301,6 +305,24 @@ mod tests {
         let mut q = p("work");
         q.play_audio = true;
         // A saved shortcut is a TOML table after the plain keys: the flag must still save and load with it.
+        q.shortcuts = vec![SavedShortcut { name: "Copy".into(), keys: vec!["ControlLeft".into(), "KeyC".into()] }];
+        s.upsert(&q).unwrap();
+        assert_eq!(s.get("work").unwrap(), Some(q));
+    }
+
+    #[test]
+    fn old_profile_without_paste_keymap_loads() {
+        let f: ProfilesFile = toml::from_str("[[profile]]\nname = \"a\"\nhost = \"h\"\nuser = \"u\"\n").unwrap();
+        assert_eq!(f.profiles[0].paste_keymap, None);
+    }
+
+    #[test]
+    fn paste_keymap_round_trips() {
+        let d = tempfile::tempdir().unwrap();
+        let s = ProfileStore::new(d.path().join("p.toml"));
+        let mut q = p("work");
+        q.paste_keymap = Some("de".into());
+        // Saved shortcuts are tables after the plain keys: the layout must still save and load with them.
         q.shortcuts = vec![SavedShortcut { name: "Copy".into(), keys: vec!["ControlLeft".into(), "KeyC".into()] }];
         s.upsert(&q).unwrap();
         assert_eq!(s.get("work").unwrap(), Some(q));
