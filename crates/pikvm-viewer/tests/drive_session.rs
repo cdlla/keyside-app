@@ -1,5 +1,6 @@
 //! The Drive menu's flow against the fake, through a running session: the calls the Mass storage dialog makes, and
-//! what the Drive rules make of the `msd` states the session reports back (Task 10's smoke, as a test: ruling R14).
+//! what the Drive rules make of the `msd` states the session reports back (Tasks 10 and 11's smoke, as tests:
+//! ruling R14).
 
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -8,14 +9,16 @@ use bytes::Bytes;
 use fake_kvmd::{FakeKvmd, FakeOptions};
 use kvmd_client::Error;
 use kvmd_client::auth::{Credentials, Password};
-use kvmd_client::device::{DeviceCall, MsdParams};
+use kvmd_client::device::{DeviceCall, MsdParams, UploadRequest};
 use kvmd_client::media::FrameSink;
 use kvmd_client::proto::device::MsdState;
-use kvmd_client::session::{SessionConfig, SessionEvent, SessionHandle, spawn_session};
+use kvmd_client::session::{SessionConfig, SessionEvent, SessionHandle, UploadCancel, spawn_session};
 use kvmd_client::stream::{FrameKind, LocalSupport, StreamMode};
 use kvmd_client::timing::Timing;
 use kvmd_client::tls::{Endpoint, Fingerprint};
-use pikvm_viewer::ui::device::{can_remove, drive_status, msd_controls, needs_disconnect_confirm};
+use pikvm_viewer::ui::device::{
+    OTHER_UPLOAD, UploadProblem, can_remove, drive_status, msd_controls, needs_disconnect_confirm, upload_check,
+};
 use pikvm_viewer::ui::drive::image_choices;
 
 struct NoFrames;
@@ -55,10 +58,8 @@ fn call(h: &SessionHandle, c: DeviceCall) -> Result<(), Error> {
     rx.recv_timeout(WAIT).expect("the call answers")
 }
 
-#[test]
-fn drive_flow_against_fake() {
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let fake = rt.block_on(FakeKvmd::start(FakeOptions::default())).unwrap();
+/// A session against `fake` that keeps its latest `msd` state in the returned `LastMsd`.
+fn session(rt: &tokio::runtime::Runtime, fake: &FakeKvmd) -> (SessionHandle, LastMsd) {
     let cfg = SessionConfig {
         endpoint: Endpoint::new("127.0.0.1", fake.addr().port()),
         pin: Fingerprint(fake.fingerprint()),
@@ -80,6 +81,14 @@ fn drive_flow_against_fake() {
             }
         }),
     );
+    (h, last)
+}
+
+#[test]
+fn drive_flow_against_fake() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let fake = rt.block_on(FakeKvmd::start(FakeOptions::default())).unwrap();
+    let (h, last) = session(&rt, &fake);
 
     let m = last.wait("both images", |m| m.storage.as_ref().is_some_and(|s| s.images.len() == 2));
     let names: Vec<String> = image_choices(&m).into_iter().map(|(v, _)| v).collect();
@@ -119,6 +128,75 @@ fn drive_flow_against_fake() {
     assert!(needs_disconnect_confirm(&m));
     call(&h, DeviceCall::MsdSetConnected(false)).unwrap();
 
+    rt.block_on(h.shutdown());
+    drop(fake);
+}
+
+/// A sparse file of `len` bytes in its own temporary directory.
+fn sparse_file(tag: &str, len: u64) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("pikvm-viewer-upload-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{tag}.iso"));
+    std::fs::File::create(&path).unwrap().set_len(len).unwrap();
+    path
+}
+
+/// Starts uploading `path` as `name`; the outcome arrives on the returned receiver.
+fn upload(h: &SessionHandle, path: &std::path::Path, name: &str) -> (UploadCancel, mpsc::Receiver<Result<(), Error>>) {
+    let (tx, rx) = mpsc::channel();
+    let req = UploadRequest { path: path.to_owned(), name: name.into() };
+    let cancel = h.upload_image(
+        req,
+        Arc::new(|_, _| {}),
+        Box::new(move |r| {
+            let _ = tx.send(r);
+        }),
+    );
+    (cancel, rx)
+}
+
+/// The upload pre-checks and the Drive rules against the `msd` states of a real (fake) upload: while it runs, another
+/// client sees "Another upload is in progress"; a cancelled upload leaves no image; a finished one is then "already
+/// on the PiKVM".
+#[test]
+fn upload_flow_against_fake() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let opts = FakeOptions { msd_write_delay: Duration::from_millis(5), ..FakeOptions::default() };
+    let fake = rt.block_on(FakeKvmd::start(opts)).unwrap();
+    let (h, last) = session(&rt, &fake);
+
+    let m = last.wait("storage", |m| m.storage.is_some());
+    let big = sparse_file("big", 64 * 1024 * 1024);
+    let name = upload_check(&m, true, false, "big.iso", 64 * 1024 * 1024).expect("big.iso can be uploaded");
+    let (cancel, done) = upload(&h, &big, &name);
+
+    let m = last.wait("the upload", |m| m.storage.as_ref().is_some_and(|s| s.uploading.is_some()));
+    assert!(drive_status(&m).starts_with("Uploading big.iso "), "{}", drive_status(&m));
+    // Another client of the same PiKVM:
+    assert_eq!(upload_check(&m, true, false, "other.iso", 1), Err(UploadProblem::Busy));
+    let other = msd_controls(&m, true, false);
+    assert!(!other.can_upload);
+    assert_eq!(other.busy_reason, Some(OTHER_UPLOAD));
+    // This app, while its own upload runs:
+    assert_eq!(upload_check(&m, true, true, "other.iso", 1), Err(UploadProblem::Busy));
+    assert_eq!(msd_controls(&m, true, true).busy_reason, None);
+
+    cancel.cancel();
+    assert!(matches!(done.recv_timeout(WAIT), Ok(Err(Error::Cancelled))));
+    let m = last.wait("the upload's end", |m| m.storage.as_ref().is_some_and(|s| s.uploading.is_none()));
+    assert!(!m.storage.as_ref().unwrap().images.contains_key("big.iso"), "the partial image is removed");
+    assert!(msd_controls(&m, true, false).can_upload);
+
+    let small = sparse_file("small", 64 * 1024);
+    let name = upload_check(&m, true, false, " small.iso", 64 * 1024).expect("small.iso can be uploaded");
+    let (_cancel, done) = upload(&h, &small, &name);
+    done.recv_timeout(WAIT).expect("the upload answers").expect("the upload succeeds");
+    let m = last.wait("small.iso", |m| m.storage.as_ref().is_some_and(|s| s.images.contains_key("small.iso")));
+    assert_eq!(upload_check(&m, true, false, "small.iso", 1), Err(UploadProblem::Exists("small.iso".into())));
+
+    for p in [big, small] {
+        let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
     rt.block_on(h.shutdown());
     drop(fake);
 }

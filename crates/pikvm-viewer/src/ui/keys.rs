@@ -431,12 +431,6 @@ pub(crate) fn install(viewer: &Rc<Viewer>) {
         }
     });
     window.add_action(&play);
-    let weak = Rc::downgrade(viewer);
-    viewer.window().bar().on_stop(move || {
-        if let Some(v) = weak.upgrade() {
-            v.stop_macro();
-        }
-    });
 
     let record = gio::SimpleAction::new("record-macro", None);
     match KeyPlatform::current() {

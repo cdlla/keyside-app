@@ -1,5 +1,5 @@
 //! The Drive menu and the Mass storage dialog (spec section 5.5): the drive's status, connecting and disconnecting
-//! it, choosing its image and mode, and the images on the PiKVM.
+//! it, choosing its image and mode, the images on the PiKVM, and uploading one.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -13,6 +13,7 @@ use tracing::{debug, warn};
 
 use crate::ui::device::{
     DISCONNECT_TO_CHANGE, MsdControls, OTHER_UPLOAD, can_remove, drive_status, msd_controls, needs_disconnect_confirm,
+    upload_check, upload_progress_text,
 };
 use crate::ui::settings::Choice;
 use crate::ui::viewer::{Viewer, report};
@@ -81,8 +82,7 @@ fn msd(v: &Viewer) -> (MsdState, bool) {
 /// What can be done with the drive now.
 fn controls(v: &Viewer) -> MsdControls {
     let (m, online) = msd(v);
-    // This app doesn't upload yet: only another client's upload counts.
-    msd_controls(&m, online, false)
+    msd_controls(&m, online, v.uploading())
 }
 
 /// Sends `call`; a failure shows as a bar notice and re-shows the open dialog (no event follows a refused call).
@@ -155,6 +155,80 @@ fn remove(v: &Rc<Viewer>, name: String) {
     });
 }
 
+/// The upload file dialog's filters: disk images (any case of `.iso` and `.img`), then all files.
+fn upload_filters() -> (gio::ListStore, gtk::FileFilter) {
+    let images = gtk::FileFilter::new();
+    images.set_name(Some("Disk images"));
+    images.add_pattern("*.[iI][sS][oO]");
+    images.add_pattern("*.[iI][mM][gG]");
+    let all = gtk::FileFilter::new();
+    all.set_name(Some("All files"));
+    all.add_pattern("*");
+    let filters = gio::ListStore::new::<gtk::FileFilter>();
+    filters.append(&images);
+    filters.append(&all);
+    (filters, images)
+}
+
+/// Asks for a local image file, checks it against the device state (a problem shows as a notice and nothing is
+/// sent), then uploads it. Only the file's size is read here; kvmd-client streams its contents.
+fn choose_upload(viewer: &Rc<Viewer>) {
+    if !controls(viewer).can_upload {
+        return;
+    }
+    let (filters, images) = upload_filters();
+    let dialog = gtk::FileDialog::builder()
+        .title("Upload image")
+        .accept_label("Upload")
+        .filters(&filters)
+        .default_filter(&images)
+        .build();
+    let window = viewer.window().window().clone();
+    let viewer = viewer.clone();
+    glib::spawn_future_local(async move {
+        let file = match dialog.open_future(Some(&window)).await {
+            Ok(file) => file,
+            Err(e) if e.matches(gtk::DialogError::Dismissed) || e.matches(gtk::DialogError::Cancelled) => {
+                debug!("upload dialog dismissed");
+                return;
+            }
+            Err(e) => {
+                warn!("upload dialog: {e}");
+                viewer.show_notice(&format!("Couldn't choose the image: {e}"));
+                return;
+            }
+        };
+        let Some(path) = file.path() else {
+            viewer.show_notice("Couldn't upload the image: not a local file");
+            return;
+        };
+        let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let size = match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => meta.len(),
+            Ok(_) => {
+                viewer.show_notice(&format!("Couldn't upload {file_name}: not a file"));
+                return;
+            }
+            Err(e) => {
+                viewer.show_notice(&format!("Couldn't upload {file_name}: {e}"));
+                return;
+            }
+        };
+        // Checked against the state now: it may have changed while the file dialog was open.
+        let checked = {
+            let (m, online) = msd(&viewer);
+            upload_check(&m, online, viewer.uploading(), &file_name, size)
+        };
+        match checked {
+            Ok(name) => viewer.start_upload(path, name, size),
+            Err(problem) => {
+                debug!("not uploading {file_name}: {problem:?}");
+                viewer.show_notice(&problem.message());
+            }
+        }
+    });
+}
+
 /// Asks a destructive question; true when accepted. Cancel is the default. Counts as a bar dialog while open.
 async fn confirm(viewer: &Viewer, heading: &str, body: &str, accept: &str) -> bool {
     let dialog = adw::AlertDialog::new(Some(heading), Some(body));
@@ -177,7 +251,7 @@ impl DriveMenu {
     fn refresh(&self, v: &Viewer) {
         let (m, online) = msd(v);
         self.status.set_text(&drive_status(&m));
-        let c = msd_controls(&m, online, false);
+        let c = msd_controls(&m, online, v.uploading());
         self.connect.set_enabled(c.can_connect);
         self.disconnect.set_enabled(c.can_disconnect);
     }
@@ -226,7 +300,8 @@ pub(crate) fn install(viewer: &Rc<Viewer>) {
 
 /// The open Mass storage dialog's rows. Owned by the dialog's `closed` handler, so it lives exactly as long as the
 /// dialog is open; the viewer and the row handlers only hold weak references. It keeps no per-session state (every
-/// refresh shows the device state afresh), so answers from an older session need no epoch.
+/// refresh shows the device state afresh, and the upload is the viewer's), so answers from an older session need no
+/// epoch.
 pub(crate) struct DriveDialog {
     viewer: Weak<Viewer>,
     drive_group: adw::PreferencesGroup,
@@ -240,10 +315,12 @@ pub(crate) struct DriveDialog {
     /// The image rows (or the "No images yet" row), and each removable image's Remove button.
     image_rows: RefCell<Vec<adw::ActionRow>>,
     remove_buttons: RefCell<Vec<(String, gtk::Button)>>,
-    /// The Upload group: says when another client is uploading. Its button is insensitive until uploads are wired.
+    /// The Upload group: says when another client is uploading.
     upload_group: adw::PreferencesGroup,
-    #[allow(dead_code)]
     upload: gtk::Button,
+    /// This app's upload: its progress and Cancel, shown while it runs.
+    progress_box: gtk::Box,
+    progress: gtk::ProgressBar,
     /// Set while rows are updated from the device state, so the changes aren't taken as the user's.
     updating: Cell<bool>,
 }
@@ -252,7 +329,7 @@ impl DriveDialog {
     /// Shows the device state.
     pub(crate) fn refresh(&self, v: &Viewer) {
         let (m, online) = msd(v);
-        let c = msd_controls(&m, online, false);
+        let c = msd_controls(&m, online, v.uploading());
         let drive = m.drive.clone().unwrap_or_default();
         self.updating.set(true);
 
@@ -282,6 +359,8 @@ impl DriveDialog {
         }
         self.drive_group.set_description(c.busy_reason.filter(|r| *r == DISCONNECT_TO_CHANGE));
         self.upload_group.set_description(c.busy_reason.filter(|r| *r == OTHER_UPLOAD));
+        self.upload.set_sensitive(c.can_upload);
+        self.show_upload(v);
 
         self.images_group.set_description(storage_description(&m).as_deref());
         let images = m.storage.as_ref().map(|s| s.images.clone()).unwrap_or_default();
@@ -293,6 +372,18 @@ impl DriveDialog {
             button.set_sensitive(online && can_remove(&m, name));
         }
         self.updating.set(false);
+    }
+
+    /// Shows this app's upload: its progress and Cancel while it runs, nothing otherwise.
+    pub(crate) fn show_upload(&self, v: &Viewer) {
+        match v.upload_state() {
+            Some((name, sent, total)) => {
+                self.progress.set_text(Some(&upload_progress_text(&name, sent, total)));
+                self.progress.set_fraction(if total == 0 { 0.0 } else { (sent as f64 / total as f64).min(1.0) });
+                self.progress_box.set_visible(true);
+            }
+            None => self.progress_box.set_visible(false),
+        }
     }
 
     /// Replaces the image rows.
@@ -363,6 +454,14 @@ pub(crate) fn open(viewer: &Rc<Viewer>) {
     let upload_group = adw::PreferencesGroup::builder().title("Upload").build();
     let upload = gtk::Button::builder().label("Upload image…").halign(gtk::Align::Center).sensitive(false).build();
     upload_group.add(&upload);
+    let progress = gtk::ProgressBar::builder().show_text(true).hexpand(true).valign(gtk::Align::Center).build();
+    progress.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    let cancel = gtk::Button::builder().label("Cancel").build();
+    let progress_box =
+        gtk::Box::builder().orientation(gtk::Orientation::Horizontal).spacing(12).margin_top(12).visible(false).build();
+    progress_box.append(&progress);
+    progress_box.append(&cancel);
+    upload_group.add(&progress_box);
 
     page.add(&drive_group);
     page.add(&images_group);
@@ -387,6 +486,8 @@ pub(crate) fn open(viewer: &Rc<Viewer>) {
         remove_buttons: RefCell::default(),
         upload_group,
         upload,
+        progress_box,
+        progress,
         updating: Cell::new(false),
     });
 
@@ -414,6 +515,19 @@ pub(crate) fn open(viewer: &Rc<Viewer>) {
     this.connect.connect_clicked(move |_| {
         let Some(v) = weak.upgrade() else { return };
         if controls(&v).can_disconnect { disconnect_drive(&v) } else { connect_drive(&v) }
+    });
+
+    let weak = Rc::downgrade(viewer);
+    this.upload.connect_clicked(move |_| {
+        if let Some(v) = weak.upgrade() {
+            choose_upload(&v);
+        }
+    });
+    let weak = Rc::downgrade(viewer);
+    cancel.connect_clicked(move |_| {
+        if let Some(v) = weak.upgrade() {
+            v.cancel_upload();
+        }
     });
 
     *viewer.drive_dialog.borrow_mut() = Rc::downgrade(&this);

@@ -1,6 +1,7 @@
 //! What the PiKVM offers right now, and which of the bar's device menus that shows (spec section 5.1). Pure: no
-//! GTK, so the rules are tested here and the bar only applies them.
+//! widgets (only `glib::format_size`), so the rules are tested here and the bar only applies them.
 
+use gtk::glib;
 use kvmd_client::proto::device::{AtxState, GpioState, MsdState, StreamerSettings};
 use kvmd_client::proto::kvmd::HidState;
 
@@ -116,14 +117,20 @@ pub const DISCONNECT_TO_CHANGE: &str = "Disconnect the drive to change these.";
 pub const OTHER_UPLOAD: &str = "Another upload is in progress";
 
 /// Applies spec section 5.5 to `m`. `online`: `/api/ws` is up; `uploading_here`: this app is uploading.
+/// kvmd reports `busy` for the whole of an upload, so another client's upload is told apart from `busy` first: it
+/// leaves everything unavailable with the reason "Another upload is in progress". During this app's own upload
+/// everything waits without a reason; the Mass storage dialog shows its progress instead.
 pub fn msd_controls(m: &MsdState, online: bool, uploading_here: bool) -> MsdControls {
-    if !online || !m.online || m.busy {
+    if !online || !m.online {
         return MsdControls::default();
+    }
+    let other_upload = m.storage.as_ref().is_some_and(|s| s.uploading.is_some()) && !uploading_here;
+    if m.busy {
+        return MsdControls { busy_reason: other_upload.then_some(OTHER_UPLOAD), ..MsdControls::default() };
     }
     let connected = m.drive.as_ref().is_some_and(|d| d.connected);
     let cdrom = m.drive.as_ref().is_some_and(|d| d.cdrom);
     let image = m.drive.as_ref().and_then(|d| d.image.as_ref());
-    let other_upload = m.storage.as_ref().is_some_and(|s| s.uploading.is_some()) && !uploading_here;
     MsdControls {
         can_select: !connected,
         can_connect: !connected && image.is_some_and(|i| i.complete),
@@ -152,8 +159,7 @@ pub fn can_remove(m: &MsdState, name: &str) -> bool {
 /// The Drive menu's status line.
 pub fn drive_status(m: &MsdState) -> String {
     if let Some(u) = m.storage.as_ref().and_then(|s| s.uploading.as_ref()) {
-        let percent = if u.size == 0 { 0 } else { (u128::from(u.done) * 100 / u128::from(u.size)).min(100) };
-        return format!("Uploading {} {percent}%", u.name);
+        return format!("Uploading {} {}%", u.name, percent(u.done, u.size));
     }
     let Some((d, image)) = m.drive.as_ref().and_then(|d| d.image.as_ref().map(|i| (d, i))) else {
         return "No image selected".into();
@@ -162,6 +168,100 @@ pub fn drive_status(m: &MsdState) -> String {
     let rw = if d.rw { " · read-write" } else { "" };
     let connected = if d.connected { "connected" } else { "not connected" };
     format!("{} · {mode}{rw} · {connected}", image.name)
+}
+
+/// `done` of `total` as a whole percentage, 0 to 100 (0 for an empty total).
+pub fn percent(done: u64, total: u64) -> u8 {
+    if total == 0 { 0 } else { (u128::from(done.min(total)) * 100 / u128::from(total)) as u8 }
+}
+
+/// Why an image can't be uploaded now; each shows as a bar notice and no request is made (spec section 5.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UploadProblem {
+    /// kvmd's name rules (section 4.4) leave nothing usable.
+    BadName,
+    /// An image with this name is already stored.
+    Exists(String),
+    /// The root partition has less free space than the file needs.
+    NoSpace {
+        need: u64,
+        free: u64,
+    },
+    DriveConnected,
+    /// An upload (this app's or another client's) or another storage operation is running.
+    Busy,
+    /// `/api/ws` is down ("Not connected") or kvmd can't see its storage ("Storage not found").
+    Unavailable(&'static str),
+}
+
+impl UploadProblem {
+    pub fn message(&self) -> String {
+        match self {
+            UploadProblem::BadName => "This file name can't be used on the PiKVM".into(),
+            UploadProblem::Exists(name) => format!("An image named {name} is already on the PiKVM. Remove it first."),
+            UploadProblem::NoSpace { need, free } => format!(
+                "Not enough space on the PiKVM: {} needed, {} free.",
+                glib::format_size(*need),
+                glib::format_size(*free)
+            ),
+            UploadProblem::DriveConnected => "Disconnect the drive before uploading".into(),
+            UploadProblem::Busy => OTHER_UPLOAD.into(),
+            UploadProblem::Unavailable(reason) => (*reason).into(),
+        }
+    }
+}
+
+/// The longest image name kvmd accepts, in characters.
+const MAX_IMAGE_NAME: usize = 255;
+
+/// The name a local file gets in kvmd's storage, by kvmd's rules (section 4.4): trimmed, not empty, no `/` or NUL,
+/// no leading `.`, not `lost+found`; control characters become `_`, and it is cut to 255 characters. `None` when
+/// the name can't be used.
+pub fn upload_name(file_name: &str) -> Option<String> {
+    let name = file_name.trim();
+    if name.is_empty() || name.contains(['/', '\0']) || name.starts_with('.') || name == "lost+found" {
+        return None;
+    }
+    Some(name.chars().map(|c| if c.is_control() { '_' } else { c }).take(MAX_IMAGE_NAME).collect())
+}
+
+/// The pre-checks before uploading the local file `file_name` of `size` bytes (spec section 5.5): the image name
+/// it gets, or why it can't be uploaded now. `online`: `/api/ws` is up; `uploading_here`: this app is uploading.
+/// The space check needs the root partition (`parts[""]`) and is skipped without it.
+pub fn upload_check(
+    m: &MsdState,
+    online: bool,
+    uploading_here: bool,
+    file_name: &str,
+    size: u64,
+) -> Result<String, UploadProblem> {
+    if !online {
+        return Err(UploadProblem::Unavailable(NOT_CONNECTED));
+    }
+    let Some(storage) = m.storage.as_ref().filter(|_| m.online) else {
+        return Err(UploadProblem::Unavailable(STORAGE_NOT_FOUND));
+    };
+    if uploading_here || storage.uploading.is_some() || m.busy {
+        return Err(UploadProblem::Busy);
+    }
+    if m.drive.as_ref().is_some_and(|d| d.connected) {
+        return Err(UploadProblem::DriveConnected);
+    }
+    let name = upload_name(file_name).ok_or(UploadProblem::BadName)?;
+    if storage.images.contains_key(&name) {
+        return Err(UploadProblem::Exists(name));
+    }
+    if let Some(root) = storage.parts.get("")
+        && size > root.free
+    {
+        return Err(UploadProblem::NoSpace { need: size, free: root.free });
+    }
+    Ok(name)
+}
+
+/// The Mass storage dialog's progress text: "<name> — <sent> of <total> (<n>%)".
+pub fn upload_progress_text(name: &str, sent: u64, total: u64) -> String {
+    format!("{name} — {} of {} ({}%)", glib::format_size(sent), glib::format_size(total), percent(sent, total))
 }
 
 /// Whether disconnecting asks first: only a connected read-write flash drive risks the remote's unwritten data.
@@ -489,6 +589,102 @@ mod tests {
         assert_eq!(drive_status(&m), "Uploading new.iso 50%");
         uploading(&mut m, "empty.iso", 0, 0);
         assert_eq!(drive_status(&m), "Uploading empty.iso 0%");
+    }
+
+    #[test]
+    fn upload_name_rules() {
+        assert_eq!(upload_name("debian.iso").as_deref(), Some("debian.iso"));
+        assert_eq!(upload_name(" x.iso ").as_deref(), Some("x.iso"));
+        for bad in [".hidden", "", "   ", "lost+found", "a/b", "a\0b"] {
+            assert_eq!(upload_name(bad), None, "{bad:?}");
+        }
+        assert_eq!(upload_name("a\u{7}b.img").as_deref(), Some("a_b.img"));
+        let long = "é".repeat(300);
+        let cut = upload_name(&long).unwrap();
+        assert_eq!(cut.chars().count(), 255);
+    }
+
+    fn with_root(m: &mut MsdState, free: u64) {
+        let root = kvmd_client::proto::device::MsdPart { size: 30_000_000_000, free, writable: true };
+        m.storage.as_mut().unwrap().parts.insert(String::new(), root);
+    }
+
+    #[test]
+    fn upload_check_problems() {
+        let m = msd_fixture();
+        assert_eq!(upload_check(&m, true, false, " new.iso", 1000), Ok("new.iso".into()));
+        assert_eq!(upload_check(&m, true, false, ".x", 1000), Err(UploadProblem::BadName));
+        assert_eq!(upload_check(&m, true, false, "debian.iso", 1000), Err(UploadProblem::Exists("debian.iso".into())));
+
+        let mut small = msd_fixture();
+        with_root(&mut small, 500);
+        assert_eq!(
+            upload_check(&small, true, false, "new.iso", 1000),
+            Err(UploadProblem::NoSpace { need: 1000, free: 500 })
+        );
+        assert_eq!(upload_check(&small, true, false, "new.iso", 500), Ok("new.iso".into()), "fits exactly");
+
+        let mut connected = msd_fixture();
+        drive_mut(&mut connected).connected = true;
+        assert_eq!(upload_check(&connected, true, false, "new.iso", 1), Err(UploadProblem::DriveConnected));
+
+        let mut other = msd_fixture();
+        uploading(&mut other, "other.iso", 1000, 10);
+        other.busy = true;
+        assert_eq!(upload_check(&other, true, false, "new.iso", 1), Err(UploadProblem::Busy));
+        assert_eq!(upload_check(&m, true, true, "new.iso", 1), Err(UploadProblem::Busy), "this app's upload");
+
+        assert_eq!(upload_check(&m, false, false, "new.iso", 1), Err(UploadProblem::Unavailable(NOT_CONNECTED)));
+        let mut offline = msd_fixture();
+        offline.online = false;
+        assert_eq!(
+            upload_check(&offline, true, false, "new.iso", 1),
+            Err(UploadProblem::Unavailable(STORAGE_NOT_FOUND))
+        );
+    }
+
+    #[test]
+    fn upload_check_without_parts_skips_space() {
+        let mut m = msd_fixture();
+        m.storage.as_mut().unwrap().parts.clear();
+        assert_eq!(upload_check(&m, true, false, "huge.iso", u64::MAX), Ok("huge.iso".into()));
+    }
+
+    #[test]
+    fn upload_problem_messages() {
+        assert_eq!(UploadProblem::BadName.message(), "This file name can't be used on the PiKVM");
+        assert_eq!(
+            UploadProblem::Exists("a.iso".into()).message(),
+            "An image named a.iso is already on the PiKVM. Remove it first."
+        );
+        assert_eq!(
+            UploadProblem::NoSpace { need: 2_000_000, free: 1_000 }.message(),
+            "Not enough space on the PiKVM: 2.0\u{a0}MB needed, 1.0\u{a0}kB free."
+        );
+        assert_eq!(UploadProblem::DriveConnected.message(), "Disconnect the drive before uploading");
+        assert_eq!(UploadProblem::Busy.message(), "Another upload is in progress");
+        assert_eq!(UploadProblem::Unavailable(NOT_CONNECTED).message(), "Not connected");
+    }
+
+    #[test]
+    fn upload_progress_text_format() {
+        let t = upload_progress_text("a.iso", 500, 1000);
+        assert!(t.contains("50%"), "{t}");
+        assert_eq!(t, "a.iso — 500 bytes of 1.0\u{a0}kB (50%)");
+        assert!(upload_progress_text("e.iso", 0, 0).ends_with("(0%)"));
+    }
+
+    #[test]
+    fn msd_controls_another_client_uploading_while_busy() {
+        // kvmd reports `busy` for the whole of an upload.
+        let mut m = msd_fixture();
+        uploading(&mut m, "new.iso", 1000, 500);
+        m.busy = true;
+        let c = msd_controls(&m, true, false);
+        assert!(!c.can_upload && !c.can_select && !c.can_connect);
+        assert_eq!(c.busy_reason, Some("Another upload is in progress"));
+        let own = msd_controls(&m, true, true);
+        assert_eq!(own, MsdControls::default(), "this app's own upload: everything waits, no other-upload reason");
     }
 
     #[test]

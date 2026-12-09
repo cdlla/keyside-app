@@ -39,6 +39,9 @@ struct Args {
     /// A minimal kvmd-compatible device: no ATX, MSD or GPIO events, and 404 on their routes.
     #[arg(long)]
     minimal: bool,
+    /// Sleep this long after each received `/api/msd/write` body chunk, to slow uploads down (cancel tests).
+    #[arg(long, default_value_t = 0)]
+    msd_write_delay_ms: u64,
     /// Serve real WebRTC media on `/janus/ws` (GStreamer `webrtcbin`).
     #[cfg(feature = "webrtc")]
     #[arg(long)]
@@ -58,6 +61,7 @@ async fn main() -> anyhow::Result<()> {
         msd: !args.no_msd,
         gpio: !args.no_gpio,
         device_events: !args.minimal,
+        msd_write_delay: Duration::from_millis(args.msd_write_delay_ms),
         #[cfg(feature = "webrtc")]
         webrtc_media: args.webrtc,
         ..Default::default()

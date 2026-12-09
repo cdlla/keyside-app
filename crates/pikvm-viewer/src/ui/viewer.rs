@@ -1,7 +1,9 @@
 //! One viewer: window + pipeline + kvmd session for a profile.
 
+use std::borrow::Cow;
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,11 +12,11 @@ use adw::prelude::*;
 use gtk::gdk;
 use gtk::{gio, glib};
 use kvmd_client::auth::{Credentials, Password};
-use kvmd_client::device::{DeviceCall, HidParams};
+use kvmd_client::device::{DeviceCall, HidParams, UploadRequest};
 use kvmd_client::hid::event::InputEvent;
 use kvmd_client::hid::tracker::PressedTracker;
 use kvmd_client::proto::kvmd::HidState;
-use kvmd_client::session::{SessionConfig, SessionEvent, SessionHandle, SessionStatus, spawn_session};
+use kvmd_client::session::{SessionConfig, SessionEvent, SessionHandle, SessionStatus, UploadCancel, spawn_session};
 use kvmd_client::stream::{LocalSupport, StreamMode};
 use kvmd_client::timing::Timing;
 use tracing::{debug, error, info, warn};
@@ -43,6 +45,10 @@ enum UiMsg {
     DeviceDone(u64, Result<(), kvmd_client::Error>),
     /// The outcome of a screenshot save (`ui::screenshot`).
     Screenshot(Result<u64, kvmd_client::Error>),
+    /// Progress `(sent, total)` of the upload with the given id.
+    UploadProgress(u64, u64, u64),
+    /// The outcome of the upload with the given id, and its image name.
+    UploadDone(u64, String, Result<(), kvmd_client::Error>),
 }
 
 /// What runs on the GTK thread once a device call has answered.
@@ -56,12 +62,17 @@ const TYPING: &str = "Typing…";
 /// How long a notice (`Viewer::show_notice`) stays in the bar's activity slot.
 const NOTICE_FOR: Duration = Duration::from_secs(5);
 
-/// What the bar's activity slot shows: a passing notice, else the playing macro (with Stop), else "Typing…".
-/// A newer activity (a macro starting, more text to type) replaces the notice; an activity ending doesn't.
+/// What the bar's activity slot shows: a passing notice, else the playing macro (with Stop), else this app's upload
+/// (with Stop), else "Typing…". A newer activity (a macro starting, an upload starting, more text to type) replaces
+/// the notice; an activity ending, or an upload's progress, doesn't. The upload outlives the Mass storage dialog
+/// (spec decision 13) and sits below a macro: a macro is short and its Stop must stay reachable, while the upload's
+/// progress also shows in the dialog.
 #[derive(Default, Debug)]
 pub(crate) struct Activity {
     /// "Playing <name>…" while a macro plays.
     playing: Option<String>,
+    /// The image name and percentage while this app uploads.
+    uploading: Option<(String, u8)>,
     /// How many `print_text` calls have not reported back yet.
     typing: u32,
     /// The notice showing, with its id.
@@ -78,6 +89,22 @@ impl Activity {
 
     pub fn macro_ended(&mut self) {
         self.playing = None;
+    }
+
+    pub fn upload_started(&mut self, name: &str) {
+        self.notice = None;
+        self.uploading = Some((name.to_owned(), 0));
+    }
+
+    /// The running upload is at `percent`; nothing without one.
+    pub fn upload_progress(&mut self, percent: u8) {
+        if let Some((_, p)) = &mut self.uploading {
+            *p = percent;
+        }
+    }
+
+    pub fn upload_ended(&mut self) {
+        self.uploading = None;
     }
 
     pub fn typing_started(&mut self) {
@@ -117,15 +144,50 @@ impl Activity {
     }
 
     /// The text to show, and whether it gets a Stop button.
-    pub fn shown(&self) -> Option<(&str, bool)> {
+    pub fn shown(&self) -> Option<(Cow<'_, str>, bool)> {
         if let Some((_, text)) = &self.notice {
-            return Some((text, false));
+            return Some((text.into(), false));
         }
         if let Some(playing) = &self.playing {
-            return Some((playing, true));
+            return Some((playing.into(), true));
         }
-        self.typing().then_some((TYPING, false))
+        if let Some((name, percent)) = &self.uploading {
+            return Some((format!("Uploading {name}… {percent}%").into(), true));
+        }
+        self.typing().then_some((TYPING.into(), false))
     }
+
+    /// What the Stop button shown with `shown()` stops, if it shows one.
+    pub fn stop_target(&self) -> Option<StopTarget> {
+        if self.notice.is_some() {
+            None
+        } else if self.playing.is_some() {
+            Some(StopTarget::Macro)
+        } else if self.uploading.is_some() {
+            Some(StopTarget::Upload)
+        } else {
+            None
+        }
+    }
+}
+
+/// What the bar's Stop button stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopTarget {
+    Macro,
+    Upload,
+}
+
+/// This app's running upload. The upload's own connection outlives `/api/ws` reconnects and new logins, so its
+/// messages carry `id`, not the session's generation.
+struct RunningUpload {
+    id: u64,
+    name: String,
+    /// The latest progress: bytes sent and the file's size.
+    sent: u64,
+    total: u64,
+    /// Dropping it cancels the upload.
+    cancel: UploadCancel,
 }
 
 /// What to do once the session reports `LoginSucceeded` (set by the login dialog).
@@ -214,6 +276,12 @@ pub struct Viewer {
     activity: RefCell<Activity>,
     /// Ends the notice in the bar's activity slot.
     notice_timer: RefCell<Option<glib::SourceId>>,
+    /// This app's upload, while it runs. Taken at once by `cancel_upload`.
+    upload: RefCell<Option<RunningUpload>>,
+    /// The id of the latest upload.
+    last_upload: Cell<u64>,
+    /// Whether the "Cancel the upload?" question is open, so closing again doesn't ask twice.
+    close_prompt_open: Cell<bool>,
     tx: async_channel::Sender<UiMsg>,
 }
 
@@ -284,6 +352,9 @@ impl Viewer {
             macro_timer: RefCell::new(None),
             activity: RefCell::default(),
             notice_timer: RefCell::new(None),
+            upload: RefCell::new(None),
+            last_upload: Cell::new(0),
+            close_prompt_open: Cell::new(false),
             tx,
         });
 
@@ -362,10 +433,23 @@ impl Viewer {
 
         let weak = Rc::downgrade(&viewer);
         viewer.win.window().connect_close_request(move |_| {
-            if let Some(v) = weak.upgrade() {
-                v.shutdown();
+            let Some(v) = weak.upgrade() else { return glib::Propagation::Proceed };
+            if v.uploading() {
+                v.ask_close_while_uploading();
+                return glib::Propagation::Stop;
             }
+            v.shutdown();
             glib::Propagation::Proceed
+        });
+        let weak = Rc::downgrade(&viewer);
+        viewer.win.bar().on_stop(move || {
+            let Some(v) = weak.upgrade() else { return };
+            let target = v.activity.borrow().stop_target();
+            match target {
+                Some(StopTarget::Macro) => v.stop_macro(),
+                Some(StopTarget::Upload) => v.cancel_upload(),
+                None => {}
+            }
         });
 
         // Disabled until there are settings to show.
@@ -485,6 +569,8 @@ impl Viewer {
                 debug!("screenshot: {result:?}");
                 self.show_notice(&crate::ui::device::screenshot_notice(&result));
             }
+            UiMsg::UploadProgress(id, sent, total) => self.upload_progressed(id, sent, total),
+            UiMsg::UploadDone(id, name, result) => self.upload_done(id, &name, result),
             UiMsg::PipelineError(text) => {
                 error!("pipeline error: {text}");
                 if let Some(s) = self.session.borrow().as_ref() {
@@ -678,7 +764,7 @@ impl Viewer {
         // Copied out, so no borrow is held while GTK runs.
         let (shown, notice) = {
             let activity = self.activity.borrow();
-            (activity.shown().map(|(t, stop)| (t.to_owned(), stop)), activity.has_notice())
+            (activity.shown().map(|(t, stop)| (t.into_owned(), stop)), activity.has_notice())
         };
         self.win.bar().set_activity(shown.as_ref().map(|(t, _)| t.as_str()), shown.as_ref().is_some_and(|(_, s)| *s));
         self.win.reveal_bar_for_notice(notice);
@@ -861,6 +947,119 @@ impl Viewer {
         }
     }
 
+    /// Whether this app is uploading an image.
+    pub(crate) fn uploading(&self) -> bool {
+        self.upload.borrow().is_some()
+    }
+
+    /// The running upload's image name and progress `(sent, total)`.
+    pub(crate) fn upload_state(&self) -> Option<(String, u64, u64)> {
+        self.upload.borrow().as_ref().map(|u| (u.name.clone(), u.sent, u.total))
+    }
+
+    /// Uploads the local file `path` (of `size` bytes, as last seen) as the image `name` (already checked with
+    /// `upload_check`). Progress shows in the bar's activity slot and the Mass storage dialog; the outcome as a bar
+    /// notice. Without a session it fails at once, as a notice.
+    pub(crate) fn start_upload(self: &Rc<Self>, path: PathBuf, name: String, size: u64) {
+        if self.uploading() {
+            debug!("not uploading {name}: an upload is running");
+            return;
+        }
+        let id = self.last_upload.get() + 1;
+        self.last_upload.set(id);
+        let progress_tx = self.tx.clone();
+        let progress: kvmd_client::device::UploadProgress = Arc::new(move |sent, total| {
+            let _ = progress_tx.try_send(UiMsg::UploadProgress(id, sent, total));
+        });
+        let done_tx = self.tx.clone();
+        let done_name = name.clone();
+        let done: kvmd_client::session::DeviceDone = Box::new(move |result| {
+            let _ = done_tx.try_send(UiMsg::UploadDone(id, done_name, result));
+        });
+        let req = UploadRequest { path, name: name.clone() };
+        let cancel = {
+            let session = self.session.borrow();
+            let Some(s) = session.as_ref() else {
+                drop(session);
+                done(Err(kvmd_client::Error::Unreachable("not connected".into())));
+                return;
+            };
+            s.upload_image(req, progress, done)
+        };
+        info!("uploading {name} ({size} bytes)");
+        *self.upload.borrow_mut() = Some(RunningUpload { id, name: name.clone(), sent: 0, total: size, cancel });
+        self.activity.borrow_mut().upload_started(&name);
+        self.refresh_activity();
+        self.refresh_device();
+    }
+
+    /// Cancels the running upload, if any. It is forgotten at once (so closing the window isn't blocked again); the
+    /// connection drops, kvmd removes the partial image, and the late `Cancelled` outcome shows "Upload cancelled".
+    pub(crate) fn cancel_upload(&self) {
+        let Some(upload) = self.upload.borrow_mut().take() else { return };
+        info!("cancelling the upload of {}", upload.name);
+        upload.cancel.cancel();
+        self.activity.borrow_mut().upload_ended();
+        self.refresh_activity();
+        self.refresh_device();
+    }
+
+    fn upload_progressed(&self, id: u64, sent: u64, total: u64) {
+        let percent = {
+            let mut upload = self.upload.borrow_mut();
+            let Some(u) = upload.as_mut().filter(|u| u.id == id) else { return };
+            (u.sent, u.total) = (sent, total);
+            crate::ui::device::percent(sent, total)
+        };
+        self.activity.borrow_mut().upload_progress(percent);
+        self.refresh_activity();
+        let dialog = self.drive_dialog.borrow().upgrade();
+        if let Some(d) = dialog {
+            d.show_upload(self);
+        }
+    }
+
+    /// The upload `id` has ended. A cancelled one was already forgotten by `cancel_upload`: only its notice shows.
+    fn upload_done(self: &Rc<Self>, id: u64, name: &str, result: Result<(), kvmd_client::Error>) {
+        match &result {
+            Ok(()) => info!("uploaded {name}"),
+            Err(e) => warn!("upload of {name}: {e}"),
+        }
+        let current = self.upload.borrow().as_ref().is_some_and(|u| u.id == id);
+        if current {
+            // Finished: dropping its `UploadCancel` now cancels nothing.
+            self.upload.borrow_mut().take();
+            self.activity.borrow_mut().upload_ended();
+            self.refresh_device();
+        }
+        self.show_notice(&upload_notice(name, &result));
+    }
+
+    /// Asks whether to cancel the running upload and close the window ("Cancel upload and close" closes it).
+    fn ask_close_while_uploading(self: &Rc<Self>) {
+        let Some((name, _, _)) = self.upload_state() else { return };
+        if self.close_prompt_open.replace(true) {
+            return;
+        }
+        let (heading, body) = close_upload_copy(&name);
+        let dialog = adw::AlertDialog::new(Some(heading), Some(&body));
+        dialog.add_responses(&[("keep", "Keep uploading"), ("close", "Cancel upload and close")]);
+        dialog.set_response_appearance("close", adw::ResponseAppearance::Destructive);
+        dialog.set_default_response(Some("keep"));
+        dialog.set_close_response("keep");
+        self.win.track_bar_dialog(&dialog);
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let response = dialog.choose_future(Some(this.win.window())).await;
+            this.close_prompt_open.set(false);
+            if response == "close" {
+                this.cancel_upload();
+                // `upload` is empty now, so this close passes.
+                this.win.window().close();
+            }
+        });
+    }
+
     pub fn profile(&self) -> Profile {
         self.profile.borrow().clone()
     }
@@ -887,6 +1086,23 @@ pub(crate) fn report(what: &str) -> impl FnOnce(&Rc<Viewer>, Result<(), kvmd_cli
     }
 }
 
+/// The bar's notice once an upload of the image `name` has ended.
+fn upload_notice(name: &str, result: &Result<(), kvmd_client::Error>) -> String {
+    match result {
+        Ok(()) => format!("Uploaded {name}"),
+        Err(kvmd_client::Error::Cancelled) => "Upload cancelled".into(),
+        Err(e) => format!("Couldn't upload {name}: {e}"),
+    }
+}
+
+/// The question asked when the window closes during an upload: heading and body.
+fn close_upload_copy(name: &str) -> (&'static str, String) {
+    (
+        "Cancel the upload?",
+        format!("Closing the window stops uploading {name}. The partial image is removed from the PiKVM."),
+    )
+}
+
 /// The bar's notice for a failed `print_text`.
 fn type_error(e: &kvmd_client::Error) -> String {
     format!("Couldn't type the text: {e}")
@@ -903,7 +1119,7 @@ mod tests {
     }
 
     fn shown(a: &Activity) -> Option<(String, bool)> {
-        a.shown().map(|(t, stop)| (t.to_owned(), stop))
+        a.shown().map(|(t, stop)| (t.into_owned(), stop))
     }
 
     fn text(t: &str, stoppable: bool) -> Option<(String, bool)> {
@@ -968,6 +1184,64 @@ mod tests {
         assert_eq!(shown(&a), None);
         a.typing_ended();
         assert!(!a.typing(), "never below zero");
+    }
+
+    #[test]
+    fn activity_upload_is_stoppable_and_below_macro() {
+        let mut a = Activity::default();
+        a.upload_started("a.iso");
+        assert_eq!(shown(&a), text("Uploading a.iso… 0%", true));
+        a.upload_progress(42);
+        assert_eq!(shown(&a), text("Uploading a.iso… 42%", true));
+        assert_eq!(a.stop_target(), Some(StopTarget::Upload));
+
+        a.typing_started();
+        assert_eq!(shown(&a), text("Uploading a.iso… 42%", true), "typing shows below the upload");
+        a.typing_ended();
+
+        a.macro_started("Login");
+        assert_eq!(shown(&a), text("Playing Login…", true));
+        assert_eq!(a.stop_target(), Some(StopTarget::Macro));
+
+        let id = a.notice("Couldn't remove x".into());
+        assert_eq!(shown(&a), text("Couldn't remove x", false));
+        assert_eq!(a.stop_target(), None);
+        a.upload_progress(43);
+        assert!(a.has_notice(), "progress doesn't replace a notice");
+        assert!(a.notice_ended(id));
+
+        a.macro_ended();
+        assert_eq!(shown(&a), text("Uploading a.iso… 43%", true));
+        a.upload_ended();
+        assert_eq!(shown(&a), None);
+        assert_eq!(a.stop_target(), None);
+        a.upload_progress(50);
+        assert_eq!(shown(&a), None, "progress after the end shows nothing");
+    }
+
+    #[test]
+    fn upload_start_replaces_the_notice() {
+        let mut a = Activity::default();
+        let id = a.notice("Upload cancelled".into());
+        a.upload_started("b.img");
+        assert!(!a.has_notice());
+        assert!(!a.notice_ended(id));
+        assert_eq!(shown(&a), text("Uploading b.img… 0%", true));
+    }
+
+    #[test]
+    fn upload_notices() {
+        assert_eq!(upload_notice("a.iso", &Ok(())), "Uploaded a.iso");
+        assert_eq!(upload_notice("a.iso", &Err(kvmd_client::Error::Cancelled)), "Upload cancelled");
+        let e = kvmd_client::Error::LocalFile("the file changed while uploading".into());
+        assert_eq!(upload_notice("a.iso", &Err(e)), "Couldn't upload a.iso: the file changed while uploading");
+    }
+
+    #[test]
+    fn close_prompt_copy() {
+        let (heading, body) = close_upload_copy("a.iso");
+        assert_eq!(heading, "Cancel the upload?");
+        assert_eq!(body, "Closing the window stops uploading a.iso. The partial image is removed from the PiKVM.");
     }
 
     const ON_BAR: BarUse = BarUse { pointer_on_bar: true, menu_open: false };
