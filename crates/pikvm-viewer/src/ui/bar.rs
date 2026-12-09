@@ -581,37 +581,15 @@ impl CommandBar {
     }
 }
 
-#[cfg(test)]
-mod tests {
+/// GTK widget checks, run on the main thread by the `gtk_widgets` test binary (libtest never uses the main
+/// thread, and GTK needs it). Each panics on failure and assumes GTK is already initialised.
+#[doc(hidden)]
+pub mod widget_checks {
     use gtk::gio;
 
     use super::*;
 
-    /// GTK on macOS only works on the process's main thread, which libtest never runs tests on.
-    #[cfg(target_os = "macos")]
-    fn on_main_thread() -> bool {
-        unsafe extern "C" {
-            fn pthread_main_np() -> std::ffi::c_int;
-        }
-        // SAFETY: takes no arguments and only reports whether the calling thread is the main thread.
-        unsafe { pthread_main_np() == 1 }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn on_main_thread() -> bool {
-        true
-    }
-
-    #[test]
-    fn bar_builds_and_shows_activity() {
-        if !on_main_thread() {
-            eprintln!("skipping bar_builds_and_shows_activity: GTK needs the main thread on this platform");
-            return;
-        }
-        if gtk::init().is_err() {
-            eprintln!("skipping bar_builds_and_shows_activity: GTK could not initialise (no display?)");
-            return;
-        }
+    pub fn bar_builds_and_shows_activity() {
         let bar = CommandBar::new("work", &gio::Menu::new());
         assert!(!bar.activity_label.is_visible());
         bar.set_activity(Some("Typing…"), false);
@@ -626,16 +604,7 @@ mod tests {
         assert!(!bar.pin.is_visible());
     }
 
-    #[test]
-    fn bar_tracks_all_menu_buttons() {
-        if !on_main_thread() {
-            eprintln!("skipping bar_tracks_all_menu_buttons: GTK needs the main thread on this platform");
-            return;
-        }
-        if gtk::init().is_err() {
-            eprintln!("skipping bar_tracks_all_menu_buttons: GTK could not initialise (no display?)");
-            return;
-        }
+    pub fn bar_tracks_all_menu_buttons() {
         let bar = CommandBar::new("work", &gio::Menu::new());
         assert_eq!(bar.menu_buttons().len(), 6);
         for b in [&bar.power, &bar.drive, &bar.gpio] {

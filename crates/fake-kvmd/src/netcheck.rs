@@ -4,9 +4,12 @@
 //! own non-loopback addresses. A VPN kill switch or firewall that drops that traffic makes those tests fail with
 //! "network" although nothing in the code is wrong; they skip instead, loudly.
 
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
-use std::sync::OnceLock;
+use std::sync::{Once, OnceLock};
 use std::time::{Duration, Instant};
+
+use crate::skip::{Need, skip};
 
 /// How long the probe waits for its own datagram.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -19,15 +22,23 @@ pub fn self_udp_problem() -> Option<String> {
     RESULT.get_or_init(probe).clone()
 }
 
-/// True, after a loud note on stderr naming the cause, when a WebRTC test against the fake should skip because
-/// this host drops UDP to its own address. Call it first in every such test and return when it says so.
-pub fn skip_without_self_udp() -> bool {
+/// True, after reporting a skip for `test` (`SKIPPED <test> [self-udp]: …`, see [`crate::skip`]), when a WebRTC
+/// test against the fake should skip because this host drops UDP to its own address. The longer explanation is
+/// written once per process. Call it first in every such test and return when it says so; without a problem it
+/// prints nothing and returns false.
+pub fn skip_without_self_udp(test: &str) -> bool {
     let Some(problem) = self_udp_problem() else { return false };
-    eprintln!(
-        "\n*** SKIPPING WebRTC test: {problem}.\n*** libnice skips loopback, so WebRTC against fake-kvmd needs UDP \
-         between this host's own non-loopback addresses. A VPN (kill switch) or firewall on this host is most \
-         likely dropping it. This is the host, not a code regression; the test runs on hosts without that.\n"
-    );
+    static EXPLAINED: Once = Once::new();
+    EXPLAINED.call_once(|| {
+        // Direct write, not `eprintln!`, so libtest doesn't hide it.
+        let _ = writeln!(
+            std::io::stderr(),
+            "\n*** WebRTC tests skip: {problem}.\n*** libnice skips loopback, so WebRTC against fake-kvmd needs UDP \
+             between this host's own non-loopback addresses. A VPN (kill switch) or firewall on this host is most \
+             likely dropping it. This is the host, not a code regression; the tests run on hosts without that.\n"
+        );
+    });
+    skip(test, Need::SelfUdp, &problem);
     true
 }
 

@@ -34,3 +34,8 @@ gst-plugin-gtk4 = { version = "0.15", features = ["gtk_v4_14"] }
 [dev-dependencies]
 fake-kvmd = { path = "../fake-kvmd", features = ["webrtc"] }
 tempfile = "3"
+
+[[test]]
+name = "gtk_widgets"
+path = "tests/gtk_widgets.rs"
+harness = false

@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use fake_kvmd::skip::{Need, skip};
 use fake_kvmd::{FakeKvmd, FakeOptions};
 use futures_util::{SinkExt, StreamExt};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -230,11 +231,15 @@ async fn receiver_gets_h264_buffers_over_webrtc() {
     gst::init().unwrap();
     for f in ["webrtcbin", "nicesrc", "rtph264depay", "h264parse"] {
         if gst::ElementFactory::find(f).is_none() {
-            eprintln!("skipping: GStreamer element `{f}` is missing");
+            skip(
+                "receiver_gets_h264_buffers_over_webrtc",
+                Need::GstElements,
+                &format!("GStreamer element `{f}` is missing"),
+            );
             return;
         }
     }
-    if fake_kvmd::netcheck::skip_without_self_udp() {
+    if fake_kvmd::netcheck::skip_without_self_udp("receiver_gets_h264_buffers_over_webrtc") {
         return;
     }
     let fake = FakeKvmd::start(FakeOptions { webrtc_media: true, ..Default::default() }).await.unwrap();

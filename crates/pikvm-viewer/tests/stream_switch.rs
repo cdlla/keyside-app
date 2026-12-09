@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+use fake_kvmd::skip::{Need, skip};
 use fake_kvmd::{FakeKvmd, FakeOptions};
 use gst::prelude::*;
 use kvmd_client::auth::{Credentials, Password};
@@ -24,10 +25,14 @@ fn direct_switches_to_webrtc_on_a_running_pipeline() {
     init().unwrap();
     let local = local_support();
     if !local.webrtc {
-        eprintln!("skipping: GStreamer WebRTC plugins (webrtcbin, libnice, rtph264depay) are missing");
+        skip(
+            "direct_switches_to_webrtc_on_a_running_pipeline",
+            Need::GstElements,
+            "GStreamer WebRTC plugins (webrtcbin, libnice, rtph264depay) are missing",
+        );
         return;
     }
-    if fake_kvmd::netcheck::skip_without_self_udp() {
+    if fake_kvmd::netcheck::skip_without_self_udp("direct_switches_to_webrtc_on_a_running_pipeline") {
         return;
     }
     let rt = tokio::runtime::Runtime::new().unwrap();
