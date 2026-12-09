@@ -87,8 +87,14 @@ fn parse_stream(s: &str) -> Result<StreamMode, String> {
     s.parse().map_err(|_| format!("unknown stream mode {s:?}; use one of: auto, direct, webrtc, mjpeg"))
 }
 
+/// macOS LaunchServices can pass a `-psn_<n>_<n>` process serial number to an app opened from Finder.
+fn is_process_serial(arg: &str) -> bool {
+    arg.starts_with("-psn_")
+}
+
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String> {
-    let args: Vec<String> = args.into_iter().collect();
+    let mut args = args.into_iter();
+    let args: Vec<String> = args.next().into_iter().chain(args.filter(|a| !is_process_serial(a))).collect();
     if args.len() == 1 {
         return Ok(Command::Choose);
     }
@@ -255,6 +261,21 @@ mod tests {
         assert_eq!(parse_args(["pikvm-viewer".to_string()]), Ok(Command::Choose));
         assert_eq!(parse_args(args(&["--list"])), Ok(Command::List));
         assert!(parse_args(args(&["--host", "h"])).is_err());
+    }
+
+    #[test]
+    fn finder_process_serial_argument_is_ignored() {
+        assert_eq!(parse_args(args(&["-psn_0_12345"])), Ok(Command::Choose));
+        assert_eq!(parse_args(args(&["-psn_0_12345", "--list"])), Ok(Command::List));
+        assert_eq!(
+            parse_args(args(&["--profile", "work", "-psn_0_1"])),
+            Ok(Command::Open { name: "work".into(), password_stdin: false, stream: None })
+        );
+        // Only a leading `-psn_` is dropped; a profile name that merely contains it is kept.
+        assert_eq!(
+            parse_args(args(&["--profile", "x-psn_1"])),
+            Ok(Command::Open { name: "x-psn_1".into(), password_stdin: false, stream: None })
+        );
     }
 
     #[test]
