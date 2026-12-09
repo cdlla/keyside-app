@@ -1,3 +1,8 @@
+/// The name people see, from [package.metadata.app] name.
+pub const APP_NAME: &str = env!("PIKVM_APP_NAME");
+/// The macOS bundle ID, from [package.metadata.app] macos-bundle-id.
+pub const MACOS_BUNDLE_ID: &str = env!("PIKVM_MACOS_BUNDLE_ID");
+
 pub mod audio;
 pub mod cli;
 pub mod env;

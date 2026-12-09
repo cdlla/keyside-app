@@ -18,7 +18,10 @@ use crate::ui::window::NEEDS_OPUS;
 
 /// Spec section 6 copy.
 const ACCESS_OFF: &str = "Microphone access is off";
-const ACCESS_DENIED: &str = "PiKVM Desktop Viewer isn't allowed to use the microphone. Turn it on in System Settings → Privacy & Security → Microphone, then try again.";
+const ACCESS_DENIED: &str = concat!(
+    env!("PIKVM_APP_NAME"),
+    " isn't allowed to use the microphone. Turn it on in System Settings → Privacy & Security → Microphone, then try again."
+);
 const ACCESS_RESTRICTED: &str = "Microphone use is restricted on this Mac.";
 const MIC_FAULT: &str = "Couldn't use the microphone";
 const SOUND_FAULT: &str = "Couldn't play sound";

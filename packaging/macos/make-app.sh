@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds a self-contained "PiKVM Desktop Viewer.app" from Homebrew's GTK and GStreamer (spec §5.8).
+# Builds a self-contained "<app name>.app" (the name is in Cargo.toml) from Homebrew's GTK and GStreamer (spec §5.8).
 # Run from anywhere on a Mac with the Homebrew packages already installed; see README.md.
 # It never installs anything, never signs with an identity (ad-hoc only) and never notarises.
 #
@@ -7,9 +7,6 @@
 # build only. THIRD-PARTY.md is then stamped NOT REDISTRIBUTABLE.
 set -euo pipefail
 
-APP_NAME="PiKVM Desktop Viewer"
-BUNDLE_ID="io.github.cdlla.pikvm-desktop-viewer"
-OUT="target/macos/$APP_NAME.app"
 PLUGINS=(coreelements app typefindfunctions videoparsersbad applemedia jpeg videoconvertscale opengl webrtc nice rtp rtpmanager srtp dtls sctp opus audioconvert audioresample volume autodetect osxaudio)
 BREW="$(brew --prefix)"
 ICON_SVG="packaging/macos/AppIcon.svg"  # the tiled macOS form of the app icon
@@ -25,6 +22,30 @@ cd "$(dirname "$0")/../.."
 ROOT="$(pwd)"
 
 die() { echo "make-app: $*" >&2; exit 1; }
+
+# The version, the app name and the macOS bundle ID come from Cargo.toml; nothing is built here.
+METADATA="$(cargo metadata --no-deps --format-version 1 | ruby -rjson -e '
+  p = JSON.parse(STDIN.read)["packages"].find { |x| x["name"] == "pikvm-desktop-viewer" } or abort "package not found"
+  app = (p["metadata"] || {})["app"] or abort "no [package.metadata.app] in Cargo.toml"
+  puts p["version"], app["name"], app["macos-bundle-id"]')" || die "cannot read the package metadata"
+{ IFS= read -r VERSION; IFS= read -r APP_NAME; IFS= read -r BUNDLE_ID; } <<< "$METADATA"
+[ -n "$VERSION" ] && [ -n "$APP_NAME" ] && [ -n "$BUNDLE_ID" ] || die "version, name or macos-bundle-id missing in Cargo.toml"
+export VERSION APP_NAME BUNDLE_ID
+OUT="target/macos/$APP_NAME.app"
+
+# fill_template <in> <out>: replace every @NAME@ with the environment variable NAME; fail if one is unset.
+fill_template() {
+  python3 -I -c '
+import os, re, sys
+src, dst = sys.argv[1:3]
+text = open(src, encoding="utf-8").read()
+text = re.sub(r"@([A-Z_]+)@", lambda m: os.environ.get(m.group(1), m.group(0)), text)
+left = re.findall(r"@[A-Z_]+@", text)
+if left:
+    sys.exit("unfilled placeholders in " + src + ": " + ", ".join(sorted(set(left))))
+open(dst, "w", encoding="utf-8").write(text)
+' "$1" "$2"
+}
 
 for tool in cargo otool install_name_tool codesign iconutil rsvg-convert ruby python3 gst-inspect-1.0 gdk-pixbuf-query-loaders file realpath; do
   command -v "$tool" >/dev/null || die "missing tool: $tool"
@@ -233,8 +254,6 @@ copy_deps() {
 
 echo "==> 1. cargo build"
 cargo build --release -p pikvm-desktop-viewer
-VERSION="$(cargo metadata --no-deps --format-version 1 | ruby -rjson -e '
-  print JSON.parse(STDIN.read)["packages"].find { |p| p["name"] == "pikvm-desktop-viewer" }["version"]')"
 
 echo "==> 2. bundle folders (staged in $STAGE)"
 mkdir -p "$CONTENTS/MacOS" "$FW" "$RES/lib/gstreamer-1.0" "$RES/share" "$RES/libexec" "$LICENSES"
@@ -301,7 +320,7 @@ done
 iconutil -c icns "$ICONSET" -o "$RES/$APP_NAME.icns"
 
 echo "==> 9. Info.plist (version $VERSION)"
-sed -e "s|@VERSION@|$VERSION|g" packaging/macos/Info.plist.in > "$CONTENTS/Info.plist"
+fill_template packaging/macos/Info.plist.in "$CONTENTS/Info.plist"
 plutil -lint "$CONTENTS/Info.plist" >/dev/null
 [ "$(plutil -extract CFBundleIdentifier raw "$CONTENTS/Info.plist")" = "$BUNDLE_ID" ] || die "Info.plist bundle id is not $BUNDLE_ID"
 

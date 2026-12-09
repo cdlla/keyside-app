@@ -5,7 +5,7 @@ use adw::prelude::*;
 use crate::profiles::Profile;
 use crate::ui::icons::APP_ICON;
 
-const TITLE: &str = "PiKVM Desktop Viewer";
+const TITLE: &str = crate::APP_NAME;
 
 /// Lists the profiles; activating one calls `open(profile)` and closes the chooser.
 pub fn show_chooser(app: &adw::Application, profiles: Vec<Profile>, open: impl Fn(Profile) + 'static) {
