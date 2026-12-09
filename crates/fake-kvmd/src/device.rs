@@ -151,6 +151,14 @@ pub(crate) struct WriteTicket {
 }
 
 impl Msd {
+    /// kvmd holds its busy lock for the whole of an upload: other MSD operations are refused meanwhile.
+    fn check_idle(&self) -> Res {
+        if self.uploading.is_some() {
+            return Err(Fail { status: 409, error: "MsdIsBusyError", msg: "Performing another MSD operation".into() });
+        }
+        Ok(())
+    }
+
     fn check_disconnected(&self) -> Res {
         if self.connected {
             return Err(op("MsdConnectedError", "MSD is connected to Server, but shouldn't for this operation"));
@@ -195,6 +203,7 @@ struct GpioOutput {
 
 /// Streamer parameters. The H.264 pair only exists when the streamer supports H.264.
 struct Params {
+    resolution: &'static str,
     quality: i64,
     desired_fps: i64,
     h264_bitrate: i64,
@@ -213,12 +222,25 @@ pub(crate) struct DeviceModel {
     hid_connected: Option<bool>,
     jiggler_active: bool,
     h264: bool,
+    /// The resolutions the streamer offers; empty without `features.resolution`.
+    resolutions: Vec<&'static str>,
     params: Params,
     /// Every accepted `/api/msd/write`, in order.
     uploads: Vec<FakeUpload>,
 }
 
 const OK: &str = r#"{"ok":true,"result":{}}"#;
+
+/// The resolutions of a streamer with `FakeOptions::streamer_resolution`.
+const RESOLUTIONS: [&str; 3] = ["640x480", "1280x720", "1920x1080"];
+
+/// kvmd's `valid_stream_resolution`: `<width>x<height>`, both positive.
+fn valid_resolution(arg: &str) -> Res<&str> {
+    let ok = arg.split_once('x').is_some_and(|(w, h)| {
+        [w, h].iter().all(|n| !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit()))
+    });
+    if ok { Ok(arg) } else { Err(invalid(Some(arg), "resolution")) }
+}
 
 impl DeviceModel {
     pub(crate) fn new(opts: &FakeOptions) -> DeviceModel {
@@ -253,7 +275,14 @@ impl DeviceModel {
             hid_connected: opts.hid_connected,
             jiggler_active: false,
             h264: opts.features_h264,
-            params: Params { quality: 80, desired_fps: 40, h264_bitrate: 5000, h264_gop: 30 },
+            resolutions: if opts.streamer_resolution { RESOLUTIONS.to_vec() } else { Vec::new() },
+            params: Params {
+                resolution: RESOLUTIONS[1],
+                quality: 80,
+                desired_fps: 40,
+                h264_bitrate: 5000,
+                h264_gop: 30,
+            },
             uploads: Vec::new(),
         }
     }
@@ -346,6 +375,7 @@ impl DeviceModel {
         let image = image.transpose()?;
         let (cdrom, rw) = (opt_bool(cdrom)?, opt_bool(rw)?);
         let msd = self.msd_mut()?;
+        msd.check_idle()?;
         msd.check_disconnected()?;
         if let Some(name) = image {
             if let Some(n) = &name
@@ -368,6 +398,7 @@ impl DeviceModel {
     fn msd_set_connected(&mut self, connected: Option<&str>) -> Res {
         let connected = valid_bool(connected)?;
         let msd = self.msd_mut()?;
+        msd.check_idle()?;
         if connected {
             msd.check_disconnected()?;
             match &msd.image {
@@ -388,6 +419,7 @@ impl DeviceModel {
     fn msd_remove(&mut self, image: Option<&str>) -> Res {
         let name = valid_image_name(image)?;
         let msd = self.msd_mut()?;
+        msd.check_idle()?;
         msd.check_disconnected()?;
         let img = msd.images.get(&name).ok_or_else(Msd::unknown_image)?;
         if !img.removable {
@@ -428,7 +460,9 @@ impl DeviceModel {
         if msd.uploading.is_some() {
             return Err(Fail { status: 409, error: "MsdIsBusyError", msg: "Performing another MSD operation".into() });
         }
-        msd.images.insert(name.clone(), Image { size, writable: true, removable: true, complete: false });
+        // kvmd's `__is_writable`: an `.iso` (any case) is never writable.
+        let writable = !name.to_lowercase().ends_with(".iso");
+        msd.images.insert(name.clone(), Image { size, writable, removable: true, complete: false });
         msd.free = msd.free.saturating_sub(size);
         msd.uploading = Some(Uploading { name: name.clone(), size, written: 0 });
         self.uploads.push(FakeUpload {
@@ -536,8 +570,14 @@ impl DeviceModel {
     /// then the streamer's limits, outside which a value is silently ignored. Empty values are skipped.
     fn streamer_set_params<'q>(&mut self, get: &impl Fn(&str) -> Option<&'q str>) -> Res {
         let given = |k: &str| get(k).filter(|v| !v.is_empty());
-        if given("resolution").is_some() {
-            return Err(op("StreamerResolutionNotSupported", "This streamer does not support resolution settings"));
+        let mut resolution = None;
+        if let Some(r) = given("resolution") {
+            if self.resolutions.is_empty() {
+                return Err(op("StreamerResolutionNotSupported", "This streamer does not support resolution settings"));
+            }
+            // One the streamer doesn't offer is silently ignored, like a value outside the limits.
+            let r = valid_resolution(r)?;
+            resolution = self.resolutions.iter().copied().find(|a| *a == r);
         }
         let mut changes = Vec::new();
         for (name, lo, hi, limits) in [
@@ -554,6 +594,9 @@ impl DeviceModel {
             if (limits.0..=limits.1).contains(&v) {
                 changes.push((name, v));
             }
+        }
+        if let Some(r) = resolution {
+            self.params.resolution = r;
         }
         for (name, v) in changes {
             let p = &mut self.params;
@@ -603,10 +646,13 @@ impl DeviceModel {
             limits["h264_bitrate"] = json!({"min": 25, "max": 20000});
             limits["h264_gop"] = json!({"min": 0, "max": 60});
         }
+        if !self.resolutions.is_empty() {
+            limits["available_resolutions"] = json!(self.resolutions);
+        }
         event(
             "streamer",
             json!({
-                "features": {"quality": true, "resolution": false, "h264": self.h264},
+                "features": {"quality": true, "resolution": !self.resolutions.is_empty(), "h264": self.h264},
                 "limits": limits,
                 "params": self.streamer_params(),
                 "streamer": {"source": {"online": self.source_online}},
@@ -617,6 +663,9 @@ impl DeviceModel {
     pub(crate) fn streamer_params(&self) -> Value {
         let p = &self.params;
         let mut v = json!({"quality": p.quality, "desired_fps": p.desired_fps});
+        if !self.resolutions.is_empty() {
+            v["resolution"] = json!(p.resolution);
+        }
         if self.h264 {
             v["h264_bitrate"] = json!(p.h264_bitrate);
             v["h264_gop"] = json!(p.h264_gop);
@@ -639,7 +688,8 @@ impl DeviceModel {
         };
         let images: serde_json::Map<String, Value> = m.images.iter().map(|(n, i)| (n.clone(), i.json())).collect();
         json!({
-            "enabled": true, "online": true, "busy": false,
+            // kvmd reports busy for the whole of an upload.
+            "enabled": true, "online": true, "busy": m.uploading.is_some(),
             "drive": m.drive_json(),
             "storage": {
                 "images": images,
@@ -816,6 +866,51 @@ mod tests {
         // A refused request changes nothing.
         assert_eq!(m.handle("/api/streamer/set_params", "quality=50&h264_gop=x").0, 400);
         assert_eq!(m.streamer_params()["quality"], 80);
+    }
+
+    #[test]
+    fn msd_is_busy_during_an_upload() {
+        let mut m = model();
+        let t = m.write_begin("image=new.img", Some("10")).ok().unwrap();
+        assert_eq!(m.msd_state()["busy"], true);
+        for (path, query) in [
+            ("/api/msd/set_params", "image=static.img"),
+            ("/api/msd/set_connected", "connected=1"),
+            ("/api/msd/remove", "image=debian.iso"),
+        ] {
+            let (status, reply) = m.handle(path, query);
+            assert_eq!((status, reply["result"]["error"].clone()), (409, json!("MsdIsBusyError")), "{path}");
+        }
+        m.msd_write_end(&t, 10, [0; 32]);
+        assert_eq!(m.msd_state()["busy"], false);
+        assert_eq!(m.handle("/api/msd/set_params", "image=static.img").0, 200);
+    }
+
+    #[test]
+    fn uploaded_iso_is_not_writable() {
+        let mut m = model();
+        for (name, writable) in [("a.iso", false), ("B.ISO", false), ("c.img", true)] {
+            let t = m.write_begin(&format!("image={name}"), Some("1")).ok().unwrap();
+            m.msd_write_end(&t, 1, [0; 32]);
+            assert_eq!(m.msd_state()["storage"]["images"][name]["writable"], writable, "{name}");
+        }
+    }
+
+    #[test]
+    fn streamer_resolution_option() {
+        let mut m = model();
+        assert_eq!(
+            m.handle("/api/streamer/set_params", "resolution=640x480").1["result"]["error"],
+            "StreamerResolutionNotSupported"
+        );
+        let mut m = DeviceModel::new(&FakeOptions { streamer_resolution: true, ..Default::default() });
+        assert!(m.streamer_event().contains(r#""resolution":true"#));
+        assert_eq!(m.streamer_params()["resolution"], "1280x720");
+        assert_eq!(m.handle("/api/streamer/set_params", "resolution=640x480").0, 200);
+        assert_eq!(m.streamer_params()["resolution"], "640x480");
+        assert_eq!(m.handle("/api/streamer/set_params", "resolution=800x600").0, 200, "not offered: ignored");
+        assert_eq!(m.streamer_params()["resolution"], "640x480");
+        assert_eq!(m.handle("/api/streamer/set_params", "resolution=big").0, 400);
     }
 
     #[test]

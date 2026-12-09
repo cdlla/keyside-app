@@ -172,18 +172,20 @@ fn upload_flow_against_fake() {
 
     let m = last.wait("the upload", |m| m.storage.as_ref().is_some_and(|s| s.uploading.is_some()));
     assert!(drive_status(&m).starts_with("Uploading big.iso "), "{}", drive_status(&m));
+    assert!(m.busy, "kvmd reports busy for the whole upload");
     // Another client of the same PiKVM:
-    assert_eq!(upload_check(&m, true, false, "other.iso", 1), Err(UploadProblem::Busy));
+    assert_eq!(upload_check(&m, true, false, "other.iso", 1), Err(UploadProblem::OtherUpload));
     let other = msd_controls(&m, true, false);
     assert!(!other.can_upload);
     assert_eq!(other.busy_reason, Some(OTHER_UPLOAD));
     // This app, while its own upload runs:
-    assert_eq!(upload_check(&m, true, true, "other.iso", 1), Err(UploadProblem::Busy));
+    assert_eq!(upload_check(&m, true, true, "other.iso", 1), Err(UploadProblem::OtherUpload));
     assert_eq!(msd_controls(&m, true, true).busy_reason, None);
 
     cancel.cancel();
     assert!(matches!(done.recv_timeout(WAIT), Ok(Err(Error::Cancelled))));
     let m = last.wait("the upload's end", |m| m.storage.as_ref().is_some_and(|s| s.uploading.is_none()));
+    assert!(!m.busy);
     assert!(!m.storage.as_ref().unwrap().images.contains_key("big.iso"), "the partial image is removed");
     assert!(msd_controls(&m, true, false).can_upload);
 
@@ -199,6 +201,7 @@ fn upload_flow_against_fake() {
             .is_some_and(|s| s.uploading.is_none() && s.images.get("small.iso").is_some_and(|i| i.complete))
     });
     assert_eq!(upload_check(&m, true, false, "small.iso", 1), Err(UploadProblem::Exists("small.iso".into())));
+    assert!(!m.storage.as_ref().unwrap().images["small.iso"].writable, "kvmd never makes an .iso writable");
 
     for p in [big, small] {
         let _ = std::fs::remove_dir_all(p.parent().unwrap());

@@ -42,6 +42,12 @@ struct Args {
     /// Sleep this long after each received `/api/msd/write` body chunk, to slow uploads down (cancel tests).
     #[arg(long, default_value_t = 0)]
     msd_write_delay_ms: u64,
+    /// The streamer can change the resolution (`features.resolution`).
+    #[arg(long)]
+    resolution: bool,
+    /// Never send kvmd's `loop` event on `/api/ws`.
+    #[arg(long)]
+    no_loop: bool,
     /// Serve real WebRTC media on `/janus/ws` (GStreamer `webrtcbin`).
     #[cfg(feature = "webrtc")]
     #[arg(long)]
@@ -62,6 +68,8 @@ async fn main() -> anyhow::Result<()> {
         gpio: !args.no_gpio,
         device_events: !args.minimal,
         msd_write_delay: Duration::from_millis(args.msd_write_delay_ms),
+        streamer_resolution: args.resolution,
+        ws_loop: !args.no_loop,
         #[cfg(feature = "webrtc")]
         webrtc_media: args.webrtc,
         ..Default::default()

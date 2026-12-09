@@ -177,6 +177,23 @@ async fn streamer_settings_emitted_only_on_change() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn streamer_resolution_round_trip() {
+    let (_fake, h, rec) = start(FakeOptions { streamer_resolution: true, ..Default::default() }).await;
+    let i = rec.wait_for(|e| matches!(e, SessionEvent::StreamerSettings(_)), secs(2)).await;
+    let SessionEvent::StreamerSettings(s) = rec.get(i) else { unreachable!() };
+    assert!(s.features.resolution);
+    assert_eq!(s.limits.available_resolutions, ["640x480", "1280x720", "1920x1080"]);
+    assert_eq!(s.params.resolution.as_deref(), Some("1280x720"));
+    let params = StreamerParams { resolution: Some("1920x1080".into()), ..Default::default() };
+    call_ok(&h, DeviceCall::StreamerSetParams(params)).await.unwrap();
+    rec.wait_for(
+        |e| matches!(e, SessionEvent::StreamerSettings(s) if s.params.resolution.as_deref() == Some("1920x1080")),
+        secs(2),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn device_call_reaches_fake_with_cookie() {
     let (fake, h, rec) = start(Default::default()).await;
     rec.wait_for(|e| matches!(e, SessionEvent::Atx(a) if !a.power_led), secs(2)).await;

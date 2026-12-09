@@ -84,6 +84,9 @@ pub struct FakeOptions {
     /// Whether `/api/ws` starts with kvmd's `loop` event; false is a kvmd-compatible device that never sends it.
     /// Default true.
     pub ws_loop: bool,
+    /// Whether the streamer can change the resolution (`features.resolution`, `limits.available_resolutions`).
+    /// Default false.
+    pub streamer_resolution: bool,
 }
 
 impl Default for FakeOptions {
@@ -111,6 +114,7 @@ impl Default for FakeOptions {
             hid_connected: None,
             msd_write_delay: Duration::ZERO,
             ws_loop: true,
+            streamer_resolution: false,
         }
     }
 }
