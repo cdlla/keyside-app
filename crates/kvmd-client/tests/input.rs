@@ -147,6 +147,8 @@ async fn drain_sends_everything_before_the_marker_and_nothing_after() {
     }
     let res = tokio::time::timeout(secs(2), task).await.unwrap().unwrap();
     assert_eq!(res.unwrap(), InputEnd::Drained);
+    // Wait for what must arrive; the short sleep afterwards only gives a wrongly sent key a chance to show up.
+    wait_until(|| f.input_messages().len() >= 3, secs(10)).await;
     tokio::time::sleep(ms(50)).await;
     assert_eq!(described(&f), vec!["key KeyA down", "key KeyB down", "key KeyB up"]);
 }
@@ -160,6 +162,7 @@ async fn drain_flushes_a_pending_move() {
     tx.send(InputMsg::Drain).unwrap();
     let res = tokio::time::timeout(secs(2), task).await.unwrap().unwrap();
     assert_eq!(res.unwrap(), InputEnd::Drained);
+    wait_until(|| !f.input_messages().is_empty(), secs(10)).await;
     tokio::time::sleep(ms(50)).await;
     assert_eq!(described(&f), vec!["move 100 -100"]);
 }

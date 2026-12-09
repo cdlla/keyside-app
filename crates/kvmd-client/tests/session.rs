@@ -1020,7 +1020,10 @@ async fn set_audio_restarts_only_a_webrtc_leg() {
     let (h, rec, _sink) = spawn(unanswered(with_mode(&ep, &pin, StreamMode::WebRtc)));
     let first = webrtc_leg(&rec, 1).await;
     assert_eq!(sent_of(&rec, first).await, AvRequest { audio: false, mic: false });
+    // Input queued before `/api/ws` is connected is discarded, so wait for the socket before pressing.
+    wait_until(|| !f.ws_queries().is_empty(), secs(10)).await;
     h.send(InputEvent::Key { code: "KeyA", pressed: true });
+    wait_until(|| !f.input_messages().is_empty(), secs(10)).await;
     h.set_audio(true);
     let second = webrtc_leg(&rec, 2).await;
     assert_ne!(second, first);
@@ -1029,7 +1032,7 @@ async fn set_audio_restarts_only_a_webrtc_leg() {
     assert_eq!(rec.count(failed), 0);
     // Input runs on `/api/ws`, which the restart leaves alone: the held key is released on the same socket.
     h.send(InputEvent::Key { code: "KeyA", pressed: false });
-    wait_until(|| f.input_messages().len() >= 2, secs(2)).await;
+    wait_until(|| f.input_messages().len() >= 2, secs(10)).await;
     let seen: Vec<String> = f.input_messages().iter().map(|m| fake_kvmd::describe_input(m)).collect();
     assert_eq!(seen, vec!["key KeyA down".to_string(), "key KeyA up".to_string()]);
     assert_eq!(f.ws_queries().len(), 1);
