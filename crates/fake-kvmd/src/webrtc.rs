@@ -70,6 +70,9 @@ fn add_mic_counter(pipeline: &gst::Pipeline, count: Arc<AtomicUsize>) -> anyhow:
         .map_err(anyhow::Error::from)
         .and_then(|()| chain.iter().try_for_each(|e| e.sync_state_with_parent().map_err(anyhow::Error::from)));
     if let Err(e) = started {
+        for el in &chain {
+            let _ = el.set_state(gst::State::Null);
+        }
         let _ = pipeline.remove_many(&chain);
         return Err(e);
     }
@@ -186,9 +189,14 @@ impl Sender {
         }
         if mic {
             let (weak, count) = (pipeline.downgrade(), media.mic_buffers.clone());
+            let taken = AtomicBool::new(false);
             webrtcbin.connect_pad_added(move |_, pad| {
                 let Some(pipeline) = weak.upgrade() else { return };
                 if pad.direction() != gst::PadDirection::Src || pad.is_linked() || !is_opus(pad) {
+                    return;
+                }
+                // One decode chain per sender: a second Opus pad is left alone.
+                if taken.swap(true, Ordering::SeqCst) {
                     return;
                 }
                 // A late pad on a stopping pipeline, or a missing decoder: the mic just goes uncounted.

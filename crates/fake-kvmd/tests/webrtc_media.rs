@@ -190,7 +190,11 @@ impl Receiver {
         });
         let depay_sink = depay.static_pad("sink").unwrap();
         rx.connect_pad_added(move |_, pad| {
-            if pad.direction() == gst::PadDirection::Src && media_of(pad) == "video" && !depay_sink.is_linked() {
+            if pad.direction() == gst::PadDirection::Src
+                && media_of(pad) != "audio"
+                && !is_opus(pad)
+                && !depay_sink.is_linked()
+            {
                 pad.link(&depay_sink).unwrap();
             }
         });
