@@ -1,7 +1,7 @@
 //! The Add PiKVM and Edit PiKVM dialog. It checks the form as it is typed; saving is left to `on_submit`.
 
-use std::cell::Cell;
-use std::rc::Rc;
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
 use kvmd_client::stream::StreamMode;
@@ -40,7 +40,13 @@ pub struct ProfileDialog {
     /// Which entry rows have changed at least once (name, address, user). Add mode shows a field's error only
     /// once it is touched.
     touched: [Cell<bool>; 3],
+    /// The Port row's value from before the address carried a port; put back when the address loses it.
+    port_before_mirror: Cell<Option<f64>>,
     on_submit: SubmitFn,
+    /// This dialog itself, so `present` can keep it alive.
+    me: Weak<ProfileDialog>,
+    /// Holds the dialog alive from `present` until it closes, so the caller need not keep the `Rc`.
+    keep: RefCell<Option<Rc<ProfileDialog>>>,
 }
 
 impl ProfileDialog {
@@ -98,7 +104,7 @@ impl ProfileDialog {
         close_on_click(&cancel, &dialog);
         dialog.set_default_widget(Some(&primary));
 
-        let this = Rc::new(ProfileDialog {
+        let this = Rc::new_cyclic(|me| ProfileDialog {
             dialog,
             name,
             address,
@@ -111,7 +117,10 @@ impl ProfileDialog {
             mode,
             taken,
             touched: Default::default(),
+            port_before_mirror: Cell::new(None),
             on_submit: Box::new(on_submit),
+            me: me.clone(),
+            keep: RefCell::new(None),
         });
         for (i, row) in [&this.name, &this.address, &this.user].into_iter().enumerate() {
             let weak = Rc::downgrade(&this);
@@ -129,6 +138,12 @@ impl ProfileDialog {
             }
         });
         let weak = Rc::downgrade(&this);
+        this.dialog.connect_closed(move |_| {
+            if let Some(d) = weak.upgrade() {
+                drop(d.keep.take());
+            }
+        });
+        let weak = Rc::downgrade(&this);
         this.primary.connect_clicked(move |_| {
             if let Some(d) = weak.upgrade() {
                 d.submit();
@@ -142,7 +157,9 @@ impl ProfileDialog {
         &self.dialog
     }
 
+    /// Shows the dialog on `parent`. It stays alive until it closes, even if the caller drops its `Rc`.
     pub fn present(&self, parent: &impl IsA<gtk::Widget>) {
+        *self.keep.borrow_mut() = self.me.upgrade();
         self.dialog.present(Some(parent));
     }
 
@@ -181,8 +198,18 @@ impl ProfileDialog {
     fn revalidate(&self) {
         // Setting the port re-enters `revalidate` through `notify::value`; it runs to completion first.
         let address_port = parse_address(&self.address.text()).ok().and_then(|(_, port)| port);
-        if let Some(p) = address_port {
-            self.port.set_value(f64::from(p));
+        match address_port {
+            Some(p) => {
+                if self.port_before_mirror.get().is_none() {
+                    self.port_before_mirror.set(Some(self.port.value()));
+                }
+                self.port.set_value(f64::from(p));
+            }
+            None => {
+                if let Some(v) = self.port_before_mirror.take() {
+                    self.port.set_value(v);
+                }
+            }
         }
         self.port.set_sensitive(address_port.is_none());
 
@@ -275,6 +302,8 @@ pub mod widget_checks {
         assert!(!d.address.has_css_class("error") && !d.name.has_css_class("error"));
         d.address.set_text("pikvm.local");
         assert!(d.port.is_sensitive());
+        // Losing the typed port puts back the Port row's own value.
+        assert_eq!(d.port.value(), 443.0);
         // The Port row never goes below 1.
         d.port.set_value(0.0);
         assert_eq!(d.port.value(), 1.0);
@@ -325,6 +354,15 @@ pub mod widget_checks {
         assert_eq!(d.video.selected(), 2);
         assert!(d.swap.is_active());
 
+        // A stray typed port, then deleted: the saved port comes back.
+        d.address.set_text("pikvm.local:8");
+        assert_eq!(d.port.value(), 8.0);
+        d.address.set_text("pikvm.local:80");
+        assert_eq!(d.port.value(), 80.0);
+        d.address.set_text("pikvm.local");
+        assert_eq!(d.port.value(), 8443.0);
+        assert!(d.port.is_sensitive());
+
         d.submit();
         assert!(d.errors.is_visible());
         assert_eq!(d.errors.text(), "disk full");
@@ -334,5 +372,38 @@ pub mod widget_checks {
         assert!(d.name.has_css_class("error"));
         assert_eq!(d.errors.text(), NAME_EMPTY);
         assert!(!d.primary.is_sensitive());
+    }
+
+    /// The caller may drop the returned `Rc` once the dialog is presented; it stays alive until it closes.
+    pub fn profile_dialog_keeps_itself_alive_while_shown() {
+        let got: Rc<RefCell<Vec<ValidForm>>> = Rc::default();
+        let sink = got.clone();
+        let d = ProfileDialog::new(DialogMode::Add, vec![], move |f| {
+            sink.borrow_mut().push(f.clone());
+            Ok(())
+        });
+        let (dialog, name, address, primary) =
+            (d.dialog().clone(), d.name.clone(), d.address.clone(), d.primary.clone());
+        let closed = Rc::new(Cell::new(false));
+        let flag = closed.clone();
+        dialog.connect_closed(move |_| flag.set(true));
+        // Presented on a window that is never shown.
+        let parent = adw::Window::new();
+        d.present(&parent);
+        assert!(!parent.is_visible());
+        let weak = Rc::downgrade(&d);
+        drop(d);
+        assert!(weak.upgrade().is_some());
+
+        name.set_text("lab-pikvm");
+        address.set_text("pikvm.local");
+        assert!(primary.is_sensitive());
+        primary.emit_clicked();
+        assert_eq!(got.borrow().len(), 1);
+        assert_eq!(got.borrow()[0].host, "pikvm.local");
+        assert!(closed.get());
+        // Closing lets it go.
+        assert!(weak.upgrade().is_none());
+        parent.destroy();
     }
 }

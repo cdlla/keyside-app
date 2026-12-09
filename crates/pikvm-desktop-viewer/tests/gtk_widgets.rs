@@ -17,6 +17,7 @@ const CHECKS: &[(&str, fn())] = &[
         "profile_dialog_edit_prefills_and_shows_submit_error",
         profile_dialog::profile_dialog_edit_prefills_and_shows_submit_error,
     ),
+    ("profile_dialog_keeps_itself_alive_while_shown", profile_dialog::profile_dialog_keeps_itself_alive_while_shown),
     ("text_menu_layouts_fill", pikvm_desktop_viewer::ui::text::widget_checks::text_menu_layouts_fill),
 ];
 
