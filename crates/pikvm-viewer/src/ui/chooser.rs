@@ -87,6 +87,7 @@ pub mod widget_checks {
             bar_position: Default::default(),
             shortcuts: vec![],
             macros: vec![],
+            play_audio: false,
         }
     }
 

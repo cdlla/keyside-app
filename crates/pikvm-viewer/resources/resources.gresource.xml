@@ -14,6 +14,9 @@
     <file>icons/scalable/actions/pikvm-disconnect-symbolic.svg</file>
     <file>icons/scalable/actions/pikvm-trash-symbolic.svg</file>
     <file>icons/scalable/actions/pikvm-display-symbolic.svg</file>
+    <file>icons/scalable/actions/pikvm-speaker-symbolic.svg</file>
+    <file>icons/scalable/actions/pikvm-speaker-muted-symbolic.svg</file>
+    <file>icons/scalable/actions/pikvm-mic-symbolic.svg</file>
     <file>icons/scalable/apps/io.github.pikvm_viewer.PikvmViewer.svg</file>
   </gresource>
 </gresources>

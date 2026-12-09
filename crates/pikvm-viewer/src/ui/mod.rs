@@ -1,3 +1,4 @@
+pub mod audio_ui;
 pub mod bar;
 pub mod bar_reveal;
 pub mod chooser;

@@ -18,7 +18,7 @@ use kvmd_client::stream::{LocalSupport, StreamMode};
 use kvmd_client::timing::Timing;
 use tracing::{debug, error, info, warn};
 
-use crate::audio::PipelineFault;
+use crate::audio::{PipelineFault, audio_support};
 use crate::profiles::{Profile, ProfileStore};
 use crate::secrets::SecretStore;
 use crate::ui::device::DeviceSnapshot;
@@ -31,6 +31,7 @@ use crate::video::{SinkMode, VideoPipeline, local_support};
 use crate::webrtc::{WebRtcSignal, on_session_event};
 
 mod activity;
+mod audio;
 mod bar_use;
 mod device;
 mod macros;
@@ -38,6 +39,7 @@ mod upload;
 
 pub(crate) use activity::Activity;
 pub use activity::StopTarget;
+use audio::AudioCtl;
 pub use bar_use::BarUse;
 pub(crate) use bar_use::status_ends_playback;
 pub(crate) use device::report;
@@ -50,7 +52,10 @@ enum UiMsg {
     Session(u64, SessionEvent),
     /// Local WebRTC signalling (answer, candidates) for the session of the given generation.
     WebRtc(u64, WebRtcSignal),
+    /// A pipeline fault, sent from a GStreamer thread.
     PipelineError(PipelineFault),
+    /// The macOS microphone prompt's answer for the session of the given generation.
+    MicAnswer(u64, bool),
     /// The outcome of a `print_text` (Paste clipboard, Type text…).
     Printed(Result<(), kvmd_client::Error>),
     /// The outcome of the `Viewer::device_call` with the given id.
@@ -79,6 +84,10 @@ pub struct Viewer {
     status: RefCell<Option<SessionStatus>>,
     /// What this machine's GStreamer can play.
     local: LocalSupport,
+    /// Whether this machine's GStreamer can play the device's sound and send the microphone (Opus).
+    audio_ok: bool,
+    /// The speaker and microphone toggles' state.
+    audio: AudioCtl,
     pub(crate) store: ProfileStore,
     pub(crate) secrets: Arc<dyn SecretStore>,
     pub(crate) rt: tokio::runtime::Handle,
@@ -142,8 +151,10 @@ impl Viewer {
                 }
             };
         let local = local_support();
+        let audio_ok = audio_support();
         let stream = stream_override.unwrap_or(profile.stream);
-        let win = ViewerWindow::new(app, &profile.name, &paintable, local, stream);
+        let win = ViewerWindow::new(app, &profile.name, &paintable, local, stream, profile.play_audio, audio_ok);
+        let audio = AudioCtl::new(profile.play_audio && audio_ok);
         let (tx, rx) = async_channel::unbounded::<UiMsg>();
 
         let last_size = Cell::new((0, 0));
@@ -156,6 +167,7 @@ impl Viewer {
 
         if let Some(p) = &pipeline {
             let tx = tx.clone();
+            // Runs on GStreamer threads, possibly with a branch lock held: only hand the fault to the main loop.
             p.on_error(move |fault| {
                 let _ = tx.send_blocking(UiMsg::PipelineError(fault));
             });
@@ -169,6 +181,8 @@ impl Viewer {
             stream: RefCell::new(StreamUiState::new(stream)),
             status: RefCell::new(None),
             local,
+            audio_ok,
+            audio,
             store,
             secrets,
             rt,
@@ -312,6 +326,7 @@ impl Viewer {
         }
         viewer.win.window().add_action(&save_screenshot);
 
+        audio::install(&viewer);
         crate::ui::keys::install(&viewer);
         crate::ui::text::install(&viewer);
         crate::ui::power::install(&viewer);
@@ -327,6 +342,7 @@ impl Viewer {
             UiMsg::Session(generation, _) if generation != self.generation.get() => {}
             UiMsg::Session(_, SessionEvent::Status(status)) => {
                 info!("status {status:?}");
+                self.on_audio_event(&SessionEvent::Status(status.clone()));
                 if status_ends_playback(&status) {
                     self.stop_macro();
                 }
@@ -371,19 +387,25 @@ impl Viewer {
                 info!("starting {} ({leg:?})", kind.label());
                 self.stream.borrow_mut().on_starting(kind);
                 self.refresh_stream_ui();
+                self.on_audio_event(&SessionEvent::StreamStarting { kind, leg });
             }
             UiMsg::Session(_, SessionEvent::StreamActive(kind)) => {
                 self.stream.borrow_mut().on_active(kind);
                 self.refresh_stream_ui();
+                self.on_audio_event(&SessionEvent::StreamActive(kind));
             }
-            UiMsg::Session(_, SessionEvent::StreamFailed { kind, reason, offer_auto }) => {
-                self.stream.borrow_mut().on_failed(kind, &reason, offer_auto);
+            UiMsg::Session(_, ev @ SessionEvent::StreamFailed { .. }) => {
+                if let SessionEvent::StreamFailed { kind, reason, offer_auto } = &ev {
+                    self.stream.borrow_mut().on_failed(*kind, reason, *offer_auto);
+                }
                 self.refresh_stream_ui();
+                self.on_audio_event(&ev);
             }
             UiMsg::Session(
                 generation,
                 ev @ (SessionEvent::WebRtcOffer { .. } | SessionEvent::WebRtcCandidate { .. }),
             ) => {
+                self.on_audio_event(&ev);
                 if let Some(pipeline) = &self.pipeline {
                     let tx = self.tx.clone();
                     on_session_event(pipeline, &ev, move |signal| {
@@ -411,15 +433,8 @@ impl Viewer {
             }
             UiMsg::UploadProgress(id, sent, total) => self.upload_progressed(id, sent, total),
             UiMsg::UploadDone(id, name, result) => self.upload_done(id, &name, result),
-            UiMsg::PipelineError(PipelineFault::Video(text)) => {
-                error!("pipeline error: {text}");
-                if let Some(s) = self.session.borrow().as_ref() {
-                    s.request_keyframe();
-                }
-            }
-            UiMsg::PipelineError(fault @ (PipelineFault::AudioOut(_) | PipelineFault::Mic(_))) => {
-                warn!("audio fault: {fault:?}");
-            }
+            UiMsg::PipelineError(fault) => self.on_fault(fault),
+            UiMsg::MicAnswer(generation, granted) => self.mic_answered(generation, granted),
         }
     }
 
@@ -500,7 +515,7 @@ impl Viewer {
             timing: Timing::default(),
             stream: self.stream.borrow().mode,
             local: self.local,
-            audio: false,
+            audio: self.session_audio(),
         };
         let tx = self.tx.clone();
         let handle = spawn_session(
@@ -527,6 +542,7 @@ impl Viewer {
         // The old session's `DeviceOnline(false)` will be ignored: the device menus go insensitive now.
         self.device.borrow_mut().online = false;
         self.refresh_device();
+        self.reset_audio();
         if let Some(old) = self.session.borrow_mut().take() {
             self.rt.spawn(old.shutdown());
         }

@@ -21,10 +21,29 @@ pub const PIN: &str = "pikvm-pin-symbolic";
 pub const DISCONNECT: &str = "pikvm-disconnect-symbolic";
 pub const TRASH: &str = "pikvm-trash-symbolic";
 pub const DISPLAY: &str = "pikvm-display-symbolic";
+pub const SPEAKER: &str = "pikvm-speaker-symbolic";
+pub const SPEAKER_MUTED: &str = "pikvm-speaker-muted-symbolic";
+pub const MIC: &str = "pikvm-mic-symbolic";
 
 /// Every icon above, for the tests.
-pub const ALL: [&str; 13] =
-    [SYSTEM, KEYS, TEXT, POWER, DRIVE, GPIO, FULLSCREEN, RESTORE, STOP, PIN, DISCONNECT, TRASH, DISPLAY];
+pub const ALL: [&str; 16] = [
+    SYSTEM,
+    KEYS,
+    TEXT,
+    POWER,
+    DRIVE,
+    GPIO,
+    FULLSCREEN,
+    RESTORE,
+    STOP,
+    PIN,
+    DISCONNECT,
+    TRASH,
+    DISPLAY,
+    SPEAKER,
+    SPEAKER_MUTED,
+    MIC,
+];
 
 /// The app icon's name (the app ID), bundled under `icons/scalable/apps`.
 pub(crate) const APP_ICON: &str = "io.github.pikvm_viewer.PikvmViewer";
@@ -91,7 +110,7 @@ mod tests {
     #[test]
     fn all_lists_every_constant_once() {
         let distinct: std::collections::HashSet<_> = ALL.into_iter().collect();
-        assert_eq!(distinct.len(), 13);
+        assert_eq!(distinct.len(), ALL.len());
         for name in ALL {
             assert!(name.starts_with("pikvm-") && name.ends_with("-symbolic"), "{name}");
         }

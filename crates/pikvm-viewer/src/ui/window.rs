@@ -32,6 +32,9 @@ const CSS: &str = ".video-area { background: black; }\n\
 /// Hints for the Stream menu items this machine can't play (spec section 5.4).
 const NEEDS_WEBRTC: &str = "needs GStreamer WebRTC plugins (libnice)";
 const NEEDS_JPEG: &str = "needs GStreamer JPEG plugins";
+/// Hint for Play sound when this machine can't decode the device's sound (spec section 6).
+pub(crate) const NEEDS_OPUS: &str = "needs GStreamer Opus plugins";
+const PLAY_SOUND: &str = "Play sound (WebRTC)";
 
 const STREAM_MODES: [StreamMode; 4] = [StreamMode::Auto, StreamMode::Direct, StreamMode::WebRtc, StreamMode::Mjpeg];
 
@@ -43,6 +46,7 @@ pub struct ViewerWindow {
     stream_banner: adw::Banner,
     title: adw::WindowTitle,
     stream_action: gio::SimpleAction,
+    play_audio_action: gio::SimpleAction,
     bar_position_action: gio::SimpleAction,
     placement: Rc<BarPlacement>,
 }
@@ -307,8 +311,9 @@ fn apply_fullscreen(toolbar: &adw::ToolbarView, placement: &Rc<BarPlacement>, ac
     action.set_state(&on.to_variant());
 }
 
-/// The "Stream" menu section: radio items on `win.stream`; modes this machine can't play point at a disabled action.
-fn stream_section(local: LocalSupport) -> gio::Menu {
+/// The "Stream" menu section: radio items on `win.stream`, then Play sound on `win.play-audio`. What this machine
+/// can't play points at a disabled action with the reason as tooltip.
+fn stream_section(local: LocalSupport, audio: bool) -> gio::Menu {
     let section = gio::Menu::new();
     for mode in STREAM_MODES {
         let hint = match mode {
@@ -324,6 +329,14 @@ fn stream_section(local: LocalSupport) -> gio::Menu {
         }
         section.append_item(&item);
     }
+    let item = gio::MenuItem::new(Some(PLAY_SOUND), None);
+    if audio {
+        item.set_detailed_action("win.play-audio");
+    } else {
+        item.set_detailed_action("win.play-audio-unavailable");
+        item.set_attribute_value("tooltip", Some(&NEEDS_OPUS.to_variant()));
+    }
+    section.append_item(&item);
     section
 }
 
@@ -351,6 +364,8 @@ impl ViewerWindow {
         paintable: &gdk::Paintable,
         local: LocalSupport,
         mode: StreamMode,
+        play_audio: bool,
+        audio: bool,
     ) -> Rc<ViewerWindow> {
         let provider = gtk::CssProvider::new();
         provider.load_from_string(&format!("{CSS}\n{}\n{}\n{}", bar::CSS, crate::ui::power::CSS, crate::ui::gpio::CSS));
@@ -359,7 +374,7 @@ impl ViewerWindow {
         }
 
         let system_menu = gio::Menu::new();
-        system_menu.append_section(Some("Stream"), &stream_section(local));
+        system_menu.append_section(Some("Stream"), &stream_section(local, audio));
         let device_section = gio::Menu::new();
         device_section.append(Some("Device settings…"), Some("win.device-settings"));
         device_section.append(Some("Save screenshot…"), Some("win.save-screenshot"));
@@ -533,6 +548,11 @@ impl ViewerWindow {
         let unavailable = gio::SimpleAction::new("stream-unavailable", Some(glib::VariantTy::STRING));
         unavailable.set_enabled(false);
         window.add_action(&unavailable);
+        let play_audio_action = gio::SimpleAction::new_stateful("play-audio", None, &play_audio.to_variant());
+        window.add_action(&play_audio_action);
+        let play_audio_unavailable = gio::SimpleAction::new("play-audio-unavailable", None);
+        play_audio_unavailable.set_enabled(false);
+        window.add_action(&play_audio_unavailable);
 
         let bar_position_action = gio::SimpleAction::new_stateful(
             "bar-position",
@@ -549,6 +569,7 @@ impl ViewerWindow {
             stream_banner,
             title: window_title,
             stream_action,
+            play_audio_action,
             bar_position_action,
             placement,
         })
@@ -590,6 +611,20 @@ impl ViewerWindow {
     /// Selects `mode` in the Stream menu.
     pub fn set_stream_state(&self, mode: StreamMode) {
         self.stream_action.set_state(&mode.as_str().to_variant());
+    }
+
+    /// Calls `f` with the new value when Play sound is toggled in the menu. The check mark doesn't change until
+    /// `set_play_audio_state`.
+    pub fn on_play_audio_toggled(&self, f: impl Fn(bool) + 'static) {
+        self.play_audio_action.connect_activate(move |action, _| {
+            let on = action.state().and_then(|s| s.get::<bool>()).unwrap_or(false);
+            f(!on);
+        });
+    }
+
+    /// Checks or unchecks Play sound in the menu.
+    pub fn set_play_audio_state(&self, on: bool) {
+        self.play_audio_action.set_state(&on.to_variant());
     }
 
     /// The stream status: the subtitle under the window title (empty clears it) and the command bar's text and dot.

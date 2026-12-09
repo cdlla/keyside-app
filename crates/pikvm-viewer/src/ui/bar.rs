@@ -1,5 +1,5 @@
 //! The PiKVM-grey command bar: profile, stream status, the System/Keys/Text menus, the device menus
-//! (Power/Drive/GPIO), full screen and disconnect.
+//! (Power/Drive/GPIO), the speaker and microphone toggles, full screen and disconnect.
 //!
 //! The window decides where the bar sits (under the header, or floating over the video in full screen) and
 //! when it is revealed; this module only builds the widgets and reports what the user does with them.
@@ -11,6 +11,7 @@ use gtk::gio;
 use gtk::prelude::*;
 
 use crate::profiles::BarPosition;
+use crate::ui::audio_ui::{AudioButtons, ButtonLook};
 use crate::ui::device::{DeviceView, ItemState};
 use crate::ui::icons;
 use crate::ui::status::DotState;
@@ -56,6 +57,7 @@ pub const CSS: &str = "\
 .pikvm-bar.floating.top button.bar-end, .pikvm-bar.floating.left button.bar-end { border-radius: 0 0 8px 0; }
 .pikvm-bar.floating.bottom button.bar-end { border-radius: 0 8px 0 0; }
 .pikvm-bar.floating.right button.bar-end { border-radius: 0 0 0 8px; }
+.pikvm-bar button.bar-item.mic-live { background-color: @pikvm_dot_failed; color: #ffffff; }
 .pikvm-bar .dot { min-width: 8px; min-height: 8px; border-radius: 4px; margin-left: 4px; }
 .pikvm-bar.left .dot, .pikvm-bar.right .dot { margin: 10px 0; }
 .pikvm-bar .dot.live { background-color: @pikvm_dot_live; }
@@ -101,6 +103,10 @@ pub struct CommandBar {
     activity_label: gtk::Label,
     activity_spinner: gtk::Spinner,
     stop_button: gtk::Button,
+    /// Mute toggle for the WebRTC sound; `set_audio_buttons` alone decides how it shows.
+    speaker: gtk::ToggleButton,
+    /// Sends the microphone; `set_audio_buttons` alone decides how it shows.
+    mic: gtk::ToggleButton,
     fullscreen: gtk::Button,
     profile_name: String,
     position: Cell<BarPosition>,
@@ -111,6 +117,10 @@ pub struct CommandBar {
     /// Set while `set_pinned` changes the toggle, so the change isn't reported as the user's.
     pin_updating: Rc<Cell<bool>>,
     pin_toggled: BoolCallbacks,
+    /// Set while `set_audio_buttons` changes the toggles, so the change isn't reported as the user's.
+    audio_updating: Rc<Cell<bool>>,
+    mute_toggled: BoolCallbacks,
+    mic_toggled: BoolCallbacks,
     menu_open: BoolCallbacks,
     pointer_on_bar: BoolCallbacks,
 }
@@ -241,7 +251,14 @@ impl CommandBar {
                 window.close();
             }
         });
+        // Hidden until a live WebRTC leg; `set_audio_buttons` alone decides how they show.
+        let speaker = gtk::ToggleButton::builder().css_classes(["bar-item"]).visible(false).build();
+        set_icon(&speaker, icons::SPEAKER);
+        let mic = gtk::ToggleButton::builder().css_classes(["bar-item"]).visible(false).build();
+        set_icon(&mic, icons::MIC);
         let end = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        end.append(&speaker);
+        end.append(&mic);
         end.append(&separators[1]);
         end.append(&fullscreen);
         end.append(&disconnect);
@@ -272,6 +289,8 @@ impl CommandBar {
             activity_label,
             activity_spinner,
             stop_button,
+            speaker,
+            mic,
             fullscreen,
             profile_name: profile_name.to_owned(),
             position: Cell::new(BarPosition::Top),
@@ -281,6 +300,9 @@ impl CommandBar {
             stoppable: Cell::new(false),
             pin_updating: Rc::new(Cell::new(false)),
             pin_toggled: Rc::default(),
+            audio_updating: Rc::new(Cell::new(false)),
+            mute_toggled: Rc::default(),
+            mic_toggled: Rc::default(),
             menu_open: Rc::default(),
             pointer_on_bar: Rc::default(),
         });
@@ -288,6 +310,15 @@ impl CommandBar {
         {
             let (updating, callbacks) = (this.pin_updating.clone(), this.pin_toggled.clone());
             this.pin.connect_toggled(move |b| {
+                if !updating.get() {
+                    emit(&callbacks, b.is_active());
+                }
+            });
+        }
+
+        for (button, callbacks) in [(&this.speaker, &this.mute_toggled), (&this.mic, &this.mic_toggled)] {
+            let (updating, callbacks) = (this.audio_updating.clone(), callbacks.clone());
+            button.connect_toggled(move |b| {
                 if !updating.get() {
                     emit(&callbacks, b.is_active());
                 }
@@ -488,6 +519,40 @@ impl CommandBar {
         self.pin_toggled.borrow_mut().push(Box::new(f));
     }
 
+    /// Shows, greys out or hides the speaker and microphone toggles, and sets them without reporting it through
+    /// `on_mute_toggled` / `on_mic_toggled`. The only place that sets how they show.
+    pub fn set_audio_buttons(&self, b: &AudioButtons) {
+        self.audio_updating.set(true);
+        for (button, look, icon) in [(&self.speaker, &b.speaker, icons::SPEAKER), (&self.mic, &b.mic, icons::MIC)] {
+            let (visible, sensitive, active, icon, tooltip) = match look {
+                ButtonLook::Hidden => (false, false, false, icon, None),
+                ButtonLook::Disabled { tooltip } => (true, false, false, icon, Some(*tooltip)),
+                ButtonLook::Toggle { active, icon, tooltip } => (true, true, *active, *icon, Some(*tooltip)),
+            };
+            button.set_visible(visible);
+            button.set_sensitive(sensitive);
+            button.set_active(active);
+            set_icon(button, icon);
+            button.set_tooltip_text(tooltip);
+        }
+        self.audio_updating.set(false);
+        if matches!(b.mic, ButtonLook::Toggle { active: true, .. }) {
+            self.mic.add_css_class("mic-live");
+        } else {
+            self.mic.remove_css_class("mic-live");
+        }
+    }
+
+    /// Calls `f` when the user toggles the speaker (true: mute).
+    pub fn on_mute_toggled(&self, f: impl Fn(bool) + 'static) {
+        self.mute_toggled.borrow_mut().push(Box::new(f));
+    }
+
+    /// Calls `f` when the user toggles the microphone (true: send it).
+    pub fn on_mic_toggled(&self, f: impl Fn(bool) + 'static) {
+        self.mic_toggled.borrow_mut().push(Box::new(f));
+    }
+
     /// Shows `text` (e.g. "Typing…") with an optional Stop button, or hides both for `None`. A vertical bar shows
     /// a spinner with `text` as its tooltip instead of the words.
     pub fn set_activity(&self, text: Option<&str>, stoppable: bool) {
@@ -577,6 +642,55 @@ pub mod widget_checks {
         assert!(bar.pin.is_visible());
         bar.set_pin_visible(false);
         assert!(!bar.pin.is_visible());
+    }
+
+    pub fn bar_audio_buttons_follow_state() {
+        use kvmd_client::janus::{AvFeatures, AvRequest};
+
+        use crate::ui::audio_ui::{AudioUi, audio_buttons};
+
+        let bar = CommandBar::new("work", &gio::Menu::new());
+        let fired = Rc::new(Cell::new(0));
+        let count = |fired: &Rc<Cell<u32>>| {
+            let fired = fired.clone();
+            move |_| fired.set(fired.get() + 1)
+        };
+        bar.on_mute_toggled(count(&fired));
+        bar.on_mic_toggled(count(&fired));
+        assert!(!bar.speaker.is_visible() && !bar.mic.is_visible(), "both start hidden");
+
+        bar.set_audio_buttons(&audio_buttons(&AudioUi::default()));
+        assert!(!bar.speaker.is_visible() && !bar.mic.is_visible());
+
+        let live = AudioUi {
+            play_audio: true,
+            webrtc_live: true,
+            features: Some(AvFeatures { audio: true, mic: true }),
+            sent: AvRequest { audio: true, mic: false },
+            ..AudioUi::default()
+        };
+        bar.set_audio_buttons(&audio_buttons(&live));
+        assert!(bar.speaker.is_visible() && bar.speaker.is_sensitive() && !bar.speaker.is_active());
+        assert_eq!(bar.speaker.tooltip_text().as_deref(), Some("Mute sound"));
+        assert!(bar.mic.is_visible() && bar.mic.is_sensitive() && !bar.mic.is_active());
+        assert!(!bar.mic.has_css_class("mic-live"));
+
+        let sending = AudioUi { sent: AvRequest { audio: true, mic: true }, ..live };
+        bar.set_audio_buttons(&audio_buttons(&sending));
+        assert!(bar.mic.is_active() && bar.mic.has_css_class("mic-live"));
+
+        bar.set_audio_buttons(&audio_buttons(&AudioUi { mic_busy: true, ..sending }));
+        assert!(bar.mic.is_visible() && !bar.mic.is_sensitive() && !bar.mic.is_active());
+        assert!(!bar.mic.has_css_class("mic-live"));
+
+        bar.set_audio_buttons(&audio_buttons(&AudioUi::default()));
+        assert!(!bar.speaker.is_visible() && !bar.mic.is_visible());
+        assert_eq!(fired.get(), 0, "setting the state never reports a toggle");
+
+        // A user's toggle is reported.
+        bar.set_audio_buttons(&audio_buttons(&live));
+        bar.speaker.set_active(true);
+        assert_eq!(fired.get(), 1);
     }
 
     pub fn bar_tracks_all_menu_buttons() {

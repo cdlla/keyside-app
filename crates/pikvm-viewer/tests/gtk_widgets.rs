@@ -6,6 +6,7 @@ use pikvm_viewer::ui::chooser::widget_checks as chooser;
 
 const CHECKS: &[(&str, fn())] = &[
     ("bar_builds_and_shows_activity", widget_checks::bar_builds_and_shows_activity),
+    ("bar_audio_buttons_follow_state", widget_checks::bar_audio_buttons_follow_state),
     ("bar_tracks_all_menu_buttons", widget_checks::bar_tracks_all_menu_buttons),
     ("bundled_icons_resolve", pikvm_viewer::ui::icons::check_bundled_icons_resolve),
     ("chooser_lists_profiles_and_opens_one", chooser::chooser_lists_profiles_and_opens_one),

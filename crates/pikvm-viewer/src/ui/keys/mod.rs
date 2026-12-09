@@ -154,6 +154,7 @@ pub(super) mod test_support {
             bar_position: BarPosition::Top,
             shortcuts: vec![],
             macros: vec![],
+            play_audio: false,
         }
     }
 

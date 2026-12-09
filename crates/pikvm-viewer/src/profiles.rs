@@ -85,6 +85,9 @@ pub struct Profile {
     /// Which side of the window the command bar sits on.
     #[serde(default, deserialize_with = "lenient_bar_position")]
     pub bar_position: BarPosition,
+    /// Play the device's sound over WebRTC (System → Play sound). Off unless the user turns it on.
+    #[serde(default)]
+    pub play_audio: bool,
     /// User-saved key combinations.
     #[serde(default, rename = "shortcut")]
     pub shortcuts: Vec<SavedShortcut>,
@@ -206,6 +209,7 @@ mod tests {
             bar_position: BarPosition::Top,
             shortcuts: vec![],
             macros: vec![],
+            play_audio: false,
         }
     }
 
@@ -286,6 +290,20 @@ mod tests {
         let text = std::fs::read_to_string(path).unwrap();
         assert!(text.contains("[[profile.shortcut]]"), "{text}");
         assert!(text.contains("[[profile.macro]]"), "{text}");
+    }
+
+    #[test]
+    fn play_audio_defaults_off_and_round_trips() {
+        let f: ProfilesFile = toml::from_str("[[profile]]\nname = \"a\"\nhost = \"h\"\nuser = \"u\"\n").unwrap();
+        assert!(!f.profiles[0].play_audio);
+        let d = tempfile::tempdir().unwrap();
+        let s = ProfileStore::new(d.path().join("p.toml"));
+        let mut q = p("work");
+        q.play_audio = true;
+        // A saved shortcut is a TOML table after the plain keys: the flag must still save and load with it.
+        q.shortcuts = vec![SavedShortcut { name: "Copy".into(), keys: vec!["ControlLeft".into(), "KeyC".into()] }];
+        s.upsert(&q).unwrap();
+        assert_eq!(s.get("work").unwrap(), Some(q));
     }
 
     #[test]

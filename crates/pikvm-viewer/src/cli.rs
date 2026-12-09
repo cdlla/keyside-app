@@ -116,6 +116,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, St
             bar_position: Default::default(),
             shortcuts: vec![],
             macros: vec![],
+            play_audio: false,
         };
         return Ok(Command::Add { profile, password_stdin: cli.password_stdin });
     }
@@ -181,6 +182,7 @@ mod tests {
                     bar_position: Default::default(),
                     shortcuts: vec![],
                     macros: vec![],
+                    play_audio: false,
                 },
                 password_stdin: true
             })
@@ -253,6 +255,7 @@ mod tests {
             bar_position: Default::default(),
             shortcuts: vec![],
             macros: vec![],
+            play_audio: false,
         }
     }
 
@@ -311,6 +314,7 @@ mod tests {
             bar_position: Default::default(),
             shortcuts: vec![],
             macros: vec![],
+            play_audio: false,
         }];
         assert_eq!(unknown_profile_message("x", &known), "No profile named 'x'. Known profiles: a");
         assert_eq!(unknown_profile_message("x", &[]), "No profile named 'x'. Known profiles: (none)");
