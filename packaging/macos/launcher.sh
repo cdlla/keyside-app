@@ -4,7 +4,7 @@
 set -euo pipefail
 
 RES="$(cd "$(dirname "$0")/../Resources" && pwd)"
-CACHE="$HOME/Library/Caches/io.github.pikvm-viewer.PikvmViewer"
+CACHE="$HOME/Library/Caches/io.github.cdlla.pikvm-viewer"
 mkdir -p "$CACHE"
 
 export GST_PLUGIN_SYSTEM_PATH_1_0="$RES/lib/gstreamer-1.0"

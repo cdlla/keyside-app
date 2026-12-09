@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleIdentifier</key>
-	<string>io.github.pikvm-viewer.PikvmViewer</string>
+	<string>io.github.cdlla.pikvm-viewer</string>
 	<key>CFBundleName</key>
 	<string>PiKVM Viewer</string>
 	<key>CFBundleDisplayName</key>

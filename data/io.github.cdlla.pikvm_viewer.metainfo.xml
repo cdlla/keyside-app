@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>io.github.pikvm_viewer.PikvmViewer</id>
+  <id>io.github.cdlla.pikvm_viewer</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT OR Apache-2.0</project_license>
   <name>PiKVM Viewer</name>
@@ -22,13 +22,13 @@
       <li>Pinned certificates, with passwords kept in the system keyring</li>
     </ul>
   </description>
-  <launchable type="desktop-id">io.github.pikvm_viewer.PikvmViewer.desktop</launchable>
-  <developer id="OWNER-TODO">
+  <launchable type="desktop-id">io.github.cdlla.pikvm_viewer.desktop</launchable>
+  <developer id="io.github.cdlla">
     <name>pikvm-viewer contributors</name>
   </developer>
-  <url type="homepage">https://github.com/OWNER-TODO/pikvm-viewer</url>
-  <url type="vcs-browser">https://github.com/OWNER-TODO/pikvm-viewer</url>
-  <url type="bugtracker">https://github.com/OWNER-TODO/pikvm-viewer/issues</url>
+  <url type="homepage">https://github.com/cdlla/pikvm-viewer</url>
+  <url type="vcs-browser">https://github.com/cdlla/pikvm-viewer</url>
+  <url type="bugtracker">https://github.com/cdlla/pikvm-viewer/issues</url>
   <content_rating type="oars-1.1"/>
   <requires>
     <display_length compare="ge">360</display_length>
@@ -46,15 +46,15 @@
   <screenshots>
     <screenshot type="default">
       <caption>The viewer with the command bar</caption>
-      <image>https://raw.githubusercontent.com/OWNER-TODO/pikvm-viewer/main/docs/screenshots/viewer.png</image>
+      <image>https://raw.githubusercontent.com/cdlla/pikvm-viewer/main/docs/screenshots/viewer.png</image>
     </screenshot>
     <screenshot>
       <caption>The command bar</caption>
-      <image>https://raw.githubusercontent.com/OWNER-TODO/pikvm-viewer/main/docs/screenshots/command-bar.png</image>
+      <image>https://raw.githubusercontent.com/cdlla/pikvm-viewer/main/docs/screenshots/command-bar.png</image>
     </screenshot>
     <screenshot>
       <caption>Device controls</caption>
-      <image>https://raw.githubusercontent.com/OWNER-TODO/pikvm-viewer/main/docs/screenshots/device-controls.png</image>
+      <image>https://raw.githubusercontent.com/cdlla/pikvm-viewer/main/docs/screenshots/device-controls.png</image>
     </screenshot>
   </screenshots>
   -->

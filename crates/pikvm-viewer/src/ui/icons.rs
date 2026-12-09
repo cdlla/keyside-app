@@ -6,7 +6,7 @@ use gtk::gdk;
 use gtk::gio;
 
 /// GtkApplication's default resource base path for the app ID.
-pub const RESOURCE_PREFIX: &str = "/io/github/pikvm_viewer/PikvmViewer";
+pub const RESOURCE_PREFIX: &str = "/io/github/cdlla/pikvm_viewer";
 
 pub const SYSTEM: &str = "pikvm-system-symbolic";
 pub const KEYS: &str = "pikvm-keys-symbolic";
@@ -46,7 +46,7 @@ pub const ALL: [&str; 16] = [
 ];
 
 /// The app icon's name (the app ID), bundled under `icons/scalable/apps`.
-pub(crate) const APP_ICON: &str = "io.github.pikvm_viewer.PikvmViewer";
+pub(crate) const APP_ICON: &str = "io.github.cdlla.pikvm_viewer";
 
 /// Registers the compiled GResource. Idempotent; call before building the application.
 pub fn register() {

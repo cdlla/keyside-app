@@ -40,7 +40,7 @@ What the script does, in order:
 7. Copies the GDK-Pixbuf loaders with a `loaders.cache` that uses bundle-relative paths, and
    GLib's `gschemas.compiled`.
 8. Builds `PiKVM Viewer.icns` from the app SVG (`rsvg-convert`, `iconutil`).
-9. Writes `Info.plist` (bundle ID `io.github.pikvm-viewer.PikvmViewer`, version from `Cargo.toml`,
+9. Writes `Info.plist` (bundle ID `io.github.cdlla.pikvm-viewer`, version from `Cargo.toml`,
    macOS 13.0 or later).
 10. Writes `Resources/licenses/THIRD-PARTY.md` (formula, version, licence and homepage of each
     bundled library) and copies each formula's licence files. Runs
@@ -52,7 +52,7 @@ What the script does, in order:
     not run modified binaries without a signature. An ad-hoc signature carries no identity.
 
 At start, the launcher points GStreamer (plugins, scanner and a registry in
-`~/Library/Caches/io.github.pikvm-viewer.PikvmViewer/`), GDK-Pixbuf, GIO modules and
+`~/Library/Caches/io.github.cdlla.pikvm-viewer/`), GDK-Pixbuf, GIO modules and
 `XDG_DATA_DIRS` at the bundle. Then it runs the real binary.
 
 ## Licence policy

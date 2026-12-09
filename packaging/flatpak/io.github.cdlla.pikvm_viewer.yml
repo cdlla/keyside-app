@@ -1,4 +1,4 @@
-id: io.github.pikvm_viewer.PikvmViewer
+id: io.github.cdlla.pikvm_viewer
 runtime: org.gnome.Platform
 runtime-version: '49'
 sdk: org.gnome.Sdk
@@ -38,12 +38,12 @@ modules:
       - cargo --offline fetch --manifest-path Cargo.toml --verbose
       - cargo --offline build --release -p pikvm-viewer
       - install -Dm755 target/release/pikvm-viewer /app/bin/pikvm-viewer
-      - install -Dm644 data/io.github.pikvm_viewer.PikvmViewer.desktop /app/share/applications/io.github.pikvm_viewer.PikvmViewer.desktop
-      - install -Dm644 data/io.github.pikvm_viewer.PikvmViewer.metainfo.xml /app/share/metainfo/io.github.pikvm_viewer.PikvmViewer.metainfo.xml
-      - install -Dm644 crates/pikvm-viewer/resources/icons/scalable/apps/io.github.pikvm_viewer.PikvmViewer.svg /app/share/icons/hicolor/scalable/apps/io.github.pikvm_viewer.PikvmViewer.svg
-      - install -Dm644 -t /app/share/licenses/io.github.pikvm_viewer.PikvmViewer LICENSE-MIT LICENSE-APACHE
+      - install -Dm644 data/io.github.cdlla.pikvm_viewer.desktop /app/share/applications/io.github.cdlla.pikvm_viewer.desktop
+      - install -Dm644 data/io.github.cdlla.pikvm_viewer.metainfo.xml /app/share/metainfo/io.github.cdlla.pikvm_viewer.metainfo.xml
+      - install -Dm644 crates/pikvm-viewer/resources/icons/scalable/apps/io.github.cdlla.pikvm_viewer.svg /app/share/icons/hicolor/scalable/apps/io.github.cdlla.pikvm_viewer.svg
+      - install -Dm644 -t /app/share/licenses/io.github.cdlla.pikvm_viewer LICENSE-MIT LICENSE-APACHE
       # Licence texts of the Rust crates linked into the binary (MPL-2.0 gst-plugin-gtk4 included).
-      - ./packaging/third-party-crates.sh /app/share/licenses/io.github.pikvm_viewer.PikvmViewer/rust-crates
+      - ./packaging/third-party-crates.sh /app/share/licenses/io.github.cdlla.pikvm_viewer/rust-crates
     sources:
       - type: dir
         skip: [target, .git, .flatpak-builder, clips, packaging/flatpak/build-dir]

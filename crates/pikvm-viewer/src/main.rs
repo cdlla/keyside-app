@@ -18,7 +18,7 @@ use pikvm_viewer::ui::icons;
 use pikvm_viewer::ui::viewer::Viewer;
 use pikvm_viewer::video;
 
-const APP_ID: &str = "io.github.pikvm_viewer.PikvmViewer";
+const APP_ID: &str = "io.github.cdlla.pikvm_viewer";
 
 /// What the app's `activate` shows.
 enum Start {
