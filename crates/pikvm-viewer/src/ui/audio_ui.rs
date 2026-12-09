@@ -108,6 +108,11 @@ pub struct AudioState {
     /// this leg; the viewer also turns the session's mic flag off (`on_event` returns true), so no later restart
     /// asks the device for it again.
     mic_unusable: bool,
+    /// A Play sound click retried sound after a fault, and no click retried since. A sound fault while this is
+    /// set means retrying doesn't help: the next click turns sound off instead.
+    click_retried: bool,
+    /// A sound fault came after the last click retry.
+    faulted_after_retry: bool,
 }
 
 impl AudioState {
@@ -183,9 +188,17 @@ impl AudioState {
     /// Play sound was clicked in the menu, asking for `on` (the item was checked when `on` is false). True when the
     /// click is a retry instead: the item is checked because the profile still wants sound (`wanted`), but a sound
     /// fault turned it off for this session. Then sound comes back as on Reconnect (`rearm_sound`) and the
-    /// profile is left alone; a click that unchecked the item would save `play_audio = false` and do nothing.
-    pub fn play_audio_click_retries(&self, on: bool, wanted: bool) -> bool {
-        !on && wanted && !self.ui.play_audio
+    /// profile is left alone. Only once per fault streak: when sound failed again after a retry click, the click
+    /// unchecks the item and saves `play_audio = false`, so a machine that can't play sound can turn it off.
+    pub fn play_audio_click_retries(&mut self, on: bool, wanted: bool) -> bool {
+        if !on && wanted && !self.ui.play_audio && !(self.click_retried && self.faulted_after_retry) {
+            self.click_retried = true;
+            self.faulted_after_retry = false;
+            return true;
+        }
+        self.click_retried = false;
+        self.faulted_after_retry = false;
+        false
     }
 
     /// Play sound was turned on or off in the menu.
@@ -231,6 +244,7 @@ impl AudioState {
             PipelineFault::Video(t) => FaultAction::Video(t.clone()),
             PipelineFault::AudioOut(t) if self.ui.play_audio => {
                 self.ui.play_audio = false;
+                self.faulted_after_retry = self.click_retried;
                 FaultAction::SoundOff(t.clone())
             }
             PipelineFault::Mic(t) if self.mic_on => {
@@ -530,6 +544,25 @@ mod tests {
         assert!(!s.play_audio_click_retries(false, false), "sound can't play here: unchecks as usual");
         assert!(s.rearm_sound(true));
         assert!(!s.play_audio_click_retries(false, true), "back on: the next click turns it off");
+    }
+
+    #[test]
+    fn play_sound_unchecks_when_a_retry_failed_again() {
+        let mut s = live_state(1, false);
+        let f = PipelineFault::AudioOut("no device".into());
+        assert_eq!(s.fault(&f), FaultAction::SoundOff("no device".into()));
+        assert!(s.play_audio_click_retries(false, true), "first click after the fault retries");
+        assert!(s.rearm_sound(true));
+        assert_eq!(s.fault(&f), FaultAction::SoundOff("no device".into()));
+        // Retrying didn't help: this click unchecks and saves off, as before the retry existed.
+        assert!(!s.play_audio_click_retries(false, true));
+        s.set_play_audio(false);
+        assert!(!s.ui.play_audio);
+        // Turned on again later and failing once more: one retry again.
+        s.set_play_audio(true);
+        assert!(!s.play_audio_click_retries(true, true));
+        assert_eq!(s.fault(&f), FaultAction::SoundOff("no device".into()));
+        assert!(s.play_audio_click_retries(false, true));
     }
 
     #[test]

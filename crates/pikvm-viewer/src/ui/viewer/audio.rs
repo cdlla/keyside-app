@@ -102,7 +102,8 @@ impl Viewer {
     /// System → Play sound (WebRTC): saved in the profile, applied to the running session. While a sound fault
     /// has sound off for this session the item stays checked, and clicking it retries instead.
     pub(super) fn toggle_play_audio(&self, on: bool) {
-        if self.audio.get().play_audio_click_retries(on, self.session_audio()) {
+        let wanted = self.session_audio();
+        if self.audio.update(|s| s.play_audio_click_retries(on, wanted)) {
             self.win.set_play_audio_state(true);
             self.rearm_sound();
             return;

@@ -737,6 +737,20 @@ async fn sink_is_told_a_leg_ended_before_a_retry_wait() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn two_sessions_never_share_a_leg_id() {
+    let (_f, ep, pin) = common::start(Default::default()).await;
+    let (h1, rec1, _sink1) = spawn(with_mode(&ep, &pin, StreamMode::Direct));
+    rec1.wait_for(starting(StreamKind::Direct), secs(5)).await;
+    h1.shutdown().await;
+    // The next session (a reconnect from the viewer, a new window) numbers its legs on from the last one.
+    let (h2, rec2, _sink2) = spawn(with_mode(&ep, &pin, StreamMode::Direct));
+    rec2.wait_for(starting(StreamKind::Direct), secs(5)).await;
+    let (first, second) = (legs(&rec1, StreamKind::Direct), legs(&rec2, StreamKind::Direct));
+    assert!(first.iter().all(|l| !second.contains(l)), "{first:?} vs {second:?}");
+    h2.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn sink_is_told_the_last_leg_ended_on_shutdown() {
     let (_f, ep, pin) = common::start(Default::default()).await;
     let (h, _rec, log, leg) = logged_webrtc(&ep, &pin).await;

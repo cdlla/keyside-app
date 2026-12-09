@@ -274,8 +274,6 @@ pub(super) struct Video {
     retry: Option<(Instant, StreamKind)>,
     /// Consecutive failed attempts, for the back-off.
     failures: u32,
-    /// The id of the last leg started.
-    last_id: u64,
     /// Send the microphone on the WebRTC leg. Only `set_mic` sets it; every leg start except `restart` clears it.
     mic: bool,
     sink: SharedSink,
@@ -292,7 +290,6 @@ impl Video {
             leg: None,
             retry: None,
             failures: 0,
-            last_id: 0,
             mic: false,
             sink,
             emit,
@@ -390,8 +387,7 @@ impl Video {
 
     /// Starts a leg that keeps the current mic flag.
     fn start_with_mic(&mut self, kind: StreamKind, env: &LegEnv) {
-        self.last_id += 1;
-        let id = LegId(self.last_id);
+        let id = LegId::next();
         self.sink.begin_leg(kind, id);
         (self.emit)(SessionEvent::StreamStarting { kind, leg: id });
         self.leg = Some(Leg::spawn(id, kind, env, self.mic, &self.sink, &self.emit, &self.offer_wake));

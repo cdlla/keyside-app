@@ -130,11 +130,19 @@ pub enum SessionEvent {
 }
 
 /// Identifies one started leg. Commands and frame reports carrying a leg that is no longer current are ignored.
+/// Unique in the process, not only in a session: a late `end_leg` of a closing session can't touch the next
+/// session's leg.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LegId(u64);
 
 impl LegId {
-    /// A leg id with a chosen number, for tests of sinks and reporters (the session numbers legs from 1).
+    /// A fresh id, never handed out before in this process (from 1; 0 means none in `FrameReporter`).
+    fn next() -> Self {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self(LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)
+    }
+
+    /// A leg id with a chosen number, for tests of sinks and reporters (sessions number legs from 1).
     #[doc(hidden)]
     pub fn for_test(n: u64) -> Self {
         Self(n)
