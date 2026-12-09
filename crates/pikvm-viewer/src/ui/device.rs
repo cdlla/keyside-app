@@ -64,6 +64,35 @@ pub fn gpio_has_rows(g: &GpioState) -> bool {
     g.model.table.iter().any(|row| row.as_ref().is_some_and(|items| !items.is_empty()))
 }
 
+/// Which Power menu actions can run now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AtxActions {
+    pub on: bool,
+    pub off: bool,
+    pub force_off: bool,
+    pub reset: bool,
+}
+
+/// Spec section 5.4: none while offline, while ATX is busy or while a call from this app is in flight (no double
+/// fire); otherwise "Power on" only with the power LED off, "Power off…" only with it on, the others always.
+pub fn atx_actions(a: &AtxState, online: bool, in_flight: bool) -> AtxActions {
+    if !online || a.busy || in_flight {
+        return AtxActions::default();
+    }
+    AtxActions { on: !a.power_led, off: a.power_led, force_off: true, reset: true }
+}
+
+/// The CSS classes of the power LED (yellow while ATX is busy, else green on, grey off) and the HDD LED (red on,
+/// grey off).
+pub fn led_classes(a: &AtxState) -> (&'static str, &'static str) {
+    let power = match (a.busy, a.power_led) {
+        (true, _) => "led-yellow",
+        (false, true) => "led-green",
+        (false, false) => "led-grey",
+    };
+    (power, if a.hdd_led { "led-red" } else { "led-grey" })
+}
+
 /// The bar's notice for a failed device action: "Couldn't <what>: <error>".
 pub fn device_error(what: &str, e: &kvmd_client::Error) -> String {
     format!("Couldn't {what}: {e}")
@@ -157,6 +186,38 @@ mod tests {
 
         let only_hid = DeviceSnapshot { online: true, hid: Some(HidState::default()), ..DeviceSnapshot::default() };
         assert!(device_view(&only_hid).settings, "an hid event alone enables the settings");
+    }
+
+    fn atx_state(power_led: bool, busy: bool) -> AtxState {
+        AtxState { enabled: true, busy, power_led, hdd_led: false }
+    }
+
+    #[test]
+    fn atx_actions_follow_led() {
+        let off = atx_actions(&atx_state(false, false), true, false);
+        assert_eq!(off, AtxActions { on: true, off: false, force_off: true, reset: true });
+        let on = atx_actions(&atx_state(true, false), true, false);
+        assert_eq!(on, AtxActions { on: false, off: true, force_off: true, reset: true });
+    }
+
+    #[test]
+    fn atx_actions_disabled_while_in_flight() {
+        let none = AtxActions::default();
+        for led in [false, true] {
+            assert_eq!(atx_actions(&atx_state(led, true), true, false), none, "busy");
+            assert_eq!(atx_actions(&atx_state(led, false), true, true), none, "in flight");
+            assert_eq!(atx_actions(&atx_state(led, false), false, false), none, "offline");
+        }
+    }
+
+    #[test]
+    fn led_classes_colours() {
+        assert_eq!(led_classes(&atx_state(false, true)).0, "led-yellow");
+        assert_eq!(led_classes(&atx_state(true, true)).0, "led-yellow");
+        assert_eq!(led_classes(&atx_state(true, false)), ("led-green", "led-grey"));
+        assert_eq!(led_classes(&atx_state(false, false)), ("led-grey", "led-grey"));
+        let hdd = AtxState { hdd_led: true, ..atx_state(false, false) };
+        assert_eq!(led_classes(&hdd), ("led-grey", "led-red"));
     }
 
     #[test]

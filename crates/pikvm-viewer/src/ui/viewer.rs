@@ -44,6 +44,9 @@ enum UiMsg {
 /// What runs on the GTK thread once a device call has answered.
 type DeviceThen = Box<dyn FnOnce(&Rc<Viewer>, Result<(), kvmd_client::Error>)>;
 
+/// What runs whenever the device state is shown afresh (`Viewer::on_device_changed`).
+type DeviceListener = Box<dyn Fn(&Viewer)>;
+
 /// The bar's activity while text sent to kvmd's typer hasn't been accepted yet (the remote may go on typing after).
 const TYPING: &str = "Typing…";
 /// How long a notice (`Viewer::show_notice`) stays in the bar's activity slot.
@@ -188,6 +191,8 @@ pub struct Viewer {
     device_calls: RefCell<HashMap<u64, DeviceThen>>,
     /// The id of the latest device call.
     last_device_call: Cell<u64>,
+    /// Run by `refresh_device`, after the bar's menus.
+    device_listeners: RefCell<Vec<DeviceListener>>,
     /// System → Device settings…, enabled while there are settings to show.
     device_settings: gio::SimpleAction,
     /// Held keys and buttons; shared with the input controllers.
@@ -261,6 +266,7 @@ impl Viewer {
             device: RefCell::default(),
             device_calls: RefCell::default(),
             last_device_call: Cell::new(0),
+            device_listeners: RefCell::default(),
             device_settings: gio::SimpleAction::new("device-settings", None),
             tracker: Rc::new(RefCell::new(PressedTracker::new())),
             bar_use: Cell::new(BarUse::default()),
@@ -355,6 +361,7 @@ impl Viewer {
 
         crate::ui::keys::install(&viewer);
         crate::ui::text::install(&viewer);
+        crate::ui::power::install(&viewer);
         crate::ui::input::attach(&viewer, &viewer.win);
         viewer.win.window().present();
         viewer
@@ -751,7 +758,6 @@ impl Viewer {
     }
 
     /// What the PiKVM offers, as last reported. Don't hold the borrow across a call back into the viewer.
-    #[expect(dead_code, reason = "the device menus and dialogs (Tasks 7 to 12) use it")]
     pub(crate) fn device(&self) -> Ref<'_, DeviceSnapshot> {
         self.device.borrow()
     }
@@ -761,11 +767,19 @@ impl Viewer {
         let view = device_view(&self.device.borrow());
         self.device_settings.set_enabled(view.settings);
         self.win.bar().set_device_items(&view);
+        for f in self.device_listeners.borrow().iter() {
+            f(self);
+        }
+    }
+
+    /// Calls `f` whenever the device state may have changed (any device event, the connection going up or down, a
+    /// new session). `f` must not register another listener.
+    pub(crate) fn on_device_changed(&self, f: impl Fn(&Viewer) + 'static) {
+        self.device_listeners.borrow_mut().push(Box::new(f));
     }
 
     /// Performs `call` on the PiKVM; `then` runs on the GTK thread exactly once with the outcome, at once with
     /// `Error::Unreachable` without a session. `Viewer::report` is the usual `then`.
-    #[expect(dead_code, reason = "the device menus and dialogs (Tasks 7 to 12) use it")]
     pub(crate) fn device_call(
         self: &Rc<Self>,
         call: DeviceCall,
@@ -806,7 +820,6 @@ impl Viewer {
 
 /// The usual `then` of `Viewer::device_call`: an error shows as the bar notice "Couldn't <what>: <error>". kvmd
 /// answering 401 shows as "authentication required", like a failed `print_text`: a device call never logs in again.
-#[expect(dead_code, reason = "the device menus and dialogs (Tasks 7 to 12) use it")]
 pub(crate) fn report(what: &str) -> impl FnOnce(&Rc<Viewer>, Result<(), kvmd_client::Error>) + 'static {
     let what = what.to_owned();
     move |v, result| {
