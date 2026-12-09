@@ -16,4 +16,15 @@ pub enum Error {
     NoH264,
     #[error("protocol error: {0}")]
     Protocol(String),
+    #[error("the PiKVM is busy with another operation")]
+    Busy,
+    /// kvmd refused the request; the text is its one-line `error_msg`.
+    #[error("{0}")]
+    Refused(String),
+    #[error("not supported by this PiKVM")]
+    NotSupported,
+    #[error("not available right now")]
+    Unavailable,
+    #[error("cancelled")]
+    Cancelled,
 }

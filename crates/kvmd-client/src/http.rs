@@ -1,5 +1,7 @@
 //! Minimal HTTPS/1.1 request over a pinned TLS connection.
 
+use std::time::Duration;
+
 use http::{Method, header};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
@@ -43,6 +45,19 @@ pub async fn https_request(
     headers: &[(&str, &str)],
     body: Vec<u8>,
 ) -> Result<HttpReply, Error> {
+    https_request_timeout(ep, pin, method, path, headers, body, EXCHANGE_TIMEOUT).await
+}
+
+/// `https_request` with the whole exchange (after connecting) bounded by `limit` instead of `EXCHANGE_TIMEOUT`.
+pub async fn https_request_timeout(
+    ep: &Endpoint,
+    pin: &Fingerprint,
+    method: Method,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+    limit: Duration,
+) -> Result<HttpReply, Error> {
     let tls = connect_pinned(ep, pin).await?;
     let exchange = async {
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
@@ -81,7 +96,7 @@ pub async fn https_request(
         }
         Ok(HttpReply { status, set_cookies, body: out })
     };
-    timeout(EXCHANGE_TIMEOUT, exchange).await.map_err(|_| Error::Unreachable("timed out".into()))?
+    timeout(limit, exchange).await.map_err(|_| Error::Unreachable("timed out".into()))?
 }
 
 /// GET on a fresh connection whose body is returned unread and unlimited, for long-lived streams.

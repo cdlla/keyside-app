@@ -379,6 +379,15 @@ impl Viewer {
                     });
                 }
             }
+            // Device state is not shown yet.
+            UiMsg::Session(
+                _,
+                SessionEvent::DeviceOnline(_)
+                | SessionEvent::Atx(_)
+                | SessionEvent::Msd(_)
+                | SessionEvent::Gpio(_)
+                | SessionEvent::StreamerSettings(_),
+            ) => {}
             UiMsg::WebRtc(generation, _) if generation != self.generation.get() => {}
             UiMsg::WebRtc(_, signal) => {
                 if let Some(s) = self.session.borrow().as_ref() {

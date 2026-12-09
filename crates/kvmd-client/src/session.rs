@@ -16,11 +16,13 @@ pub use self::video::FrameReporter;
 use self::video::{Frames, LegEnv, SharedSink, Video};
 use crate::Error;
 use crate::auth::{AuthToken, Credentials, login};
+use crate::device::{self, DeviceCall};
 use crate::hid::event::InputEvent;
 use crate::http::https_request;
 use crate::input::run_input;
 use crate::janus::WebRtcCtl;
 use crate::media::FrameSink;
+use crate::proto::device::{AtxState, GpioState, MsdState, StreamerSettings};
 use crate::proto::kvmd::{HidState, KvmdEvent};
 use crate::stream::{LocalSupport, StreamKind, StreamMode, StreamPolicy};
 use crate::timing::Timing;
@@ -111,6 +113,17 @@ pub enum SessionEvent {
         mline: u32,
         candidate: String,
     },
+    /// `/api/ws` is up (true, after its first message) or the connection ended (false). Device calls are only
+    /// worth offering while online.
+    DeviceOnline(bool),
+    /// Merged ATX state, after every `atx` event.
+    Atx(AtxState),
+    /// Merged mass-storage state, after every `msd` event.
+    Msd(MsdState),
+    /// Merged GPIO state, after every `gpio` event.
+    Gpio(GpioState),
+    /// Streamer features, limits and parameters, when they change.
+    StreamerSettings(StreamerSettings),
 }
 
 /// Identifies one started leg. Commands and frame reports carrying a leg that is no longer current are ignored.
@@ -130,6 +143,9 @@ type OnEvent = Arc<dyn Fn(SessionEvent) + Send + Sync>;
 /// Receives the outcome of `SessionHandle::print_text`, exactly once.
 pub type PrintDone = Box<dyn FnOnce(Result<(), Error>) + Send>;
 
+/// Receives the outcome of `SessionHandle::device_call`, exactly once.
+pub type DeviceDone = Box<dyn FnOnce(Result<(), Error>) + Send>;
+
 /// Commands from the handle to the running session.
 enum Cmd {
     Keyframe,
@@ -137,15 +153,25 @@ enum Cmd {
     WebRtc(LegId, WebRtcCtl),
     WebRtcFailed(LegId, String),
     PrintText(String, PrintDone),
+    Device(DeviceCall, DeviceDone),
+}
+
+/// Answers `cmd` with `e` if it carries a `done`; drops it otherwise.
+fn fail(cmd: Cmd, e: Error) {
+    match cmd {
+        Cmd::PrintText(_, done) => done(Err(e)),
+        Cmd::Device(_, done) => done(Err(e)),
+        Cmd::Keyframe | Cmd::SetStream(_) | Cmd::WebRtc(..) | Cmd::WebRtcFailed(..) => {}
+    }
 }
 
 /// Applies a command received while no connection runs: only a stream change matters then. Keyframe and
-/// WebRTC commands are dropped on purpose: they belong to a leg that no longer exists. A print fails at once.
+/// WebRTC commands are dropped on purpose: they belong to a leg that no longer exists. Prints and device calls
+/// fail at once.
 fn absorb(video: &mut Video, cmd: Cmd) {
     match cmd {
         Cmd::SetStream(mode) => video.set_mode(mode),
-        Cmd::PrintText(_, done) => done(Err(Error::Unreachable("not connected".into()))),
-        _ => {}
+        cmd => fail(cmd, Error::Unreachable("not connected".into())),
     }
 }
 
@@ -217,10 +243,16 @@ impl SessionHandle {
     /// at once with `Error::Unreachable` when the session is not connected. Never blocks input or video. kvmd
     /// answers once it has accepted the text, which can be before the remote machine has finished typing it.
     pub fn print_text(&self, text: String, done: PrintDone) {
-        if let Err(e) = self.cmds.send(Cmd::PrintText(text, done))
-            && let Cmd::PrintText(_, done) = e.0
-        {
-            done(Err(Error::Unreachable("session closed".into())));
+        if let Err(e) = self.cmds.send(Cmd::PrintText(text, done)) {
+            fail(e.0, Error::Unreachable("session closed".into()));
+        }
+    }
+
+    /// Performs a device action. `done` is called exactly once: with the outcome while connected, or at once with
+    /// `Error::Unreachable` when the session is not connected. Never blocks input or video.
+    pub fn device_call(&self, call: DeviceCall, done: DeviceDone) {
+        if let Err(e) = self.cmds.send(Cmd::Device(call, done)) {
+            fail(e.0, Error::Unreachable("session closed".into()));
         }
     }
 
@@ -323,6 +355,13 @@ fn leg_end(r: Result<(), Error>) -> Result<String, Error> {
 /// `/api/ws` state of the current connection.
 struct ConnState {
     hid: HidState,
+    atx: AtxState,
+    msd: MsdState,
+    gpio: GpioState,
+    /// `None` until the first `streamer` event with settings.
+    streamer: Option<StreamerSettings>,
+    /// Whether `DeviceOnline(true)` was emitted for this connection.
+    online: bool,
     no_signal: bool,
     /// When `/api/ws` last answered a ping (initially: when the connection started).
     last_pong: Instant,
@@ -330,7 +369,16 @@ struct ConnState {
 
 impl ConnState {
     fn new() -> Self {
-        ConnState { hid: HidState::default(), no_signal: false, last_pong: Instant::now() }
+        ConnState {
+            hid: HidState::default(),
+            atx: AtxState::default(),
+            msd: MsdState::default(),
+            gpio: GpioState::default(),
+            streamer: None,
+            online: false,
+            no_signal: false,
+            last_pong: Instant::now(),
+        }
     }
 
     /// Whether `/api/ws` answered a ping within the last two ping intervals (at least 500 ms, so fast test timings
@@ -344,6 +392,24 @@ impl ConnState {
     fn apply(&mut self, (at, ev): (Instant, KvmdEvent), video: &mut Video, emit: &OnEvent) {
         match ev {
             KvmdEvent::Pong => self.last_pong = self.last_pong.max(at),
+            KvmdEvent::Loop { .. } => {
+                if !self.online {
+                    self.online = true;
+                    emit(SessionEvent::DeviceOnline(true));
+                }
+            }
+            KvmdEvent::Atx(v) => {
+                self.atx.apply(&v);
+                emit(SessionEvent::Atx(self.atx.clone()));
+            }
+            KvmdEvent::Msd(v) => {
+                self.msd.apply(&v);
+                emit(SessionEvent::Msd(self.msd.clone()));
+            }
+            KvmdEvent::Gpio(v) => {
+                self.gpio.apply(&v);
+                emit(SessionEvent::Gpio(self.gpio.clone()));
+            }
             KvmdEvent::Hid(p) => {
                 self.hid.apply(&p);
                 emit(SessionEvent::Hid(self.hid.clone()));
@@ -358,8 +424,15 @@ impl ConnState {
                 if p.h264.is_some() {
                     video.set_device_h264(p.h264);
                 }
+                if let Some(v) = &p.settings {
+                    let first = self.streamer.is_none();
+                    let settings = self.streamer.get_or_insert_with(StreamerSettings::default);
+                    if settings.apply(v) || first {
+                        emit(SessionEvent::StreamerSettings(settings.clone()));
+                    }
+                }
             }
-            _ => {}
+            KvmdEvent::Unknown => {}
         }
     }
 }
@@ -376,13 +449,12 @@ impl Supervisor {
         }
     }
 
-    /// Ends the session's command intake: queued prints are answered, so every `done` is called once.
+    /// Ends the session's command intake: queued prints and device calls are answered, so every `done` is
+    /// called once.
     fn finish(&mut self) {
         self.cmds.close();
         while let Ok(cmd) = self.cmds.try_recv() {
-            if let Cmd::PrintText(_, done) = cmd {
-                done(Err(Error::Unreachable("session closed".into())));
-            }
+            fail(cmd, Error::Unreachable("session closed".into()));
         }
     }
 
@@ -511,6 +583,10 @@ impl Supervisor {
                         let (ep, pin, token) = (ep.clone(), *pin, token.cloned());
                         tokio::spawn(async move { done(print_text(ep, pin, token, text).await) });
                     }
+                    Cmd::Device(call, done) => {
+                        let (ep, pin, token) = (ep.clone(), *pin, token.cloned());
+                        tokio::spawn(async move { done(device::call(&ep, &pin, token.as_ref(), &call).await) });
+                    }
                     Cmd::WebRtcFailed(leg, reason) => {
                         let alive = st.ws_alive(timing.ping_every);
                         video.webrtc_failed(leg, reason, alive, &env).await;
@@ -558,6 +634,9 @@ impl Supervisor {
                 shown = Some(s);
             }
         };
+        if st.online {
+            emit(SessionEvent::DeviceOnline(false));
+        }
         video.stop().await;
         (end, live_since.map(|t| t.elapsed()))
     }
