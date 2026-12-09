@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod cli;
+pub mod mic_access;
 pub mod profiles;
 pub mod runtime;
 pub mod sdp_audio;
