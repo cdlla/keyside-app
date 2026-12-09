@@ -13,8 +13,9 @@ use pikvm_desktop_viewer::cli::{Command, Launch, launch_for, parse_args, unknown
 use pikvm_desktop_viewer::profiles::{Profile, ProfileStore, migrate_legacy_config_dir};
 use pikvm_desktop_viewer::runtime::start_runtime;
 use pikvm_desktop_viewer::secrets::{KeyringStore, MemoryStore, SecretStore};
-use pikvm_desktop_viewer::ui::chooser::{show_chooser, show_no_profiles};
+use pikvm_desktop_viewer::ui::chooser::{ProfilesEnv, present_profiles};
 use pikvm_desktop_viewer::ui::icons;
+use pikvm_desktop_viewer::ui::open_viewers::OpenViewers;
 use pikvm_desktop_viewer::ui::viewer::Viewer;
 use pikvm_desktop_viewer::video;
 
@@ -22,9 +23,13 @@ const APP_ID: &str = "io.github.cdlla.pikvm_desktop_viewer";
 
 /// What the app's `activate` shows.
 enum Start {
-    Viewer { profile: Profile, password_stdin: bool, stream_override: Option<StreamMode> },
-    Choose(Vec<Profile>),
-    NoProfiles,
+    Viewer {
+        profile: Profile,
+        password_stdin: bool,
+        stream_override: Option<StreamMode>,
+    },
+    /// The PiKVMs window.
+    Profiles,
 }
 
 fn main() -> ExitCode {
@@ -91,8 +96,7 @@ fn main() -> ExitCode {
         Command::Choose => match store.list() {
             Ok(profiles) => match launch_for(profiles) {
                 Launch::Open(p) => Start::Viewer { profile: p, password_stdin: false, stream_override: None },
-                Launch::Choose(list) => Start::Choose(list),
-                Launch::NoProfiles => Start::NoProfiles,
+                Launch::Choose(_) | Launch::NoProfiles => Start::Profiles,
             },
             Err(e) => {
                 eprintln!("{e:#}");
@@ -145,12 +149,15 @@ fn main() -> ExitCode {
         Start::Viewer { profile, stream_override, .. } => {
             opener.open_viewer(app, profile.clone(), *stream_override, stdin_password.clone());
         }
-        Start::Choose(list) => {
+        Start::Profiles => {
+            let (store_path, secrets) = (opener.store_path.clone(), opener.secrets.clone());
             let opener = opener.clone();
             let app2 = app.clone();
-            show_chooser(app, list.clone(), move |p| opener.open_viewer(&app2, p, None, None));
+            let env = ProfilesEnv::new(store_path, secrets, OpenViewers::default(), move |p| {
+                opener.open_viewer(&app2, p, None, None)
+            });
+            present_profiles(app, &env);
         }
-        Start::NoProfiles => show_no_profiles(app),
     });
     let code = app.run_with_args(&[argv0]);
     rt.shutdown_timeout(Duration::from_secs(2));

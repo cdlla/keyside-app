@@ -1,82 +1,348 @@
-//! The window shown when the app starts with no arguments and there is not exactly one profile (spec §5.6).
+//! The PiKVMs window: lists the saved PiKVMs, opens one, and adds, edits and removes them.
+
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use adw::prelude::*;
+use gtk::{gio, glib};
 
-use crate::profiles::Profile;
-use crate::ui::icons::APP_ICON;
+use crate::profile_edit::{add_profile, remove_profile, save_edit};
+use crate::profiles::{Profile, ProfileStore};
+use crate::secrets::SecretStore;
+use crate::ui::icons::{self, APP_ICON};
+use crate::ui::open_viewers::{OpenViewers, is_destroyed};
+use crate::ui::profile_dialog::{DialogMode, ProfileDialog};
 
-const TITLE: &str = crate::APP_NAME;
+pub const TITLE: &str = "PiKVMs";
+const ADD_LABEL: &str = "Add PiKVM…";
+/// Why Edit and Remove are unavailable while the profile's viewer is open.
+const CLOSE_FIRST: &str = "Close its window first";
+const REMOVE_BODY: &str = "Its saved password, shortcuts and macros are deleted too.";
 
-/// Lists the profiles; activating one calls `open(profile)` and closes the chooser.
-pub fn show_chooser(app: &adw::Application, profiles: Vec<Profile>, open: impl Fn(Profile) + 'static) {
-    let window = chooser_window(profiles, open);
-    window.set_application(Some(app));
-    window.present();
+/// What the PiKVMs window works with: the profile store, the keyring, the open viewers and how to open one.
+pub struct ProfilesEnv {
+    store_path: PathBuf,
+    secrets: Arc<dyn SecretStore>,
+    viewers: OpenViewers,
+    open: Box<dyn Fn(Profile)>,
+    /// The app's PiKVMs window while one is open.
+    shown: RefCell<Option<Rc<ProfilesWindow>>>,
 }
 
-/// Says there are no profiles and how to add one.
-pub fn show_no_profiles(app: &adw::Application) {
-    let window = no_profiles_window();
-    window.set_application(Some(app));
-    window.present();
+impl ProfilesEnv {
+    pub fn new(
+        store_path: PathBuf,
+        secrets: Arc<dyn SecretStore>,
+        viewers: OpenViewers,
+        open: impl Fn(Profile) + 'static,
+    ) -> Rc<ProfilesEnv> {
+        Rc::new(ProfilesEnv { store_path, secrets, viewers, open: Box::new(open), shown: RefCell::new(None) })
+    }
+
+    fn store(&self) -> ProfileStore {
+        ProfileStore::new(self.store_path.clone())
+    }
 }
 
-fn window_with(content: &impl IsA<gtk::Widget>) -> adw::ApplicationWindow {
-    let toolbar = adw::ToolbarView::new();
-    toolbar.add_top_bar(&adw::HeaderBar::new());
-    toolbar.set_content(Some(content));
-    adw::ApplicationWindow::builder().title(TITLE).default_width(420).default_height(360).content(&toolbar).build()
+/// Presents the app's PiKVMs window (refreshed), creating it when none is open.
+pub fn present_profiles(app: &adw::Application, env: &Rc<ProfilesEnv>) {
+    let shown = env.shown.borrow().clone().filter(|w| !is_destroyed(&w.window));
+    if let Some(w) = shown {
+        w.refresh();
+        w.window.present();
+        return;
+    }
+    let w = ProfilesWindow::new(env.clone());
+    w.window.set_application(Some(app));
+    *env.shown.borrow_mut() = Some(w.clone());
+    // GTK 4 emits `destroy` only after the last reference goes, and `shown` holds one; closing is what ends it.
+    let weak = Rc::downgrade(env);
+    w.window.connect_close_request(move |_| {
+        if let Some(env) = weak.upgrade() {
+            drop(env.shown.take());
+        }
+        glib::Propagation::Proceed
+    });
+    w.window.present();
 }
 
-fn chooser_window(profiles: Vec<Profile>, open: impl Fn(Profile) + 'static) -> adw::ApplicationWindow {
-    let list = gtk::ListBox::new();
-    list.add_css_class("boxed-list");
-    list.set_selection_mode(gtk::SelectionMode::None);
-    list.set_valign(gtk::Align::Start);
-    for p in &profiles {
+/// One profile's row and what it was built from.
+struct RowParts {
+    profile: Profile,
+    row: adw::ActionRow,
+    actions: gio::SimpleActionGroup,
+    menu: gio::Menu,
+}
+
+/// The PiKVMs window. Its rows follow the store and the open viewers.
+pub struct ProfilesWindow {
+    window: adw::ApplicationWindow,
+    env: Rc<ProfilesEnv>,
+    stack: gtk::Stack,
+    list: gtk::ListBox,
+    error: adw::StatusPage,
+    toasts: adw::ToastOverlay,
+    rows: RefCell<Vec<RowParts>>,
+}
+
+impl ProfilesWindow {
+    pub fn new(env: Rc<ProfilesEnv>) -> Rc<ProfilesWindow> {
+        let list = gtk::ListBox::new();
+        list.add_css_class("boxed-list");
+        list.set_selection_mode(gtk::SelectionMode::None);
+        list.set_valign(gtk::Align::Start);
+        let clamp =
+            adw::Clamp::builder().child(&list).margin_top(12).margin_bottom(12).margin_start(12).margin_end(12).build();
+        let scrolled = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&clamp).build();
+
+        let empty_add = gtk::Button::builder()
+            .label(ADD_LABEL)
+            .css_classes(["pill", "suggested-action"])
+            .halign(gtk::Align::Center)
+            .build();
+        let empty = adw::StatusPage::builder()
+            .icon_name(APP_ICON)
+            .title("No PiKVMs yet")
+            .description("Add your PiKVM to connect to it.")
+            .child(&empty_add)
+            .build();
+        let error = adw::StatusPage::builder().title("Can't read the saved PiKVMs").build();
+
+        let stack = gtk::Stack::new();
+        stack.add_named(&scrolled, Some("list"));
+        stack.add_named(&empty, Some("empty"));
+        stack.add_named(&error, Some("error"));
+        let toasts = adw::ToastOverlay::new();
+        toasts.set_child(Some(&stack));
+
+        let add = gtk::Button::builder().icon_name(icons::ADD).tooltip_text(ADD_LABEL).build();
+        let header = adw::HeaderBar::new();
+        header.pack_start(&add);
+        let toolbar = adw::ToolbarView::new();
+        toolbar.add_top_bar(&header);
+        toolbar.set_content(Some(&toasts));
+        let window = adw::ApplicationWindow::builder()
+            .title(TITLE)
+            .default_width(420)
+            .default_height(360)
+            .content(&toolbar)
+            .build();
+
+        let this = Rc::new(ProfilesWindow { window, env, stack, list, error, toasts, rows: RefCell::default() });
+        for button in [&add, &empty_add] {
+            let weak = Rc::downgrade(&this);
+            button.connect_clicked(move |_| {
+                if let Some(w) = weak.upgrade() {
+                    w.add_dialog().present(&w.window);
+                }
+            });
+        }
+        let weak = Rc::downgrade(&this);
+        this.list.connect_row_activated(move |_, row| {
+            if let Some(w) = weak.upgrade() {
+                w.activate(row.index());
+            }
+        });
+        let weak = Rc::downgrade(&this);
+        this.env.viewers.connect_changed(move || match weak.upgrade() {
+            Some(w) if !is_destroyed(&w.window) => {
+                w.refresh();
+                true
+            }
+            _ => false,
+        });
+        this.refresh();
+        this
+    }
+
+    pub fn window(&self) -> &adw::ApplicationWindow {
+        &self.window
+    }
+
+    /// Reloads the store and rebuilds the rows, or shows the empty or error page.
+    pub fn refresh(self: &Rc<Self>) {
+        for parts in self.rows.take() {
+            self.list.remove(&parts.row);
+        }
+        let profiles = match self.env.store().list() {
+            Ok(p) => p,
+            Err(e) => {
+                // The description is markup; the error may quote the file's text.
+                self.error.set_description(Some(&glib::markup_escape_text(&format!("{e:#}"))));
+                self.stack.set_visible_child_name("error");
+                return;
+            }
+        };
+        let rows: Vec<RowParts> = profiles.into_iter().map(|p| self.build_row(p)).collect();
+        for parts in &rows {
+            self.list.append(&parts.row);
+        }
+        self.stack.set_visible_child_name(if rows.is_empty() { "empty" } else { "list" });
+        *self.rows.borrow_mut() = rows;
+    }
+
+    fn build_row(self: &Rc<Self>, profile: Profile) -> RowParts {
         let row = adw::ActionRow::builder()
-            .title(p.name.as_str())
-            .subtitle(format!("{}@{}:{}", p.user, p.host, p.port))
+            .title(profile.name.as_str())
+            .subtitle(format!("{}@{}:{}", profile.user, profile.host, profile.port))
+            .use_markup(false)
             .activatable(true)
             .build();
-        list.append(&row);
-    }
-    let clamp =
-        adw::Clamp::builder().child(&list).margin_top(12).margin_bottom(12).margin_start(12).margin_end(12).build();
-    let window = window_with(&clamp);
-    let weak = window.downgrade();
-    list.connect_row_activated(move |_, row| {
-        let Some(profile) = usize::try_from(row.index()).ok().and_then(|i| profiles.get(i)) else { return };
-        // Open first so the app still has a window when the chooser closes.
-        open(profile.clone());
-        if let Some(w) = weak.upgrade() {
-            w.close();
+        let open = self.env.viewers.is_open(&profile.name);
+
+        let actions = gio::SimpleActionGroup::new();
+        let edit = gio::SimpleAction::new("edit", None);
+        let weak = Rc::downgrade(self);
+        let p = profile.clone();
+        edit.connect_activate(move |_, _| {
+            if let Some(w) = weak.upgrade() {
+                w.edit_dialog(&p).present(&w.window);
+            }
+        });
+        let remove = gio::SimpleAction::new("remove", None);
+        let weak = Rc::downgrade(self);
+        let p = profile.clone();
+        remove.connect_activate(move |_, _| {
+            let Some(w) = weak.upgrade() else { return };
+            let window = w.window.clone();
+            drop(w);
+            let weak = weak.clone();
+            let p = p.clone();
+            glib::spawn_future_local(async move {
+                if remove_alert(&p.name).choose_future(Some(&window)).await == "remove"
+                    && let Some(w) = weak.upgrade()
+                {
+                    w.remove_confirmed(&p);
+                }
+            });
+        });
+        for action in [&edit, &remove] {
+            action.set_enabled(!open);
+            actions.add_action(action);
         }
-    });
-    window
+        row.insert_action_group("row", Some(&actions));
+
+        let menu = gio::Menu::new();
+        for (label, action) in [("Edit…", "row.edit"), ("Remove…", "row.remove")] {
+            let item = gio::MenuItem::new(Some(label), Some(action));
+            if open {
+                item.set_attribute_value("tooltip", Some(&CLOSE_FIRST.to_variant()));
+            }
+            menu.append_item(&item);
+        }
+        let more = gtk::MenuButton::builder()
+            .icon_name(icons::MORE)
+            .valign(gtk::Align::Center)
+            .tooltip_text("More")
+            .css_classes(["flat"])
+            .menu_model(&menu)
+            .build();
+        row.add_suffix(&more);
+        RowParts { profile, row, actions, menu }
+    }
+
+    /// Opens (or brings forward) the profile at `index`, then closes this window.
+    fn activate(&self, index: i32) {
+        let profile = usize::try_from(index).ok().and_then(|i| self.rows.borrow().get(i).map(|r| r.profile.clone()));
+        let Some(profile) = profile else { return };
+        // Open first so the app still has a window when this one closes.
+        if !self.env.viewers.present(&profile.name) {
+            (self.env.open)(profile);
+        }
+        self.window.close();
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.rows.borrow().iter().map(|r| r.profile.name.clone()).collect()
+    }
+
+    /// The Add PiKVM dialog, not presented. A successful Add opens the new PiKVM, then closes this window once the
+    /// dialog has closed.
+    pub(crate) fn add_dialog(self: &Rc<Self>) -> Rc<ProfileDialog> {
+        let env = self.env.clone();
+        let added = Rc::new(Cell::new(false));
+        let flag = added.clone();
+        let dialog = ProfileDialog::new(DialogMode::Add, self.names(), move |form| {
+            let profile = add_profile(&env.store(), form).map_err(|e| format!("Couldn't save: {e:#}"))?;
+            (env.open)(profile);
+            flag.set(true);
+            Ok(())
+        });
+        let weak = Rc::downgrade(self);
+        dialog.dialog().connect_closed(move |_| {
+            if added.get()
+                && let Some(w) = weak.upgrade()
+            {
+                w.window.close();
+            }
+        });
+        dialog
+    }
+
+    /// The Edit PiKVM dialog for `profile`, not presented.
+    pub(crate) fn edit_dialog(self: &Rc<Self>, profile: &Profile) -> Rc<ProfileDialog> {
+        let env = self.env.clone();
+        let weak = Rc::downgrade(self);
+        let old = profile.clone();
+        let taken = self.names().into_iter().filter(|n| *n != profile.name).collect();
+        ProfileDialog::new(DialogMode::Edit(profile.clone()), taken, move |form| {
+            if env.viewers.is_open(&old.name) {
+                return Err(CLOSE_FIRST.into());
+            }
+            save_edit(&env.store(), &*env.secrets, &old, form).map_err(|e| format!("Couldn't save: {e:#}"))?;
+            if let Some(w) = weak.upgrade() {
+                w.refresh();
+            }
+            Ok(())
+        })
+    }
+
+    /// Removes `profile` after the user confirmed it; a failure shows as a toast.
+    pub(crate) fn remove_confirmed(self: &Rc<Self>, profile: &Profile) {
+        // The viewer saves its profile as it runs, which would bring a removed one back.
+        let result = if self.env.viewers.is_open(&profile.name) {
+            Err(anyhow::anyhow!(CLOSE_FIRST))
+        } else {
+            remove_profile(&self.env.store(), &*self.env.secrets, profile)
+        };
+        match result {
+            Ok(()) => self.refresh(),
+            Err(e) => {
+                let toast = adw::Toast::new(&format!("Couldn't remove \"{}\": {e:#}", profile.name));
+                toast.set_use_markup(false);
+                self.toasts.add_toast(toast);
+            }
+        }
+    }
 }
 
-fn no_profiles_window() -> adw::ApplicationWindow {
-    let page = adw::StatusPage::builder()
-        .icon_name(APP_ICON)
-        .title("No PiKVM profiles")
-        .description("Add one from a terminal:\npikvm-desktop-viewer --add NAME --host HOST --user USER")
-        .build();
-    window_with(&page)
+/// The Remove confirmation, not presented.
+pub(crate) fn remove_alert(name: &str) -> adw::AlertDialog {
+    let alert = adw::AlertDialog::new(Some(&format!("Remove \"{name}\"?")), Some(REMOVE_BODY));
+    alert.add_responses(&[("cancel", "Cancel"), ("remove", "Remove")]);
+    alert.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
+    alert.set_default_response(Some("cancel"));
+    alert.set_close_response("cancel");
+    alert
 }
 
-/// Checks run by `tests/gtk_widgets.rs` on the main thread.
+/// Checks run by `tests/gtk_widgets.rs` on the main thread. They build the window without showing it, use a scratch
+/// profile file and an in-memory keyring, and call the handlers directly: no input.
 #[doc(hidden)]
 pub mod widget_checks {
-    use std::cell::RefCell;
-    use std::rc::Rc;
+    use kvmd_client::hid::combo::SavedShortcut;
 
     use super::*;
+    use crate::secrets::MemoryStore;
+
+    const OFFICE: &str = "office-pikvm";
 
     fn profile(name: &str) -> Profile {
         Profile {
             name: name.into(),
-            host: "127.0.0.1".into(),
+            host: "pikvm.local".into(),
             port: 443,
             user: "admin".into(),
             fingerprint: None,
@@ -90,6 +356,44 @@ pub mod widget_checks {
             play_audio: false,
             paste_keymap: None,
         }
+    }
+
+    /// One check's scratch directory. (`tempfile` is only a dev-dependency.)
+    fn scratch(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("pikvm-widget-checks-{}-{tag}", std::process::id()))
+    }
+
+    type Opened = Rc<RefCell<Vec<String>>>;
+
+    /// An env over a scratch store holding `profiles`; `opened` records what `open` was asked for.
+    fn env(tag: &str, profiles: &[Profile]) -> (Rc<ProfilesEnv>, Opened, Arc<MemoryStore>) {
+        let dir = scratch(tag);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        let path = dir.join("profiles.toml");
+        let store = ProfileStore::new(path.clone());
+        for p in profiles {
+            store.upsert(p).expect("scratch store");
+        }
+        let opened: Opened = Rc::default();
+        let sink = opened.clone();
+        let secrets = Arc::new(MemoryStore::default());
+        let env = ProfilesEnv::new(path, secrets.clone(), OpenViewers::default(), move |p| {
+            sink.borrow_mut().push(p.name);
+        });
+        (env, opened, secrets)
+    }
+
+    /// The PiKVMs window, realized but never shown: GTK only closes a realized window, as every shown one is.
+    fn window(env: &Rc<ProfilesEnv>) -> Rc<ProfilesWindow> {
+        let w = ProfilesWindow::new(env.clone());
+        WidgetExt::realize(&w.window);
+        w
+    }
+
+    fn done(tag: &str, w: &ProfilesWindow) {
+        w.window.destroy();
+        let _ = std::fs::remove_dir_all(scratch(tag));
     }
 
     fn find<T: IsA<gtk::Widget>>(root: &gtk::Widget) -> Vec<T> {
@@ -108,33 +412,189 @@ pub mod widget_checks {
         found
     }
 
-    pub fn chooser_lists_profiles_and_opens_one() {
-        let opened: Rc<RefCell<Vec<String>>> = Rc::default();
-        let sink = opened.clone();
-        let window = chooser_window(vec![profile("b"), profile("a")], move |p| sink.borrow_mut().push(p.name));
-        assert_eq!(window.title().as_deref(), Some(TITLE));
-        assert_eq!(window.default_size(), (420, 360));
-        let list = find::<gtk::ListBox>(window.upcast_ref()).pop().expect("a list");
-        assert!(list.has_css_class("boxed-list"));
-        let titles: Vec<String> = (0..)
-            .map_while(|i| list.row_at_index(i))
-            .map(|r| r.downcast::<adw::ActionRow>().expect("action row"))
-            .map(|r| {
-                assert!(r.is_activatable());
-                assert_eq!(r.subtitle().as_deref(), Some("admin@127.0.0.1:443"));
-                r.title().to_string()
-            })
-            .collect();
-        assert_eq!(titles, ["b", "a"]);
-        list.row_at_index(1).expect("row").activate();
-        assert_eq!(*opened.borrow(), ["a"]);
+    fn rows(w: &ProfilesWindow) -> Vec<adw::ActionRow> {
+        (0..).map_while(|i| w.list.row_at_index(i)).map(|r| r.downcast().expect("action row")).collect()
     }
 
-    pub fn no_profiles_page_builds() {
-        let window = no_profiles_window();
-        let page = find::<adw::StatusPage>(window.upcast_ref()).pop().expect("a status page");
-        assert_eq!(page.title(), "No PiKVM profiles");
+    fn menu_button(row: &adw::ActionRow) -> gtk::MenuButton {
+        find::<gtk::MenuButton>(row.upcast_ref()).pop().expect("a menu button")
+    }
+
+    /// (label, action, tooltip) of each item in the row's menu.
+    fn menu_items(row: &adw::ActionRow) -> Vec<(String, String, Option<String>)> {
+        let menu = menu_button(row).menu_model().expect("a menu");
+        let attr = |i, name| menu.item_attribute_value(i, name, None).and_then(|v| v.get::<String>());
+        (0..menu.n_items())
+            .map(|i| (attr(i, "label").unwrap_or_default(), attr(i, "action").unwrap_or_default(), attr(i, "tooltip")))
+            .collect()
+    }
+
+    fn actions_enabled(w: &ProfilesWindow, i: usize) -> [bool; 2] {
+        let rows = w.rows.borrow();
+        let actions = &rows[i].actions;
+        ["edit", "remove"].map(|a| actions.lookup_action(a).expect("an action").is_enabled())
+    }
+
+    pub fn pikvms_window_lists_profiles_and_opens_one() {
+        let tag = "lists";
+        let (env, opened, _) = env(tag, &[profile("lab-pikvm"), profile("R&D <lab>"), profile(OFFICE)]);
+        let w = window(&env);
+        assert_eq!(w.window.title().as_deref(), Some("PiKVMs"));
+        assert_eq!(w.window.default_size(), (420, 360));
+        assert!(w.list.has_css_class("boxed-list"));
+        assert_eq!(w.stack.visible_child_name().as_deref(), Some("list"));
+        let rows = rows(&w);
+        let titles: Vec<String> = rows.iter().map(|r| r.title().into()).collect();
+        assert_eq!(titles, ["lab-pikvm", "R&D <lab>", OFFICE]);
+        for (i, row) in rows.iter().enumerate() {
+            assert!(!row.uses_markup());
+            assert!(row.is_activatable());
+            assert_eq!(row.subtitle().as_deref(), Some("admin@pikvm.local:443"));
+            let more = menu_button(row);
+            assert_eq!(more.icon_name().as_deref(), Some(icons::MORE));
+            assert_eq!(more.tooltip_text().as_deref(), Some("More"));
+            assert_eq!(more.valign(), gtk::Align::Center);
+            assert!(more.has_css_class("flat"));
+            assert_eq!(
+                menu_items(row),
+                [("Edit…".into(), "row.edit".into(), None), ("Remove…".into(), "row.remove".into(), None)]
+            );
+            assert_eq!(actions_enabled(&w, i), [true, true]);
+            assert_eq!(more.menu_model(), Some(w.rows.borrow()[i].menu.clone().upcast()));
+        }
+        rows[2].upcast_ref::<gtk::ListBoxRow>().activate();
+        assert_eq!(*opened.borrow(), [OFFICE]);
+        assert!(is_destroyed(&w.window));
+        done(tag, &w);
+    }
+
+    pub fn pikvms_window_empty_state() {
+        let tag = "empty";
+        let (env, _, _) = env(tag, &[]);
+        let w = window(&env);
+        assert_eq!(w.stack.visible_child_name().as_deref(), Some("empty"));
+        let page = w.stack.visible_child().expect("a page").downcast::<adw::StatusPage>().expect("a status page");
+        assert_eq!(page.title(), "No PiKVMs yet");
+        assert_eq!(page.description().as_deref(), Some("Add your PiKVM to connect to it."));
         assert_eq!(page.icon_name().as_deref(), Some(APP_ICON));
-        window.destroy();
+        let button = page.child().expect("a child").downcast::<gtk::Button>().expect("a button");
+        assert_eq!(button.label().as_deref(), Some("Add PiKVM…"));
+        assert!(button.has_css_class("pill") && button.has_css_class("suggested-action"));
+        assert_eq!(button.halign(), gtk::Align::Center);
+        let header = find::<adw::HeaderBar>(w.window.upcast_ref()).pop().expect("a header bar");
+        let add = find::<gtk::Button>(header.upcast_ref())
+            .into_iter()
+            .find(|b| b.icon_name().as_deref() == Some(icons::ADD))
+            .expect("the add button");
+        assert_eq!(add.tooltip_text().as_deref(), Some("Add PiKVM…"));
+
+        // An unreadable store shows the error page, with the error as typed in the file.
+        std::fs::write(&env.store_path, "R&D <lab> = [").expect("scratch store");
+        w.refresh();
+        assert_eq!(w.stack.visible_child_name().as_deref(), Some("error"));
+        assert_eq!(w.error.title(), "Can't read the saved PiKVMs");
+        let shown: String = find::<gtk::Label>(w.error.upcast_ref()).iter().map(|l| l.text().to_string()).collect();
+        assert!(shown.contains("R&D <lab>"), "{shown}");
+        done(tag, &w);
+    }
+
+    pub fn pikvms_window_open_viewer_blocks_edit_and_remove() {
+        let tag = "open";
+        let (env, opened, _) = env(tag, &[profile(OFFICE)]);
+        let w = window(&env);
+        // An Edit dialog opened before the viewer.
+        let d = w.edit_dialog(&profile(OFFICE));
+        d.present(&w.window);
+
+        // A viewer window that is never shown.
+        let fake = gtk::Window::new();
+        env.viewers.add(OFFICE, &fake, Rc::new(()));
+        let row = &rows(&w)[0];
+        assert_eq!(actions_enabled(&w, 0), [false, false]);
+        let hint = Some(CLOSE_FIRST.to_owned());
+        assert_eq!(
+            menu_items(row),
+            [("Edit…".into(), "row.edit".into(), hint.clone()), ("Remove…".into(), "row.remove".into(), hint)]
+        );
+
+        // Saving and removing are refused while the viewer is open; the profile stays as it was.
+        d.address.set_text("pikvm-2.local");
+        d.submit();
+        assert_eq!(d.errors.text(), CLOSE_FIRST);
+        d.dialog().close();
+        w.remove_confirmed(&profile(OFFICE));
+        assert_eq!(env.store().list().expect("store"), [profile(OFFICE)]);
+
+        fake.destroy();
+        assert!(!env.viewers.is_open(OFFICE));
+        let row = &rows(&w)[0];
+        assert_eq!(actions_enabled(&w, 0), [true, true]);
+        assert!(menu_items(row).iter().all(|(_, _, tooltip)| tooltip.is_none()));
+
+        // Activating presents the open viewer instead of opening another, then closes the PiKVMs window.
+        let viewer = gtk::Window::new();
+        env.viewers.add(OFFICE, &viewer, Rc::new(()));
+        rows(&w)[0].upcast_ref::<gtk::ListBoxRow>().activate();
+        assert!(opened.borrow().is_empty());
+        assert!(is_destroyed(&w.window));
+        viewer.destroy();
+        done(tag, &w);
+    }
+
+    pub fn pikvms_window_add_edit_and_remove() {
+        let tag = "edit";
+        let mut office = profile(OFFICE);
+        office.fingerprint = Some("ab".repeat(32));
+        office.shortcuts = vec![SavedShortcut { name: "Lock".into(), keys: vec!["MetaLeft".into(), "KeyL".into()] }];
+        let (env, opened, secrets) = env(tag, std::slice::from_ref(&office));
+        secrets.set("admin@pikvm.local:443", "pw").expect("memory store");
+        let w = window(&env);
+
+        // Edit: a new host clears the pin and forgets the old password; the shortcut stays.
+        let d = w.edit_dialog(&office);
+        d.present(&w.window);
+        d.address.set_text("pikvm-2.local");
+        d.submit();
+        let saved = env.store().get(OFFICE).expect("store").expect("the profile");
+        assert_eq!(saved.host, "pikvm-2.local");
+        assert_eq!(saved.fingerprint, None);
+        assert_eq!(saved.shortcuts, office.shortcuts);
+        assert_eq!(secrets.get("admin@pikvm.local:443").expect("memory store"), None);
+        assert_eq!(rows(&w)[0].subtitle().as_deref(), Some("admin@pikvm-2.local:443"));
+
+        // Add: a taken name can't be submitted; a new one is saved, opened, and the window closes.
+        let d = w.add_dialog();
+        d.present(&w.window);
+        d.name.set_text(OFFICE);
+        assert!(!d.primary.is_sensitive());
+        d.name.set_text("lab-pikvm");
+        d.address.set_text("pikvm.local");
+        d.submit();
+        assert_eq!(env.store().list().expect("store").len(), 2);
+        assert_eq!(*opened.borrow(), ["lab-pikvm"]);
+        assert!(is_destroyed(&w.window));
+
+        // Remove, in a fresh window: both go, and the empty page shows.
+        let w = window(&env);
+        let lab = env.store().get("lab-pikvm").expect("store").expect("the profile");
+        let office = env.store().get(OFFICE).expect("store").expect("the profile");
+        w.remove_confirmed(&lab);
+        w.remove_confirmed(&office);
+        assert!(env.store().list().expect("store").is_empty());
+        assert_eq!(w.stack.visible_child_name().as_deref(), Some("empty"));
+        done(tag, &w);
+    }
+
+    pub fn remove_alert_copy() {
+        let a = remove_alert("R&D <lab>");
+        assert_eq!(a.heading().as_deref(), Some("Remove \"R&D <lab>\"?"));
+        assert!(!a.is_heading_use_markup());
+        assert_eq!(a.body(), "Its saved password, shortcuts and macros are deleted too.");
+        assert!(!a.is_body_use_markup());
+        assert_eq!(a.response_label("cancel"), "Cancel");
+        assert_eq!(a.response_label("remove"), "Remove");
+        assert_eq!(a.response_appearance("remove"), adw::ResponseAppearance::Destructive);
+        assert_eq!(a.default_response().as_deref(), Some("cancel"));
+        assert_eq!(a.close_response(), "cancel");
     }
 }

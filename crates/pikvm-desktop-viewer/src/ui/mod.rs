@@ -10,6 +10,7 @@ pub mod gpio;
 pub mod icons;
 pub mod input;
 pub mod keys;
+pub mod open_viewers;
 pub mod power;
 pub mod profile_dialog;
 pub mod screenshot;

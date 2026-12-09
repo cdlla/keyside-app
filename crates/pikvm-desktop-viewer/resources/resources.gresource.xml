@@ -17,6 +17,8 @@
     <file>icons/scalable/actions/pikvm-speaker-symbolic.svg</file>
     <file>icons/scalable/actions/pikvm-speaker-muted-symbolic.svg</file>
     <file>icons/scalable/actions/pikvm-mic-symbolic.svg</file>
+    <file>icons/scalable/actions/pikvm-add-symbolic.svg</file>
+    <file>icons/scalable/actions/pikvm-more-symbolic.svg</file>
     <file>icons/scalable/apps/io.github.cdlla.pikvm_desktop_viewer.svg</file>
   </gresource>
 </gresources>

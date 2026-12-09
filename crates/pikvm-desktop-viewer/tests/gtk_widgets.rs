@@ -3,6 +3,7 @@
 use fake_kvmd::skip::{Need, skip};
 use pikvm_desktop_viewer::ui::bar::widget_checks;
 use pikvm_desktop_viewer::ui::chooser::widget_checks as chooser;
+use pikvm_desktop_viewer::ui::open_viewers::widget_checks as open_viewers;
 use pikvm_desktop_viewer::ui::profile_dialog::widget_checks as profile_dialog;
 
 const CHECKS: &[(&str, fn())] = &[
@@ -10,14 +11,18 @@ const CHECKS: &[(&str, fn())] = &[
     ("bar_audio_buttons_follow_state", widget_checks::bar_audio_buttons_follow_state),
     ("bar_tracks_all_menu_buttons", widget_checks::bar_tracks_all_menu_buttons),
     ("bundled_icons_resolve", pikvm_desktop_viewer::ui::icons::check_bundled_icons_resolve),
-    ("chooser_lists_profiles_and_opens_one", chooser::chooser_lists_profiles_and_opens_one),
-    ("no_profiles_page_builds", chooser::no_profiles_page_builds),
+    ("open_viewers_track_windows", open_viewers::open_viewers_track_windows),
+    ("pikvms_window_add_edit_and_remove", chooser::pikvms_window_add_edit_and_remove),
+    ("pikvms_window_empty_state", chooser::pikvms_window_empty_state),
+    ("pikvms_window_lists_profiles_and_opens_one", chooser::pikvms_window_lists_profiles_and_opens_one),
+    ("pikvms_window_open_viewer_blocks_edit_and_remove", chooser::pikvms_window_open_viewer_blocks_edit_and_remove),
     ("profile_dialog_add_validates_as_you_type", profile_dialog::profile_dialog_add_validates_as_you_type),
     (
         "profile_dialog_edit_prefills_and_shows_submit_error",
         profile_dialog::profile_dialog_edit_prefills_and_shows_submit_error,
     ),
     ("profile_dialog_keeps_itself_alive_while_shown", profile_dialog::profile_dialog_keeps_itself_alive_while_shown),
+    ("remove_alert_copy", chooser::remove_alert_copy),
     ("text_menu_layouts_fill", pikvm_desktop_viewer::ui::text::widget_checks::text_menu_layouts_fill),
 ];
 
