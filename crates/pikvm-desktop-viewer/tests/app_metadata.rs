@@ -51,3 +51,26 @@ fn macos_packaging_has_no_literal_name() {
     }
     assert!(plist.contains("@APP_NAME@") && plist.contains("@BUNDLE_ID@"));
 }
+
+/// The first element after the line holding `<key>NAME</key>`, as the text of that element's line.
+fn value_after<'a>(text: &'a str, key: &str) -> &'a str {
+    let marker = format!("<key>{key}</key>");
+    let mut lines = text.lines();
+    lines.find(|l| l.trim() == marker).unwrap_or_else(|| panic!("no {marker}"));
+    lines.next().unwrap_or_else(|| panic!("nothing after {marker}")).trim()
+}
+
+#[test]
+fn info_plist_template_has_store_keys() {
+    let plist = repo_file("packaging/macos/Info.plist.in");
+    for (key, value) in [
+        ("LSApplicationCategoryType", "<string>public.app-category.utilities</string>"),
+        ("ITSAppUsesNonExemptEncryption", "<false/>"),
+        ("LSMinimumSystemVersion", "<string>@MIN_MACOS@</string>"),
+        ("CFBundleVersion", "<string>@BUILD@</string>"),
+        ("CFBundleIconFile", "<string>AppIcon</string>"),
+    ] {
+        assert_eq!(value_after(&plist, key), value, "{key}");
+    }
+    assert!(value_after(&plist, "NSLocalNetworkUsageDescription").starts_with("<string>@APP_NAME@ connects"));
+}

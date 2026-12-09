@@ -49,16 +49,31 @@ What the script does, in order:
    writes a `loaders.cache` template to `Contents/Resources/lib/gdk-pixbuf-2.0/2.10.0/` in which
    the placeholder `@BUNDLE_CONTENTS@` stands for the bundle's `Contents` folder. Copies GLib's
    `gschemas.compiled`.
-8. Builds `<App Name>.icns` from the app SVG (`rsvg-convert`, `iconutil`).
-9. Writes `Info.plist` (bundle ID `io.github.cdlla.pikvm-desktop-viewer`, version from `Cargo.toml`,
-   macOS 13.0 or later).
+8. Builds `Resources/AppIcon.icns` from the app SVG (`rsvg-convert`, `iconutil`); the iconset includes
+   the 1024 px `icon_512x512@2x.png` the store needs.
+9. Writes `Info.plist` from `Info.plist.in` (bundle ID `io.github.cdlla.pikvm-desktop-viewer`, version
+   from `Cargo.toml`). The keys that matter for the store:
+   - `LSApplicationCategoryType` is `public.app-category.utilities`.
+   - `ITSAppUsesNonExemptEncryption` is `false`: the app uses only the operating system's and its
+     libraries' standard TLS, so it needs no export-compliance paperwork.
+   - `NSLocalNetworkUsageDescription` is the text macOS shows when the app first reaches a PiKVM on the
+     local network. `NSMicrophoneUsageDescription` is the text for the microphone.
+   - `CFBundleVersion` is the build number: `APPSTORE_BUILD_NUMBER` if set (digits only, checked before
+     anything is built), else `git rev-list --count HEAD` (so CI must fetch the full history).
+   - `LSMinimumSystemVersion` is computed as the highest `minos` over every Mach-O in the bundle
+     (`LC_BUILD_VERSION`, else `LC_VERSION_MIN_MACOSX`), so it cannot be lower than the bundled libraries
+     need. Homebrew builds its libraries for the macOS it runs on, so a bundle built on macOS 26 needs
+     macOS 26.0; build on an older macOS for a lower minimum.
+9b. Copies `PrivacyInfo.xcprivacy` (the privacy manifest: no tracking, no collected data types, no
+    required-reason APIs) to `Contents/Resources/`; the privacy policy is `PRIVACY.md`.
 10. Writes `Resources/licenses/THIRD-PARTY.md` (formula, version, licence and homepage of each
     bundled library) and copies each formula's licence files. Runs
     `packaging/third-party-crates.sh` to write `Resources/licenses/rust-crates/` (the Rust crates
     linked into the binary, including MPL-2.0 `gst-plugin-gtk4`, with their licence texts).
 11. Fails if any Mach-O file is under `Contents/Resources`, or if `otool` still shows a
     `/opt/homebrew` or `/usr/local` path, or an `@rpath` library that is not bundled, in any Mach-O
-    file. Also fails if any file in the bundle is named `liblzo2*` or links it.
+    file. Also fails if any file in the bundle is named `liblzo2*` or links it, if any Mach-O file is not
+    arm64 only, or (after `chmod -R a+rX`) if any file lacks the other-read bit.
 12. Signs the bundle ad hoc (`codesign --sign -`) and verifies the signature. Apple silicon will
     not run modified binaries without a signature. An ad-hoc signature carries no identity.
 

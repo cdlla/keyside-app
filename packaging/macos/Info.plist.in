@@ -11,20 +11,30 @@
 	<key>CFBundleExecutable</key>
 	<string>pikvm-desktop-viewer</string>
 	<key>CFBundleIconFile</key>
-	<string>@APP_NAME@</string>
+	<string>AppIcon</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
 	<key>CFBundleShortVersionString</key>
 	<string>@VERSION@</string>
 	<key>CFBundleVersion</key>
-	<string>@VERSION@</string>
+	<string>@BUILD@</string>
 	<key>LSMinimumSystemVersion</key>
-	<string>13.0</string>
-	<key>NSMicrophoneUsageDescription</key>
-	<string>@APP_NAME@ sends your microphone to the remote computer when you turn the microphone on.</string>
+	<string>@MIN_MACOS@</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>@APP_NAME@ sends your microphone to the remote computer when you turn the microphone on.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>@APP_NAME@ connects to the PiKVM devices you add, which are usually on your local network.</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>Copyright © Codilla. MIT OR Apache-2.0.</string>
 </dict>
 </plist>

@@ -27,6 +27,11 @@ ROOT="$(pwd)"
 
 die() { echo "make-app: $*" >&2; exit 1; }
 
+# CFBundleVersion: the store wants a number that rises with every upload. Checked before anything is built.
+BUILD="${APPSTORE_BUILD_NUMBER:-$(git rev-list --count HEAD)}"
+[[ "$BUILD" =~ ^[0-9]+$ ]] || die "APPSTORE_BUILD_NUMBER must be digits, got '$BUILD'"
+export BUILD
+
 # The version, the app name and the macOS bundle ID come from Cargo.toml; nothing is built here.
 METADATA="$(cargo metadata --no-deps --format-version 1 | ruby -rjson -e '
   p = JSON.parse(STDIN.read)["packages"].find { |x| x["name"] == "pikvm-desktop-viewer" } or abort "package not found"
@@ -362,12 +367,35 @@ for s in 16 32 128 256 512; do
   rsvg-convert -w "$s" -h "$s" "$ICON_SVG" -o "$ICONSET/icon_${s}x${s}.png"
   rsvg-convert -w $((s * 2)) -h $((s * 2)) "$ICON_SVG" -o "$ICONSET/icon_${s}x${s}@2x.png"
 done
-iconutil -c icns "$ICONSET" -o "$RES/$APP_NAME.icns"
+# The store needs a 1024 px image (icon_512x512@2x.png above) in the icns.
+iconutil -c icns "$ICONSET" -o "$RES/AppIcon.icns"
 
-echo "==> 9. Info.plist (version $VERSION)"
+# minos_of <macho>: the macOS version the file needs (LC_BUILD_VERSION minos, else LC_VERSION_MIN_MACOSX version).
+minos_of() {
+  otool -l "$1" | awk '
+    $1 == "cmd" { cmd = $2 }
+    cmd == "LC_BUILD_VERSION" && $1 == "minos" { print $2; exit }
+    cmd == "LC_VERSION_MIN_MACOSX" && $1 == "version" { print $2; exit }'
+}
+
+echo "==> 9. Info.plist (version $VERSION, build $BUILD)"
+# The minimum macOS is the highest any bundled Mach-O needs, so it cannot drift below what the libraries need.
+MIN_MACOS="$(
+  while IFS= read -r -d '' f; do
+    if [[ "$(file "$f")" == *Mach-O* ]]; then minos_of "$f"; fi
+  done < <(find "$STAGE" -type f \( -perm +111 -o -name '*.dylib' -o -name '*.so' \) -print0) |
+    sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1
+)"
+[[ "$MIN_MACOS" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]] || die "cannot work out the minimum macOS version (got '$MIN_MACOS')"
+export MIN_MACOS
+echo "minimum macOS: $MIN_MACOS"
 fill_template packaging/macos/Info.plist.in "$CONTENTS/Info.plist"
 plutil -lint "$CONTENTS/Info.plist" >/dev/null
 [ "$(plutil -extract CFBundleIdentifier raw "$CONTENTS/Info.plist")" = "$BUNDLE_ID" ] || die "Info.plist bundle id is not $BUNDLE_ID"
+
+echo "==> 9b. privacy manifest"
+cp packaging/macos/PrivacyInfo.xcprivacy "$RES/PrivacyInfo.xcprivacy"
+plutil -lint "$RES/PrivacyInfo.xcprivacy" >/dev/null
 
 echo "==> 10. THIRD-PARTY.md and the Rust crate notices"
 cp LICENSE-MIT LICENSE-APACHE "$LICENSES/"
@@ -413,6 +441,8 @@ while IFS= read -r -d '' f; do
   # and make the pipeline fail under pipefail, so a test could pass or fail for the wrong reason.
   kind="$(file "$f")"
   [[ "$kind" == *Mach-O* ]] || continue
+  archs="$(lipo -archs "$f")"
+  [ "$archs" = arm64 ] || { echo "make-app: $f is '$archs', not arm64 only" >&2; bad=1; }
   links="$(otool -L "$f" | sed 1d)"
   [[ "$links" != *liblzo2* ]] || { echo "make-app: lzo in the bundle: $f" >&2; bad=1; }
   hits="$(printf '%s\n' "$links" | grep -E "$BREW|/usr/local" || true)"
@@ -431,6 +461,13 @@ while IFS= read -r -d '' f; do
     [ -e "$FW/${ref#@rpath/}" ] || { echo "make-app: $f needs $ref, which is not in Frameworks" >&2; bad=1; }
   done
 done < <(find "$STAGE" -type f \( -perm +111 -o -name '*.dylib' -o -name '*.so' \) -print0)
+# The store's validator opens the bundle as another user: everything must be world-readable.
+chmod -R a+rX "$STAGE"
+unreadable="$(find "$STAGE" ! -perm -o=r)"
+if [ -n "$unreadable" ]; then
+  printf 'make-app: not readable by others:\n%s\n' "$unreadable" >&2
+  bad=1
+fi
 [ "$bad" = 0 ] || exit 1
 
 echo "==> 12. ad-hoc signature"
