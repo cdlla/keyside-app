@@ -29,7 +29,12 @@ What the script does, in order:
 
 0. Rebuilds cairo's script interpreter without lzo (`cairo-script-nolzo.sh`, see below), when
    Homebrew's copy links `liblzo2`.
-1. `cargo build --release -p pikvm-desktop-viewer`.
+1. `cargo build --release -p pikvm-desktop-viewer`, with `--remap-path-prefix` for the home folder,
+   Cargo's home, the Rust toolchain and the repository (to `/home`, `/cargo`, `/rustc` and `/build`).
+   The panic messages in the binary carry source paths, which would otherwise hold the home folder and
+   so the account name. The flags are added to `CARGO_ENCODED_RUSTFLAGS`, or to `RUSTFLAGS` if that is
+   the one set; either replaces `build.rustflags` from a Cargo config file. A release build with other
+   flags rebuilds everything once.
 2. Creates the bundle folders in Apple's layout: code goes in `Contents/MacOS`,
    `Contents/Frameworks` and `Contents/PlugIns`, and `Contents/Resources` holds no code.
 3. Copies the binary to `Contents/MacOS/pikvm-desktop-viewer`, the bundle's main executable.
@@ -76,7 +81,9 @@ What the script does, in order:
 11. Fails if any Mach-O file is under `Contents/Resources`, or if `otool` still shows a
     `/opt/homebrew` or `/usr/local` path, or an `@rpath` library that is not bundled, in any Mach-O
     file. Also fails if any file in the bundle is named `liblzo2*` or links it, if any Mach-O file is not
-    arm64 only, or (after `chmod -R a+rX`) if any file lacks the other-read bit.
+    arm64 only, or (after `chmod -R a+rX`) if any file lacks the other-read bit. Also fails if any
+    file in the bundle holds the home folder path or `/Users/<account>`
+    (`bundle_checks.py private-paths`, which prints only the count and the file names).
 12. Signs the bundle ad hoc (`codesign --sign -`) and verifies the signature. Apple silicon will
     not run modified binaries without a signature. An ad-hoc signature carries no identity.
 

@@ -56,7 +56,7 @@ open(dst, "w", encoding="utf-8").write(text)
 ' "$1" "$2"
 }
 
-for tool in cargo otool install_name_tool codesign iconutil rsvg-convert ruby python3 gst-inspect-1.0 gdk-pixbuf-query-loaders file realpath; do
+for tool in cargo rustc otool install_name_tool codesign iconutil rsvg-convert ruby python3 gst-inspect-1.0 gdk-pixbuf-query-loaders file realpath; do
   command -v "$tool" >/dev/null || die "missing tool: $tool"
 done
 [ -f "$ICON_SVG" ] || die "missing app icon: $ICON_SVG"
@@ -301,8 +301,26 @@ copy_deps() {
   add_rpath "$macho" "$(rpath_for "$macho")"
 }
 
-echo "==> 1. cargo build"
-cargo build --release -p pikvm-desktop-viewer
+echo "==> 1. cargo build (source paths under the home folder remapped)"
+# Panic messages carry the source paths of std and of every crate. Unmapped, they hold the home folder
+# (Cargo's registry, rustup's toolchain, the repository), and so the account name. Each of these gets a
+# neutral prefix; rustc applies the last prefix that matches, so the home folder itself is the fallback.
+# Step 11 refuses a bundle that still holds the home folder path.
+# The flags go in CARGO_ENCODED_RUSTFLAGS, which keeps paths with spaces whole. They are added to the
+# caller's CARGO_ENCODED_RUSTFLAGS or, failing that, RUSTFLAGS (Cargo reads only one of them, and either
+# one replaces build.rustflags from a Cargo config file). Other flags than last time rebuild everything once.
+[ -n "${HOME:-}" ] || die "HOME is not set"
+SYSROOT="$(rustc --print sysroot)" || die "rustc --print sysroot failed"
+REMAPS=("$HOME=/home" "${CARGO_HOME:-$HOME/.cargo}=/cargo" "$SYSROOT=/rustc" "$ROOT=/build")
+[ "$(pwd -P)" = "$ROOT" ] || REMAPS+=("$(pwd -P)=/build")
+if [ -n "${CARGO_ENCODED_RUSTFLAGS+set}" ]; then
+  RUST_FLAGS="$CARGO_ENCODED_RUSTFLAGS"
+else
+  read -ra words <<< "${RUSTFLAGS:-}"
+  RUST_FLAGS="$(IFS=$'\x1f'; echo "${words[*]+"${words[*]}"}")"
+fi
+for r in "${REMAPS[@]}"; do RUST_FLAGS="${RUST_FLAGS:+$RUST_FLAGS$'\x1f'}--remap-path-prefix=$r"; done
+CARGO_ENCODED_RUSTFLAGS="$RUST_FLAGS" cargo build --release -p pikvm-desktop-viewer
 
 echo "==> 2. bundle folders (staged in $STAGE)"
 # Apple's layout: code in MacOS, Frameworks and PlugIns; Resources holds no code.
@@ -427,7 +445,7 @@ packaging/third-party-crates.sh "$LICENSES/rust-crates"
   sort "$WORK/third-party-rows"
 } > "$THIRD_PARTY"
 
-echo "==> 11. no Homebrew paths left, no code in Resources, no lzo"
+echo "==> 11. no Homebrew or home folder paths left, no code in Resources, no lzo"
 bad=0
 while IFS= read -r -d '' f; do
   echo "make-app: lzo in the bundle: $f" >&2; bad=1
@@ -461,6 +479,8 @@ while IFS= read -r -d '' f; do
     [ -e "$FW/${ref#@rpath/}" ] || { echo "make-app: $f needs $ref, which is not in Frameworks" >&2; bad=1; }
   done
 done < <(find "$STAGE" -type f \( -perm +111 -o -name '*.dylib' -o -name '*.so' \) -print0)
+# The home folder path names the account. No file may hold it; only the count and the file names are shown.
+python3 -I packaging/macos/bundle_checks.py private-paths --home "$HOME" --user "$(id -un)" "$STAGE" || bad=1
 # The store's validator opens the bundle as another user: everything must be world-readable.
 chmod -R a+rX "$STAGE"
 unreadable="$(find "$STAGE" ! -perm -o=r)"
