@@ -417,11 +417,12 @@ impl VideoPipeline {
     }
 
     /// Answers leg `leg`'s WebRTC offer on its branch: sets the remote offer (STUN server `stun`), creates and sets
-    /// the answer, and reports the answer, local candidates and failures through `out`. Ignored unless the
-    /// current branch is the WebRTC branch of `leg` and hasn't answered yet.
-    pub fn webrtc_offer(&self, leg: LegId, sdp: &str, stun: Option<&str>, out: WebRtcOut) {
+    /// the answer, and reports the answer, local candidates and failures through `out`. `mic` is whether the leg
+    /// asked for the microphone (the session's `sent.mic`); it is sent when the offer takes it too. Ignored unless
+    /// the current branch is the WebRTC branch of `leg` and hasn't answered yet.
+    pub fn webrtc_offer(&self, leg: LegId, sdp: &str, stun: Option<&str>, mic: bool, out: WebRtcOut) {
         match self.shared.peer(leg) {
-            Some(peer) => peer.offer(sdp, stun, out),
+            Some(peer) => peer.offer(sdp, stun, mic, out),
             None => {
                 let failed = self.shared.failed_webrtc.lock().unwrap_or_else(PoisonError::into_inner).clone();
                 if let Some(reason) = offer_failure(failed.as_ref(), leg) {
@@ -541,7 +542,7 @@ mod branch_audio_tests {
     use fake_kvmd::skip::{Need, skip};
 
     use super::*;
-    use crate::audio::{AUDIO_SINK, OUT_BIN, VOLUME, audio_support};
+    use crate::audio::{AUDIO_SINK, MIC_BIN, OUT_BIN, VOLUME, audio_support};
 
     /// GStreamer with the WebRTC and Opus plugins (and an H.264 decoder); otherwise skips.
     fn ready(test: &str) -> bool {
@@ -706,6 +707,35 @@ mod branch_audio_tests {
         );
         assert!(!faults.iter().any(|f| matches!(f, PipelineFault::Video(_))), "no video fault: {faults:?}");
         drop(faults);
+        p.stop();
+    }
+
+    #[test]
+    fn replacing_the_branch_removes_the_mic() {
+        if !ready("replacing_the_branch_removes_the_mic") {
+            return;
+        }
+        let p = pipeline_with(AudioIo::for_tests());
+        let leg = LegId::for_test(1);
+        p.set_branch(StreamKind::WebRtc, leg).unwrap();
+        p.play().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let out = WebRtcOut {
+            answer: Box::new(move |sdp| {
+                let _ = tx.send(sdp);
+            }),
+            candidate: Box::new(|_, _| {}),
+            done: Box::new(|| {}),
+            failed: Box::new(|_| {}),
+        };
+        let offer = webrtc::tests::ustreamer_offer(Some("sendrecv"));
+        p.webrtc_offer(leg, &offer, None, true, out);
+        rx.recv_timeout(Duration::from_secs(10)).expect("an answer");
+        let mic = bin(&p).by_name(MIC_BIN).expect("the microphone bin is in the pipeline");
+
+        p.set_branch(StreamKind::WebRtc, LegId::for_test(2)).unwrap();
+        assert!(bin(&p).by_name(MIC_BIN).is_none(), "the microphone bin is removed with its branch");
+        assert_eq!(mic.current_state(), gst::State::Null, "the microphone is closed");
         p.stop();
     }
 

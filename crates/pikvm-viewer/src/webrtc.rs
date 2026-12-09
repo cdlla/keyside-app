@@ -12,6 +12,7 @@ use kvmd_client::session::{LegId, SessionEvent, SessionHandle};
 use tracing::{debug, warn};
 
 use crate::audio::{self, AudioIo, PipelineFault};
+use crate::sdp_audio::{OfferAudio, offer_audio};
 use crate::video::VideoPipeline;
 
 /// The reason reported when the WebRTC peer gives up.
@@ -69,15 +70,24 @@ pub fn on_session_event(
     send: impl Fn(WebRtcSignal) + Clone + Send + Sync + 'static,
 ) {
     match ev {
-        SessionEvent::WebRtcOffer { leg, sdp, stun, .. } => {
+        SessionEvent::WebRtcOffer { leg, sdp, stun, sent, .. } => {
             debug!("WebRTC offer: {sdp}");
-            pipeline.webrtc_offer(*leg, sdp, stun.as_deref(), WebRtcOut::signals(*leg, send));
+            pipeline.webrtc_offer(*leg, sdp, stun.as_deref(), sent.mic, WebRtcOut::signals(*leg, send));
         }
         SessionEvent::WebRtcCandidate { leg, mline, candidate } => {
             pipeline.webrtc_remote_candidate(*leg, *mline, candidate);
         }
         _ => {}
     }
+}
+
+/// The offer's audio m-line to send the microphone on: only when the user asked for the mic (`want_mic`) and
+/// the device takes audio there (`recvonly` or `sendrecv`).
+pub(crate) fn mic_plan(want_mic: bool, sdp: &str) -> Option<OfferAudio> {
+    if !want_mic {
+        return None;
+    }
+    offer_audio(sdp).filter(|a| a.direction.device_receives())
 }
 
 /// `stun:host:port` (as kvmd sends it) in `webrtcbin`'s `stun://host:port` form.
@@ -114,8 +124,8 @@ pub(crate) struct Peer {
     audio: BranchAudio,
     /// The playback bin ([`audio::OUT_BIN`]) once the Opus pad has appeared.
     audio_out: Mutex<Option<gst::Bin>>,
-    /// Elements added to the pipeline for `webrtcbin`'s pads (the playback bin, fallback fakesinks), removed
-    /// with the branch. Its lock also orders adding them against [`Peer::take_extra`].
+    /// Elements added to the pipeline for `webrtcbin`'s pads (the playback bin, fallback fakesinks, the
+    /// microphone bin), removed with the branch. Its lock also orders adding them against [`Peer::take_extra`].
     extra: Mutex<Vec<gst::Element>>,
 }
 
@@ -256,13 +266,71 @@ impl Peer {
         std::mem::take(&mut *extra)
     }
 
-    /// Answers `sdp`; only the first offer is answered (a branch serves one leg).
-    pub(crate) fn offer(&self, sdp: &str, stun: Option<&str>, out: WebRtcOut) {
+    /// Answers `sdp`, sending the microphone when `mic` (the user asked for it) and the offer takes it; only
+    /// the first offer is answered (a branch serves one leg).
+    pub(crate) fn offer(self: &Arc<Self>, sdp: &str, stun: Option<&str>, mic: bool, out: WebRtcOut) {
         if self.answered.swap(true, Ordering::SeqCst) {
             debug!("ignoring a second WebRTC offer on one branch");
             return;
         }
-        answer(&self.webrtcbin, sdp, stun, out, self.stopping.clone());
+        let mic = mic_plan(mic, sdp).map(|a| (a, Arc::downgrade(self)));
+        answer(&self.webrtcbin, sdp, stun, mic, out, self.stopping.clone());
+    }
+
+    /// Adds the microphone bin on the offer's audio m-line `a` (after the offer is set, before the answer is
+    /// created). On failure nothing stays added, a microphone fault is reported, and the answer goes without it.
+    fn add_mic(&self, a: OfferAudio) {
+        // Held while adding, as in `on_pad`: nothing is added once the branch stops.
+        let mut extra = self.extra.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.stopping.load(Ordering::SeqCst) {
+            return debug!("not adding the microphone: the branch is stopping");
+        }
+        let Some(parent) = self.webrtcbin.parent().and_then(|p| p.downcast::<gst::Bin>().ok()) else {
+            return debug!("not adding the microphone: the branch is out of the pipeline");
+        };
+        match self.link_mic(&parent, a) {
+            Ok(bin) => extra.push(bin.upcast()),
+            Err(e) => {
+                warn!("can't send the microphone: {e:#}");
+                (self.audio.faults)(PipelineFault::Mic(format!("{e:#}")));
+            }
+        }
+    }
+
+    /// Sets the audio transceiver of m-line `a.mline` to send (spec 5.4: before the pad, which `webrtcbin`
+    /// refuses for a `recvonly` transceiver), adds the microphone bin to `parent`, links it to `sink_<mline>`
+    /// and starts it. On failure the bin, the pad and the direction are undone.
+    fn link_mic(&self, parent: &gst::Bin, a: OfferAudio) -> Result<gst::Bin> {
+        use gst_webrtc::WebRTCRTPTransceiverDirection as Dir;
+        let wb = &self.webrtcbin;
+        let transceiver = (0..)
+            .map_while(|i: i32| wb.emit_by_name::<Option<gst_webrtc::WebRTCRTPTransceiver>>("get-transceiver", &[&i]))
+            .find(|t| t.mlineindex() == a.mline)
+            .ok_or_else(|| anyhow!("no transceiver for the audio m-line {}", a.mline))?;
+        let before = transceiver.property::<Dir>("direction");
+        let bin = audio::mic_bin(&self.audio.io, a.pt)?;
+        parent.add(&bin)?;
+        let mut pad = None;
+        let started = (|| {
+            transceiver
+                .set_property("direction", if a.direction.device_sends() { Dir::Sendrecv } else { Dir::Sendonly });
+            let name = format!("sink_{}", a.mline);
+            let sink = wb.request_pad_simple(&name).ok_or_else(|| anyhow!("webrtcbin refused pad {name}"))?;
+            let src = bin.static_pad("src").ok_or_else(|| anyhow!("the microphone bin has no src pad"))?;
+            pad = Some(sink.clone());
+            src.link(&sink).map_err(|e| anyhow!("linking the microphone: {e:?}"))?;
+            bin.sync_state_with_parent().map_err(|_| anyhow!("couldn't start the microphone"))
+        })();
+        if let Err(e) = started {
+            let _ = bin.set_state(gst::State::Null);
+            let _ = parent.remove(&bin);
+            if let Some(pad) = pad {
+                wb.release_request_pad(&pad);
+            }
+            transceiver.set_property("direction", before);
+            return Err(e);
+        }
+        Ok(bin)
     }
 
     /// The branch is going away; whatever the connection does from now on is not reported.
@@ -279,9 +347,17 @@ impl Peer {
     }
 }
 
-/// Answers `sdp` on `webrtcbin`: sets the remote offer, creates and sets the answer (handed to `out.answer`
-/// before it is set, so it precedes every local candidate), and forwards local candidates and failures.
-fn answer(webrtcbin: &gst::Element, sdp: &str, stun: Option<&str>, out: WebRtcOut, stopping: Arc<AtomicBool>) {
+/// Answers `sdp` on `webrtcbin`: sets the remote offer, adds the microphone on the offer's audio m-line when
+/// `mic` says so (through its peer), creates and sets the answer (handed to `out.answer` before it is set, so
+/// it precedes every local candidate), and forwards local candidates and failures.
+fn answer(
+    webrtcbin: &gst::Element,
+    sdp: &str,
+    stun: Option<&str>,
+    mic: Option<(OfferAudio, std::sync::Weak<Peer>)>,
+    out: WebRtcOut,
+    stopping: Arc<AtomicBool>,
+) {
     let out = Arc::new(out);
     let failed = Arc::new(AtomicBool::new(false));
     let fail = {
@@ -362,8 +438,12 @@ fn answer(webrtcbin: &gst::Element, sdp: &str, stun: Option<&str>, out: WebRtcOu
             return fail(&format!("setting the offer: {why}"));
         }
         let Some(wb) = wb.upgrade() else { return };
-        // The microphone goes in here, before `create-answer` (spec 5.4): the audio transceiver's direction,
-        // then the mic bin into `sink_<mline>`.
+        // Before `create-answer` (spec 5.4), so the answer's audio m-line sends.
+        if let Some((a, peer)) = &mic
+            && let Some(peer) = peer.upgrade()
+        {
+            peer.add_mic(*a);
+        }
         let weak = wb.downgrade();
         let on_answer = gst::Promise::with_change_func(move |reply| {
             let answer = reply_ok(reply).and_then(|s| {
@@ -414,8 +494,132 @@ fn reply_ok(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A ustreamer-shaped offer (sdp.c): H.264 video at m-line 0, then Opus audio with `audio_dir` if any.
+    pub(crate) fn ustreamer_offer(audio_dir: Option<&str>) -> String {
+        const ICE: &str = "a=ice-ufrag:abcd\r\na=ice-pwd:abcdefghijklmnopqrstuvwx\r\n\
+            a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n\
+            a=setup:actpass\r\n";
+        let bundle = if audio_dir.is_some() { "0 a" } else { "0" };
+        let mut sdp = format!(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=PiKVM\r\nt=0 0\r\na=group:BUNDLE {bundle}\r\n\
+             m=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\na=sendonly\r\na=rtcp-mux\r\n{ICE}\
+             a=rtpmap:96 H264/90000\r\na=fmtp:96 profile-level-id=42E01F;packetization-mode=1\r\n"
+        );
+        if let Some(d) = audio_dir {
+            sdp.push_str(&format!(
+                "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=mid:a\r\na={d}\r\na=rtcp-mux\r\n{ICE}\
+                 a=rtpmap:111 OPUS/48000/2\r\na=fmtp:111 sprop-stereo=1\r\n"
+            ));
+        }
+        sdp
+    }
+
+    #[test]
+    fn mic_plan_needs_both_gates() {
+        assert_eq!(mic_plan(false, &ustreamer_offer(Some("sendrecv"))), None);
+        assert_eq!(mic_plan(true, &ustreamer_offer(Some("sendonly"))), None);
+        assert_eq!(mic_plan(true, &ustreamer_offer(Some("inactive"))), None);
+        assert_eq!(mic_plan(true, &ustreamer_offer(Some("recvonly"))).map(|a| a.mline), Some(1));
+        assert_eq!(mic_plan(true, &ustreamer_offer(Some("sendrecv"))).map(|a| (a.mline, a.pt)), Some((1, 111)));
+        assert_eq!(mic_plan(true, &ustreamer_offer(None)), None);
+    }
+
+    /// A WebRTC branch in a playing pipeline, as the viewer builds it, with `io` for sound and the faults it
+    /// reports; `None` (after the skip line) without the WebRTC/Opus plugins or an H.264 decoder.
+    type Seen = Arc<Mutex<Vec<PipelineFault>>>;
+
+    fn peer_with(test: &str, io: AudioIo) -> Option<(gst::Pipeline, Arc<Peer>, Seen)> {
+        gst::init().unwrap();
+        let has = |n: &str| gst::ElementFactory::find(n).is_some();
+        let Some(decoder) =
+            crate::video::pick_decoder(None, has).filter(|_| audio::audio_support() && has("webrtcbin"))
+        else {
+            fake_kvmd::skip::skip(test, fake_kvmd::skip::Need::GstElements, "WebRTC/Opus plugins or H.264 decoder");
+            return None;
+        };
+        let faults = Arc::new(Mutex::new(Vec::new()));
+        let seen = faults.clone();
+        let audio = BranchAudio { io, muted: Arc::default(), faults: Arc::new(move |f| seen.lock().unwrap().push(f)) };
+        let (peer, elements) = build(&decoder, audio).unwrap();
+        let pipeline = gst::Pipeline::new();
+        pipeline.add_many(&elements).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        Some((pipeline, peer, faults))
+    }
+
+    /// Drives `Peer::offer` with `offer` (no peer on the other side, no UDP traffic) and returns the answer.
+    fn answer_of(peer: &Arc<Peer>, offer: &str, mic: bool) -> String {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let out = WebRtcOut {
+            answer: Box::new(move |sdp| {
+                let _ = tx.send(sdp);
+            }),
+            candidate: Box::new(|_, _| {}),
+            done: Box::new(|| {}),
+            failed: Box::new(|why| panic!("WebRTC failed: {why}")),
+        };
+        peer.offer(offer, None, mic, out);
+        rx.recv_timeout(std::time::Duration::from_secs(10)).expect("an answer")
+    }
+
+    /// The direction attribute of the answer's audio section.
+    fn audio_direction(answer: &str) -> String {
+        let section = answer.split("\r\nm=").find(|s| s.starts_with("audio ")).expect("an audio section");
+        let found = section
+            .lines()
+            .filter_map(|l| l.strip_prefix("a="))
+            .find(|a| ["sendrecv", "sendonly", "recvonly", "inactive"].contains(a));
+        found.unwrap_or("sendrecv").to_owned()
+    }
+
+    #[test]
+    fn answer_sends_the_mic_on_the_offers_audio_mline() {
+        for (offer_dir, want) in [("sendrecv", "sendrecv"), ("recvonly", "sendonly")] {
+            let Some((pipeline, peer, faults)) =
+                peer_with("answer_sends_the_mic_on_the_offers_audio_mline", AudioIo::for_tests())
+            else {
+                return;
+            };
+            let answer = answer_of(&peer, &ustreamer_offer(Some(offer_dir)), true);
+            assert_eq!(audio_direction(&answer), want, "offer {offer_dir}: {answer}");
+            let mic = pipeline.by_name(audio::MIC_BIN).expect("the microphone bin is in the pipeline");
+            assert!(mic.static_pad("src").unwrap().is_linked(), "linked to webrtcbin");
+            assert!(faults.lock().unwrap().is_empty(), "{:?}", faults.lock().unwrap());
+            pipeline.set_state(gst::State::Null).unwrap();
+        }
+    }
+
+    #[test]
+    fn answer_without_the_mic_only_receives() {
+        let Some((pipeline, peer, _)) = peer_with("answer_without_the_mic_only_receives", AudioIo::for_tests()) else {
+            return;
+        };
+        let answer = answer_of(&peer, &ustreamer_offer(Some("sendrecv")), false);
+        assert_eq!(audio_direction(&answer), "recvonly", "{answer}");
+        assert!(pipeline.by_name(audio::MIC_BIN).is_none());
+        pipeline.set_state(gst::State::Null).unwrap();
+    }
+
+    #[test]
+    fn mic_that_cant_start_is_removed_reported_and_left_out() {
+        // `filesrc` without a location fails to start, as an unopenable microphone does. No device involved.
+        let io = AudioIo { sink: "fakesink".into(), mic: "filesrc".into() };
+        let Some((pipeline, peer, faults)) = peer_with("mic_that_cant_start_is_removed_reported_and_left_out", io)
+        else {
+            return;
+        };
+        let answer = answer_of(&peer, &ustreamer_offer(Some("sendrecv")), true);
+        assert_eq!(audio_direction(&answer), "recvonly", "answered without the mic: {answer}");
+        assert!(pipeline.by_name(audio::MIC_BIN).is_none(), "the failed microphone bin is removed");
+        assert!(peer.take_extra().is_empty());
+        let faults = faults.lock().unwrap();
+        assert!(matches!(faults.as_slice(), [PipelineFault::Mic(_)]), "one microphone fault: {faults:?}");
+        drop(faults);
+        pipeline.set_state(gst::State::Null).unwrap();
+    }
 
     #[test]
     fn stun_url_gets_webrtcbin_form() {

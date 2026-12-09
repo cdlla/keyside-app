@@ -1,5 +1,6 @@
 //! End to end: the fake's WebRTC sender with its Opus tone, played by the viewer's WebRTC branch into a
-//! `fakesink` (`VideoPipeline::new_with_sink` never opens a real sound device).
+//! `fakesink`, and the viewer's microphone (a live `audiotestsrc`) counted by the fake: `VideoPipeline::new_with_sink`
+//! never opens a real sound device or microphone.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
@@ -36,7 +37,7 @@ fn can_run(test: &str) -> bool {
 /// A WebRTC session with sound against a fake with an Opus track, decoded into an appsink that counts frames.
 struct Rig {
     rt: tokio::runtime::Runtime,
-    _fake: FakeKvmd,
+    fake: FakeKvmd,
     p: VideoPipeline,
     handle: SessionHandle,
     tx: mpsc::Sender<Msg>,
@@ -44,18 +45,20 @@ struct Rig {
     frames: Arc<AtomicUsize>,
     /// `StreamStarting` events seen so far.
     starts: usize,
+    /// `WebRtcOffer` events seen so far.
+    offers: usize,
 }
 
 impl Rig {
     fn start() -> Rig {
+        Rig::start_with(JanusOptions { audio: true, ..Default::default() })
+    }
+
+    /// Against a fake whose Janus has `janus`.
+    fn start_with(janus: JanusOptions) -> Rig {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let fake = rt
-            .block_on(FakeKvmd::start(FakeOptions {
-                webrtc_media: true,
-                janus: JanusOptions { audio: true, ..Default::default() },
-                ..Default::default()
-            }))
-            .unwrap();
+        let fake =
+            rt.block_on(FakeKvmd::start(FakeOptions { webrtc_media: true, janus, ..Default::default() })).unwrap();
         let sink = gst_app::AppSink::builder().caps(&gst::Caps::builder("video/x-raw").build()).sync(false).build();
         let frames = Arc::new(AtomicUsize::new(0));
         let count = frames.clone();
@@ -90,7 +93,7 @@ impl Rig {
             }),
         );
         p.set_frame_reporter(handle.frame_reporter());
-        Rig { rt, _fake: fake, p, handle, tx, rx, frames, starts: 0 }
+        Rig { rt, fake, p, handle, tx, rx, frames, starts: 0, offers: 0 }
     }
 
     /// Routes signalling as the viewer's main loop does (copied from `tests/webrtc_decode.rs`) until `done`
@@ -110,6 +113,7 @@ impl Rig {
                     // Keep the test offline: loopback ICE doesn't need the fake's public STUN server.
                     if let SessionEvent::WebRtcOffer { stun, .. } = &mut ev {
                         *stun = None;
+                        self.offers += 1;
                     }
                     let signals = self.tx.clone();
                     on_session_event(&self.p, &ev, move |s| {
@@ -175,5 +179,19 @@ fn muting_keeps_the_stream() {
     let frames = rig.frames();
     rig.run_until(Duration::from_secs(5), "video stopped after muting", |r| r.frames() >= frames + 5);
     assert_eq!(rig.starts, starts, "muting restarted the stream");
+    rig.stop();
+}
+
+#[test]
+fn webrtc_mic_reaches_the_fake() {
+    if !can_run("webrtc_mic_reaches_the_fake") {
+        return;
+    }
+    let mut rig = Rig::start_with(JanusOptions { audio: true, mic: true, ..Default::default() });
+    rig.run_until(Duration::from_secs(10), "no offer", |r| r.offers >= 1);
+    // Turning the mic on restarts the leg; its offer is answered with the microphone.
+    rig.handle.set_mic(true);
+    rig.run_until(Duration::from_secs(10), "fewer than 10 mic buffers at the fake", |r| r.fake.mic_buffers() >= 10);
+    assert!(rig.offers >= 2, "the mic came with a new leg");
     rig.stop();
 }

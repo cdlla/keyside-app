@@ -86,6 +86,41 @@ pub(crate) fn output_bin(io: &AudioIo, muted: bool) -> Result<gst::Bin> {
     Ok(bin)
 }
 
+/// The microphone bin [`MIC_BIN`]: `<io.mic> ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=1 !
+/// opusenc ! rtpopuspay ! application/x-rtp` (mono Opus at 64 kbit/s in 20 ms voice frames, payload type `pt`),
+/// with a ghost `src` pad for the RTP. A test tone (`audiotestsrc`) is made live, as a microphone is.
+pub(crate) fn mic_bin(io: &AudioIo, pt: u8) -> Result<gst::Bin> {
+    let make = |factory: &str| {
+        gst::ElementFactory::make(factory).build().with_context(|| format!("needs GStreamer element {factory}"))
+    };
+    let src = make(&io.mic)?;
+    if io.mic == "audiotestsrc" {
+        src.set_property("is-live", true);
+    }
+    let raw = gst::Caps::builder("audio/x-raw").field("rate", 48000i32).field("channels", 1i32).build();
+    let raw = gst::ElementFactory::make("capsfilter").property("caps", raw).build()?;
+    let enc = make("opusenc")?;
+    enc.set_property("bitrate", 64000i32);
+    enc.set_property_from_str("frame-size", "20");
+    enc.set_property_from_str("audio-type", "voice");
+    let pay = make("rtpopuspay")?;
+    pay.set_property("pt", u32::from(pt));
+    let rtp = gst::Caps::builder("application/x-rtp")
+        .field("media", "audio")
+        .field("encoding-name", "OPUS")
+        .field("clock-rate", 48000i32)
+        .field("payload", i32::from(pt))
+        .build();
+    let rtp = gst::ElementFactory::make("capsfilter").property("caps", rtp).build()?;
+    let elements = [src, make("audioconvert")?, make("audioresample")?, raw, enc, pay, rtp];
+    let bin = gst::Bin::with_name(MIC_BIN);
+    bin.add_many(&elements)?;
+    gst::Element::link_many(&elements)?;
+    let pad = elements[6].static_pad("src").context("capsfilter has no src pad")?;
+    bin.add_pad(&gst::GhostPad::builder_with_target(&pad)?.name("src").build())?;
+    Ok(bin)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -145,6 +180,55 @@ mod tests {
             assert!(!sink.property::<bool>("sync"), "the test sink doesn't sync");
             assert!(bin.static_pad("sink").is_some(), "a ghost sink pad");
         }
+    }
+
+    #[test]
+    fn mic_bin_sends_mono_opus_with_the_offer_pt() {
+        if !opus_ready("mic_bin_sends_mono_opus_with_the_offer_pt") {
+            return;
+        }
+        let bin = mic_bin(&AudioIo::for_tests(), 109).unwrap();
+        assert_eq!(bin.name(), MIC_BIN);
+        let by_factory = |f: &str| {
+            bin.iterate_elements()
+                .into_iter()
+                .flatten()
+                .find(|e| e.factory().is_some_and(|x| x.name() == f))
+                .unwrap_or_else(|| panic!("no {f}"))
+        };
+        assert!(by_factory("audiotestsrc").property::<bool>("is-live"), "the test tone is live");
+        let enc = by_factory("opusenc");
+        assert_eq!(enc.property::<i32>("bitrate"), 64000);
+        assert_eq!(enc.property_value("frame-size").serialize().unwrap().as_str(), "20");
+        assert_eq!(enc.property_value("audio-type").serialize().unwrap().as_str(), "voice");
+        assert_eq!(by_factory("rtpopuspay").property::<u32>("pt"), 109);
+
+        // Runs without a peer: the RTP leaving the ghost pad is mono 48 kHz Opus with payload type 109.
+        let pipeline = gst::Pipeline::new();
+        let sink = gst::ElementFactory::make("fakesink").property("sync", false).build().unwrap();
+        pipeline.add(&bin).unwrap();
+        pipeline.add(&sink).unwrap();
+        bin.link(&sink).unwrap();
+        let pad = sink.static_pad("sink").unwrap();
+        let buffers = Arc::new(AtomicUsize::new(0));
+        let count = buffers.clone();
+        pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            count.fetch_add(1, Ordering::SeqCst);
+            gst::PadProbeReturn::Ok
+        });
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while buffers.load(Ordering::SeqCst) < 5 {
+            assert!(Instant::now() < deadline, "only {} RTP buffers", buffers.load(Ordering::SeqCst));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let caps = pad.current_caps().expect("negotiated caps");
+        let s = caps.structure(0).unwrap();
+        assert_eq!(s.name(), "application/x-rtp");
+        assert_eq!(s.get::<i32>("payload").unwrap(), 109);
+        assert_eq!(s.get::<i32>("clock-rate").unwrap(), 48000);
+        assert_eq!(s.get::<&str>("encoding-name").unwrap(), "OPUS");
+        pipeline.set_state(gst::State::Null).unwrap();
     }
 
     /// The bin decodes Opus RTP to 48 kHz stereo and keeps flowing while muted (no WebRTC, no UDP, no device).
