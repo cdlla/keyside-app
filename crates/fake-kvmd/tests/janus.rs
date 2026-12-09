@@ -356,6 +356,57 @@ async fn janus_audio_offer() {
     assert!(sdp.contains("H264/90000"), "{sdp}");
 }
 
+fn av_opts(audio: bool, mic: bool) -> FakeOptions {
+    FakeOptions { janus: JanusOptions { audio, mic, ..Default::default() }, ..Default::default() }
+}
+
+async fn watch_offer(ws: &mut Ws, h: &Handles, tx: &str, audio: bool, mic: bool) -> String {
+    let body = json!({"request":"watch","params":{"orientation":0,"audio":audio,"mic":mic,"camera":false}});
+    let w = plugin(ws, h, tx, body).await;
+    w["jsep"]["sdp"].as_str().unwrap().to_string()
+}
+
+fn audio_section(sdp: &str) -> Option<&str> {
+    sdp.find("m=audio").map(|i| &sdp[i..])
+}
+
+#[tokio::test]
+async fn janus_mic_feature() {
+    for mic in [true, false] {
+        let (_fake, mut ws, h) = start(av_opts(false, mic)).await;
+        let f = plugin(&mut ws, &h, "t3", json!({"request":"features"})).await;
+        assert_eq!(f["plugindata"]["data"]["result"]["features"]["mic"], mic);
+    }
+}
+
+#[tokio::test]
+async fn canned_offer_direction_follows_watch() {
+    let (_fake, mut ws, h) = start(av_opts(true, true)).await;
+    for (i, (audio, mic, dir)) in
+        [(true, true, "a=sendrecv"), (true, false, "a=sendonly"), (false, true, "a=recvonly")].into_iter().enumerate()
+    {
+        let sdp = watch_offer(&mut ws, &h, &format!("w{i}"), audio, mic).await;
+        let section = audio_section(&sdp).unwrap_or_else(|| panic!("no m=audio for ({audio}, {mic}): {sdp}"));
+        assert!(section.contains(dir), "({audio}, {mic}) wants {dir}: {sdp}");
+        assert!(sdp.contains("a=group:BUNDLE 0 a\r\n"), "{sdp}");
+    }
+    let sdp = watch_offer(&mut ws, &h, "w3", false, false).await;
+    assert!(!sdp.contains("m=audio"), "{sdp}");
+    assert!(sdp.contains("a=group:BUNDLE 0\r\n"), "{sdp}");
+}
+
+#[tokio::test]
+async fn canned_audio_section_mirrors_ustreamer() {
+    let (_fake, mut ws, h) = start(av_opts(true, false)).await;
+    let sdp = watch_offer(&mut ws, &h, "t3", true, false).await;
+    let section = audio_section(&sdp).unwrap_or_else(|| panic!("no m=audio: {sdp}"));
+    for line in ["a=mid:a", "a=rtpmap:111 OPUS/48000/2", "a=fmtp:111 sprop-stereo=1"] {
+        assert!(section.contains(line), "{line}: {sdp}");
+    }
+    // The video section keeps mid 0 and comes first.
+    assert!(sdp.find("a=mid:0").unwrap() < sdp.find("m=audio").unwrap(), "{sdp}");
+}
+
 #[tokio::test]
 async fn custom_offer_sdp_is_used() {
     let (_fake, mut ws, h) =

@@ -13,7 +13,7 @@ use tokio::time::{Instant, timeout};
 use super::{LegId, OnEvent, SessionEvent, backoff_delay};
 use crate::Error;
 use crate::auth::AuthToken;
-use crate::janus::{WebRtcCtl, WebRtcEvent, run_webrtc, stun_for};
+use crate::janus::{AvRequest, WebRtcCtl, WebRtcEvent, run_webrtc, stun_for};
 use crate::media::{FrameSink, MediaCtl, run_media};
 use crate::mjpeg::run_mjpeg;
 use crate::stream::{FrameKind, PolicyStep, StreamKind, StreamMode, StreamPolicy};
@@ -133,7 +133,8 @@ impl Leg {
     }
 
     fn spawn(id: LegId, kind: StreamKind, env: &LegEnv, sink: &SharedSink, emit: &OnEvent, wake: &Arc<Notify>) -> Leg {
-        let (ep, pin, token, timing, audio) = (env.ep.clone(), env.pin, env.token.clone(), env.timing, env.audio);
+        let (ep, pin, token, timing) = (env.ep.clone(), env.pin, env.token.clone(), env.timing);
+        let want = AvRequest { audio: env.audio, mic: false };
         let events_on = Arc::new(AtomicBool::new(true));
         let offered = Arc::new(Mutex::new(None));
         let mut sink = sink.clone();
@@ -160,8 +161,8 @@ impl Leg {
                             return;
                         }
                         match ev {
-                            WebRtcEvent::Offer { sdp, stun, audio_available } => {
-                                tracing::debug!("webrtc offer (audio {audio_available}): {sdp}");
+                            WebRtcEvent::Offer { sdp, stun, features, sent } => {
+                                tracing::debug!("webrtc offer (features {features:?}, sent {sent:?}): {sdp}");
                                 *offered.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
                                 wake.notify_one();
                                 emit(SessionEvent::WebRtcOffer { leg: id, sdp, stun: stun_for(&host, stun) });
@@ -172,7 +173,7 @@ impl Leg {
                             WebRtcEvent::Started => tracing::debug!("webrtc started"),
                         }
                     };
-                    run_webrtc(&ep, &pin, token.as_ref(), timing, audio, &mut rx, &mut on_event).await
+                    run_webrtc(&ep, &pin, token.as_ref(), timing, want, &mut rx, &mut on_event).await
                 });
                 (LegCtl::WebRtc(tx), task)
             }

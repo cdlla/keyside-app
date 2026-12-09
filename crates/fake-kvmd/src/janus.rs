@@ -30,6 +30,8 @@ pub struct JanusOptions {
     pub fail_attach: bool,
     /// Report `features.audio` and add an Opus m-line to the canned offer.
     pub audio: bool,
+    /// Report `features.mic` and accept a mic in the offer's audio section.
+    pub mic: bool,
     /// Acknowledge `watch` but never send the offer.
     pub stall_watch: bool,
     /// Accept the upgrade without selecting the `janus-protocol` subprotocol.
@@ -92,23 +94,32 @@ impl Drop for SessionGuard<'_> {
     }
 }
 
-fn canned_offer(audio: bool) -> String {
-    let mut sdp = String::from(
-        "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=PiKVM Fake\r\nt=0 0\r\na=group:BUNDLE 0\r\n\
+const ICE_DTLS: &str = "a=ice-ufrag:fakeufrag\r\na=ice-pwd:fakeicepwdfakeicepwdfake\r\n\
+     a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n\
+     a=setup:actpass\r\n";
+
+/// The offer without real media. `audio`/`mic` are what the watch asked for, ANDed with the options; the audio
+/// section mirrors ustreamer's sdp.c (mid `a`, Opus 111 stereo, direction from the plugin's side).
+fn canned_offer(audio: bool, mic: bool) -> String {
+    let with_audio = audio || mic;
+    let bundle = if with_audio { "0 a" } else { "0" };
+    let mut sdp = format!(
+        "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=PiKVM Fake\r\nt=0 0\r\na=group:BUNDLE {bundle}\r\n\
          m=video 9 UDP/TLS/RTP/SAVPF 96\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\na=sendonly\r\na=rtcp-mux\r\n\
-         a=ice-ufrag:fakeufrag\r\na=ice-pwd:fakeicepwdfakeicepwdfake\r\n\
-         a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n\
-         a=setup:actpass\r\na=rtpmap:96 H264/90000\r\n\
+         {ICE_DTLS}a=rtpmap:96 H264/90000\r\n\
          a=fmtp:96 profile-level-id=42E01F;packetization-mode=1\r\n\
          a=rtcp-fb:96 nack\r\na=rtcp-fb:96 nack pli\r\na=rtcp-fb:96 ccm fir\r\na=rtcp-fb:96 goog-remb\r\n",
     );
-    if audio {
-        sdp.push_str(
-            "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=mid:1\r\na=sendonly\r\na=rtcp-mux\r\n\
-             a=ice-ufrag:fakeufrag\r\na=ice-pwd:fakeicepwdfakeicepwdfake\r\n\
-             a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n\
-             a=setup:actpass\r\na=rtpmap:111 OPUS/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1\r\n",
-        );
+    if with_audio {
+        let direction = match (audio, mic) {
+            (true, true) => "sendrecv",
+            (true, false) => "sendonly",
+            _ => "recvonly",
+        };
+        sdp.push_str(&format!(
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=mid:a\r\na={direction}\r\na=rtcp-mux\r\n\
+             {ICE_DTLS}a=rtpmap:111 OPUS/48000/2\r\na=fmtp:111 sprop-stereo=1\r\n",
+        ));
     }
     sdp
 }
@@ -324,13 +335,18 @@ fn plugin_request(st: &JanusState, c: &mut Conn, req: &Value, tx: &str, (s, h): 
             s,
             h,
             json!({"ustreamer": "event", "result": {"status": "features", "features": {
-                "audio": st.opts.audio, "mic": false, "camera": {"enabled": false}, "ice": {"url": STUN},
+                "audio": st.opts.audio, "mic": st.opts.mic, "camera": {"enabled": false}, "ice": {"url": STUN},
             }}}),
             None,
         )),
         "watch" if st.opts.stall_watch => {}
         "watch" => {
             c.watched = true;
+            // ustreamer ANDs each flag with its probe; a missing flag means the probe alone. Computed once here
+            // for both the canned and the real offer.
+            let params = &req["body"]["params"];
+            let audio = params["audio"].as_bool().unwrap_or(true) && st.opts.audio;
+            let mic = params["mic"].as_bool().unwrap_or(true) && st.opts.mic;
             #[cfg(feature = "webrtc")]
             if let Some(media) = &st.media {
                 c.stop_media();
@@ -347,7 +363,7 @@ fn plugin_request(st: &JanusState, c: &mut Conn, req: &Value, tx: &str, (s, h): 
                 }
                 return;
             }
-            let sdp = st.offer_sdp.clone().unwrap_or_else(|| canned_offer(st.opts.audio));
+            let sdp = st.offer_sdp.clone().unwrap_or_else(|| canned_offer(audio, mic));
             out.push(plugin_event(tx, s, h, status("started"), Some(json!({"type": "offer", "sdp": sdp}))));
         }
         "start" => {

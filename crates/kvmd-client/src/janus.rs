@@ -37,11 +37,34 @@ pub enum WebRtcCtl {
     Failed(String),
 }
 
+/// What the device has, from the Janus `features` reply.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AvFeatures {
+    /// Target sound (HDMI capture).
+    pub audio: bool,
+    /// A microphone to the target (USB audio gadget).
+    pub mic: bool,
+}
+
+/// What the client wants from a WebRTC leg, or what it sent in `watch`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AvRequest {
+    pub audio: bool,
+    pub mic: bool,
+}
+
+/// The `watch` flags for `want` on a device that `has` these features: each wanted only when present.
+/// ustreamer ANDs these with its own probes too; doing it here keeps `sent` truthful.
+pub fn watch_request(want: AvRequest, has: AvFeatures) -> AvRequest {
+    AvRequest { audio: want.audio && has.audio, mic: want.mic && has.mic }
+}
+
 /// What the signalling task tells the caller.
 #[derive(Debug, PartialEq)]
 pub enum WebRtcEvent {
-    /// The device's SDP offer, the STUN server to use and whether the offer carries audio.
-    Offer { sdp: String, stun: Option<String>, audio_available: bool },
+    /// The device's SDP offer, the STUN server to use, what the device has and what the offer carries (a flag
+    /// in `sent` is true only when it was asked for and the offer has an audio section).
+    Offer { sdp: String, stun: Option<String>, features: AvFeatures, sent: AvRequest },
     /// A remote ICE candidate.
     Candidate { mline: u32, candidate: String },
     /// The device accepted the answer.
@@ -175,11 +198,12 @@ async fn request(j: &mut Janus, mut req: Value, want_event: bool) -> Result<Valu
 struct Offer {
     sdp: String,
     stun: Option<String>,
-    audio: bool,
+    features: AvFeatures,
+    sent: AvRequest,
 }
 
 /// create, attach, features, watch: ends with the device's offer.
-async fn open(j: &mut Janus, want_audio: bool) -> Result<Offer, Error> {
+async fn open(j: &mut Janus, want: AvRequest) -> Result<Offer, Error> {
     let v = request(j, json!({"janus": "create"}), false).await?;
     j.session = v["data"]["id"].as_u64().ok_or_else(connection_failed)?;
     let attach = json!({"janus": "attach", "plugin": PLUGIN, "opaque_id": format!("oid-{}", random_id(12)),
@@ -191,16 +215,23 @@ async fn open(j: &mut Janus, want_audio: bool) -> Result<Offer, Error> {
     let v = request(j, req, true).await?;
     let features = &v["plugindata"]["data"]["result"]["features"];
     let stun = features["ice"]["url"].as_str().map(str::to_string);
-    let audio = want_audio && features["audio"].as_bool().unwrap_or(false);
+    let features = AvFeatures {
+        audio: features["audio"].as_bool().unwrap_or(false),
+        mic: features["mic"].as_bool().unwrap_or(false),
+    };
+    let asked = watch_request(want, features);
 
-    let body = json!({"request": "watch", "params": {"orientation": 0, "audio": audio, "mic": false, "camera": false}});
+    let body = json!({"request": "watch",
+                      "params": {"orientation": 0, "audio": asked.audio, "mic": asked.mic, "camera": false}});
     let req = j.ids(json!({"janus": "message", "body": body}));
     let v = request(j, req, true).await?;
     let sdp = match (v["jsep"]["type"].as_str(), v["jsep"]["sdp"].as_str()) {
         (Some("offer"), Some(sdp)) => sdp.to_string(),
         _ => return Err(connection_failed()),
     };
-    Ok(Offer { audio: audio && sdp.contains("m=audio"), sdp, stun })
+    let has_audio = sdp.contains("m=audio");
+    let sent = AvRequest { audio: asked.audio && has_audio, mic: asked.mic && has_audio };
+    Ok(Offer { sdp, stun, features, sent })
 }
 
 /// Best effort: stop, hangup, detach, destroy, then close the socket.
@@ -233,13 +264,13 @@ async fn until_stop(ctl: &mut UnboundedReceiver<WebRtcCtl>) -> Result<(), Error>
 }
 
 /// Runs the Janus signalling of spec 4.2 until `ctl` closes (`Ok`), the caller reports `Failed`, or the
-/// device or socket fails. `audio` asks for audio; it is used only when the device has it.
+/// device or socket fails. `want` asks for sound and a microphone; each is used only when the device has it.
 pub async fn run_webrtc(
     ep: &Endpoint,
     pin: &Fingerprint,
     token: Option<&AuthToken>,
     timing: Timing,
-    audio: bool,
+    want: AvRequest,
     ctl: &mut UnboundedReceiver<WebRtcCtl>,
     on_event: &mut (dyn FnMut(WebRtcEvent) + Send),
 ) -> Result<(), Error> {
@@ -251,7 +282,7 @@ pub async fn run_webrtc(
     };
     let mut j = Janus { ws, session: 0, handle: 0 };
     let setup = tokio::select! {
-        r = open(&mut j, audio) => Ok(r),
+        r = open(&mut j, want) => Ok(r),
         r = until_stop(ctl) => Err(r),
     };
     let offer = match setup {
@@ -262,7 +293,7 @@ pub async fn run_webrtc(
             return stopped;
         }
     };
-    on_event(WebRtcEvent::Offer { sdp: offer.sdp, stun: offer.stun, audio_available: offer.audio });
+    on_event(WebRtcEvent::Offer { sdp: offer.sdp, stun: offer.stun, features: offer.features, sent: offer.sent });
 
     let result = signalling(&mut j, timing, ctl, on_event).await;
     teardown(j).await;
@@ -349,7 +380,31 @@ async fn signalling(
 
 #[cfg(test)]
 mod tests {
-    use super::stun_for;
+    use super::{AvFeatures, AvRequest, stun_for, watch_request};
+
+    #[test]
+    fn watch_request_ands_each_field() {
+        let wants =
+            [(false, false), (true, false), (false, true), (true, true)].map(|(audio, mic)| AvRequest { audio, mic });
+        for has in [AvFeatures { audio: true, mic: false }, AvFeatures { audio: false, mic: true }] {
+            for want in wants {
+                let got = watch_request(want, has);
+                assert_eq!(
+                    got,
+                    AvRequest { audio: want.audio && has.audio, mic: want.mic && has.mic },
+                    "{want:?} {has:?}"
+                );
+            }
+        }
+        assert_eq!(
+            watch_request(AvRequest { audio: true, mic: true }, AvFeatures { audio: true, mic: false }),
+            AvRequest { audio: true, mic: false }
+        );
+        assert_eq!(
+            watch_request(AvRequest { audio: true, mic: true }, AvFeatures { audio: false, mic: true }),
+            AvRequest { audio: false, mic: true }
+        );
+    }
 
     #[test]
     fn stun_skipped_on_local_hosts() {
