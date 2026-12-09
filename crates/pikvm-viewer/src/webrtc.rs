@@ -3,14 +3,15 @@
 //!
 //! `webrtcbin` signals fire on GStreamer threads; their handlers only call the [`WebRtcOut`] closures.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{Result, anyhow};
 use gst::prelude::*;
 use kvmd_client::session::{LegId, SessionEvent, SessionHandle};
 use tracing::{debug, warn};
 
+use crate::audio::{self, AudioIo, PipelineFault};
 use crate::video::VideoPipeline;
 
 /// The reason reported when the WebRTC peer gives up.
@@ -87,17 +88,41 @@ fn stun_server(url: &str) -> String {
     }
 }
 
+/// Where the pipeline's faults go (the callback set with `VideoPipeline::on_error`). Called from GStreamer
+/// threads.
+pub(crate) type Faults = Arc<dyn Fn(PipelineFault) + Send + Sync>;
+
+/// What the WebRTC branch needs for sound.
+pub(crate) struct BranchAudio {
+    pub io: AudioIo,
+    /// Whether the sound starts muted; the pipeline's mute flag, shared with every branch.
+    pub muted: Arc<AtomicBool>,
+    /// Sound and microphone faults that aren't bus errors (an output that can't start, a mic pad that can't be
+    /// linked).
+    pub faults: Faults,
+}
+
 /// The branch's `webrtcbin`, which answers one offer.
 pub(crate) struct Peer {
     webrtcbin: gst::Element,
     answered: AtomicBool,
-    /// Set when the branch is removed: the peer connection closing then is ours, not a failure.
+    /// Set when the branch is removed: the peer connection closing then is ours, not a failure, and pads that
+    /// appear late get nothing added.
     stopping: Arc<AtomicBool>,
+    /// The video depayloader's sink, where the H.264 pad goes.
+    depay_sink: gst::Pad,
+    audio: BranchAudio,
+    /// The playback bin ([`audio::OUT_BIN`]) once the Opus pad has appeared.
+    audio_out: Mutex<Option<gst::Bin>>,
+    /// Elements added to the pipeline for `webrtcbin`'s pads (the playback bin, fallback fakesinks), removed
+    /// with the branch. Its lock also orders adding them against [`Peer::take_extra`].
+    extra: Mutex<Vec<gst::Element>>,
 }
 
 /// The branch's elements, source first: `webrtcbin`, then `rtph264depay ! h264parse ! decoder` linked
-/// together. `webrtcbin`'s H.264 pad is linked to the depayloader when it appears; other pads (audio) aren't.
-pub(crate) fn build(decoder: &str) -> Result<(Arc<Peer>, Vec<gst::Element>)> {
+/// together. `webrtcbin`'s pads are handled as they appear (see [`Peer::on_pad`]): H.264 goes to the
+/// depayloader, Opus to a playback bin, anything else to a fakesink.
+pub(crate) fn build(decoder: &str, audio: BranchAudio) -> Result<(Arc<Peer>, Vec<gst::Element>)> {
     let missing = |_| anyhow!("needs GStreamer WebRTC plugins (libnice)");
     let webrtcbin = gst::ElementFactory::make("webrtcbin")
         .property_from_str("bundle-policy", "max-bundle")
@@ -107,25 +132,130 @@ pub(crate) fn build(decoder: &str) -> Result<(Arc<Peer>, Vec<gst::Element>)> {
     let parse = gst::ElementFactory::make("h264parse").build()?;
     let decoder = gst::ElementFactory::make(decoder).build()?;
     let depay_sink = depay.static_pad("sink").ok_or_else(|| anyhow!("rtph264depay has no sink pad"))?;
-    let h264 = gst::Caps::builder("application/x-rtp").field("encoding-name", "H264").build();
-    webrtcbin.connect_pad_added(move |_, pad| {
-        if pad.direction() != gst::PadDirection::Src || depay_sink.is_linked() {
-            return;
-        }
-        let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
-        if !caps.can_intersect(&h264) {
-            debug!("ignoring WebRTC pad {} ({caps})", pad.name());
-            return;
-        }
-        if let Err(e) = pad.link(&depay_sink) {
-            warn!("can't link the WebRTC video pad: {e:?}");
+    let peer = Arc::new(Peer {
+        webrtcbin: webrtcbin.clone(),
+        answered: false.into(),
+        stopping: Arc::default(),
+        depay_sink,
+        audio,
+        audio_out: Mutex::default(),
+        extra: Mutex::default(),
+    });
+    // Weak: `webrtcbin` holds this closure and the peer holds `webrtcbin`.
+    let weak = Arc::downgrade(&peer);
+    webrtcbin.connect_pad_added(move |wb, pad| {
+        let Some(peer) = weak.upgrade() else { return };
+        match wb.parent().and_then(|p| p.downcast::<gst::Bin>().ok()) {
+            Some(parent) => peer.on_pad(&parent, pad),
+            None => debug!("ignoring WebRTC pad {}: the branch is out of the pipeline", pad.name()),
         }
     });
-    let peer = Arc::new(Peer { webrtcbin: webrtcbin.clone(), answered: false.into(), stopping: Arc::default() });
     Ok((peer, vec![webrtcbin, depay, parse, decoder]))
 }
 
+/// What a `webrtcbin` source pad carries, from its caps.
+#[derive(Debug, PartialEq, Eq)]
+enum PadMedia {
+    H264,
+    Opus,
+    Other,
+}
+
+fn pad_media(caps: &gst::CapsRef) -> PadMedia {
+    let h264 = gst::Caps::builder("application/x-rtp").field("encoding-name", "H264").build();
+    let opus = gst::Caps::builder("application/x-rtp").field("media", "audio").field("encoding-name", "OPUS").build();
+    if caps.can_intersect(&h264) {
+        PadMedia::H264
+    } else if caps.can_intersect(&opus) {
+        PadMedia::Opus
+    } else {
+        PadMedia::Other
+    }
+}
+
 impl Peer {
+    /// Handles a new pad of `webrtcbin` (whose parent is `parent`): H.264 is linked to the depayloader; the
+    /// first Opus pad gets the playback bin; anything else (or when the bin can't start) gets a fakesink, so
+    /// an unexpected stream can't stall `webrtcbin` with not-linked. Nothing is added once the branch stops.
+    pub(crate) fn on_pad(&self, parent: &gst::Bin, pad: &gst::Pad) {
+        if pad.direction() != gst::PadDirection::Src {
+            return;
+        }
+        let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
+        let media = pad_media(&caps);
+        debug!("WebRTC pad {}: {media:?} ({caps})", pad.name());
+        if media == PadMedia::H264 && !self.depay_sink.is_linked() {
+            if let Err(e) = pad.link(&self.depay_sink) {
+                warn!("can't link the WebRTC video pad: {e:?}");
+            }
+            return;
+        }
+        // Held while adding, so `take_extra` (after `stop`) sees every element added before it, and nothing is
+        // added after it.
+        let mut extra = self.extra.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.stopping.load(Ordering::SeqCst) {
+            return debug!("not linking WebRTC pad {}: the branch is stopping", pad.name());
+        }
+        let mut audio_out = self.audio_out.lock().unwrap_or_else(PoisonError::into_inner);
+        if media == PadMedia::Opus && audio_out.is_none() {
+            match self.add_output(parent, pad) {
+                Ok(bin) => {
+                    extra.push(bin.clone().upcast());
+                    *audio_out = Some(bin);
+                    return;
+                }
+                Err(e) => {
+                    warn!("can't play the WebRTC sound: {e:#}");
+                    (self.audio.faults)(PipelineFault::AudioOut(format!("{e:#}")));
+                }
+            }
+        }
+        match add_fakesink(parent, pad) {
+            Ok(sink) => extra.push(sink),
+            Err(e) => warn!("can't link WebRTC pad {}: {e:#}", pad.name()),
+        }
+    }
+
+    /// Adds the playback bin to `parent`, links `pad` to it and starts it. On failure nothing stays added.
+    fn add_output(&self, parent: &gst::Bin, pad: &gst::Pad) -> Result<gst::Bin> {
+        let bin = audio::output_bin(&self.audio.io, self.audio.muted.load(Ordering::SeqCst))?;
+        parent.add(&bin)?;
+        let started = (|| {
+            let sink = bin.static_pad("sink").ok_or_else(|| anyhow!("the sound bin has no sink pad"))?;
+            pad.link(&sink).map_err(|e| anyhow!("linking the sound pad: {e:?}"))?;
+            bin.sync_state_with_parent().map_err(|_| anyhow!("couldn't start the sound output"))
+        })();
+        if let Err(e) = started {
+            let _ = bin.set_state(gst::State::Null);
+            let _ = parent.remove(&bin);
+            return Err(e);
+        }
+        Ok(bin)
+    }
+
+    /// Mutes or unmutes the playback bin, if there is one. Callers set the shared flag first, so a bin made
+    /// meanwhile starts with the new value.
+    pub(crate) fn set_muted(&self, on: bool) {
+        let audio_out = self.audio_out.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(vol) = audio_out.as_ref().and_then(|b| b.by_name(audio::VOLUME)) {
+            vol.set_property("mute", on);
+        }
+    }
+
+    /// The playback bin's sink element, if the bin exists.
+    pub(crate) fn audio_sink(&self) -> Option<gst::Element> {
+        let audio_out = self.audio_out.lock().unwrap_or_else(PoisonError::into_inner);
+        audio_out.as_ref().and_then(|b| b.by_name(audio::AUDIO_SINK))
+    }
+
+    /// Hands over the elements added for `webrtcbin`'s pads, for removal with the branch. Call after
+    /// [`Peer::stop`]: nothing is added afterwards.
+    pub(crate) fn take_extra(&self) -> Vec<gst::Element> {
+        let mut extra = self.extra.lock().unwrap_or_else(PoisonError::into_inner);
+        self.audio_out.lock().unwrap_or_else(PoisonError::into_inner).take();
+        std::mem::take(&mut *extra)
+    }
+
     /// Answers `sdp`; only the first offer is answered (a branch serves one leg).
     pub(crate) fn offer(&self, sdp: &str, stun: Option<&str>, out: WebRtcOut) {
         if self.answered.swap(true, Ordering::SeqCst) {
@@ -232,6 +362,8 @@ fn answer(webrtcbin: &gst::Element, sdp: &str, stun: Option<&str>, out: WebRtcOu
             return fail(&format!("setting the offer: {why}"));
         }
         let Some(wb) = wb.upgrade() else { return };
+        // The microphone goes in here, before `create-answer` (spec 5.4): the audio transceiver's direction,
+        // then the mic bin into `sink_<mline>`.
         let weak = wb.downgrade();
         let on_answer = gst::Promise::with_change_func(move |reply| {
             let answer = reply_ok(reply).and_then(|s| {
@@ -251,6 +383,23 @@ fn answer(webrtcbin: &gst::Element, sdp: &str, stun: Option<&str>, out: WebRtcOu
         wb.emit_by_name::<()>("create-answer", &[&None::<gst::Structure>, &on_answer]);
     });
     webrtcbin.emit_by_name::<()>("set-remote-description", &[&offer, &on_remote_set]);
+}
+
+/// A `fakesink sync=false async=false` added to `parent`, linked to `pad` and started.
+fn add_fakesink(parent: &gst::Bin, pad: &gst::Pad) -> Result<gst::Element> {
+    let sink = gst::ElementFactory::make("fakesink").property("sync", false).property("async", false).build()?;
+    parent.add(&sink)?;
+    let started = (|| {
+        let target = sink.static_pad("sink").ok_or_else(|| anyhow!("fakesink has no sink pad"))?;
+        pad.link(&target).map_err(|e| anyhow!("{e:?}"))?;
+        sink.sync_state_with_parent().map_err(|e| anyhow!("{e:?}"))
+    })();
+    if let Err(e) = started {
+        let _ = sink.set_state(gst::State::Null);
+        let _ = parent.remove(&sink);
+        return Err(e);
+    }
+    Ok(sink)
 }
 
 /// The reply of a successful promise (none for some), or why it failed.

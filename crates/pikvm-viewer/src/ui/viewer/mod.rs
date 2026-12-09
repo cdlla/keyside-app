@@ -18,6 +18,7 @@ use kvmd_client::stream::{LocalSupport, StreamMode};
 use kvmd_client::timing::Timing;
 use tracing::{debug, error, info, warn};
 
+use crate::audio::PipelineFault;
 use crate::profiles::{Profile, ProfileStore};
 use crate::secrets::SecretStore;
 use crate::ui::device::DeviceSnapshot;
@@ -49,7 +50,7 @@ enum UiMsg {
     Session(u64, SessionEvent),
     /// Local WebRTC signalling (answer, candidates) for the session of the given generation.
     WebRtc(u64, WebRtcSignal),
-    PipelineError(String),
+    PipelineError(PipelineFault),
     /// The outcome of a `print_text` (Paste clipboard, Type text…).
     Printed(Result<(), kvmd_client::Error>),
     /// The outcome of the `Viewer::device_call` with the given id.
@@ -155,8 +156,8 @@ impl Viewer {
 
         if let Some(p) = &pipeline {
             let tx = tx.clone();
-            p.on_error(move |text| {
-                let _ = tx.send_blocking(UiMsg::PipelineError(text));
+            p.on_error(move |fault| {
+                let _ = tx.send_blocking(UiMsg::PipelineError(fault));
             });
             if let Err(e) = p.play() {
                 error!("starting pipeline: {e:#}");
@@ -410,11 +411,14 @@ impl Viewer {
             }
             UiMsg::UploadProgress(id, sent, total) => self.upload_progressed(id, sent, total),
             UiMsg::UploadDone(id, name, result) => self.upload_done(id, &name, result),
-            UiMsg::PipelineError(text) => {
+            UiMsg::PipelineError(PipelineFault::Video(text)) => {
                 error!("pipeline error: {text}");
                 if let Some(s) = self.session.borrow().as_ref() {
                     s.request_keyframe();
                 }
+            }
+            UiMsg::PipelineError(fault @ (PipelineFault::AudioOut(_) | PipelineFault::Mic(_))) => {
+                warn!("audio fault: {fault:?}");
             }
         }
     }

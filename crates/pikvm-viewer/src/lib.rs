@@ -1,6 +1,8 @@
+pub mod audio;
 pub mod cli;
 pub mod profiles;
 pub mod runtime;
+pub mod sdp_audio;
 pub mod secrets;
 pub mod sink;
 pub mod ui;

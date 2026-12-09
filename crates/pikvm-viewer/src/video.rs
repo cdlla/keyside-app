@@ -2,6 +2,7 @@
 //! (Direct H.264: appsrc -> h264parse -> decoder; Legacy MJPEG: appsrc -> jpegdec -> videoconvert;
 //! WebRTC H.264: webrtcbin -> rtph264depay -> h264parse -> decoder, see `crate::webrtc`).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -12,7 +13,8 @@ use kvmd_client::session::{FrameReporter, LegId};
 use kvmd_client::stream::{LocalSupport, StreamKind};
 use tracing::{debug, error, info, warn};
 
-use crate::webrtc::{self, WebRtcOut};
+use crate::audio::{AudioIo, PipelineFault, fault_of};
+use crate::webrtc::{self, BranchAudio, WebRtcOut};
 
 /// Decoders in order of preference (hardware first).
 pub const DECODER_PREFERENCE: [&str; 5] = ["vah264dec", "vtdec_hw", "vtdec", "avdec_h264", "openh264dec"];
@@ -62,6 +64,8 @@ pub fn local_support() -> LocalSupport {
 }
 
 type BufferProbe = Arc<RwLock<Option<Arc<dyn Fn(LegId) + Send + Sync>>>>;
+/// The callback set with `VideoPipeline::on_error`, if any.
+type FaultSlot = Arc<RwLock<Option<webrtc::Faults>>>;
 
 /// One front end in front of the sink: a source (an appsrc, or `webrtcbin` for WebRTC) and the elements that
 /// turn its output into raw video, source first.
@@ -88,6 +92,12 @@ struct Shared {
     /// The WebRTC leg whose branch failed to build, with the reason, until the next leg's `set_branch`. Its
     /// offer is answered with a failure instead of being dropped.
     failed_webrtc: Mutex<Option<(LegId, String)>>,
+    /// The sound output and microphone of WebRTC branches.
+    audio_io: AudioIo,
+    /// Whether the sound is muted; kept across branches.
+    muted: Arc<AtomicBool>,
+    /// Where bus errors and the branches' own sound and microphone faults go.
+    faults: FaultSlot,
 }
 
 /// The reason to report for an offer of `leg` when the latest WebRTC branch failed to build for exactly that
@@ -174,7 +184,7 @@ impl Shared {
                 ],
             ),
             StreamKind::WebRtc => {
-                let (p, elements) = webrtc::build(&self.decoder)?;
+                let (p, elements) = webrtc::build(&self.decoder, self.branch_audio())?;
                 peer = Some(p);
                 (None, elements)
             }
@@ -211,18 +221,38 @@ impl Shared {
         Ok(branch)
     }
 
+    /// Sound for a new WebRTC branch; its faults go to whatever callback `on_error` set by then.
+    fn branch_audio(&self) -> BranchAudio {
+        let slot = self.faults.clone();
+        let faults: webrtc::Faults = Arc::new(move |fault| {
+            if let Some(f) = slot.read().unwrap_or_else(PoisonError::into_inner).as_ref() {
+                f(fault);
+            }
+        });
+        BranchAudio { io: self.audio_io.clone(), muted: self.muted.clone(), faults }
+    }
+
     fn remove(&self, branch: Branch) {
-        if let Some(peer) = &branch.peer {
+        // WebRTC: what was added for `webrtcbin`'s pads (sound, fakesinks); nothing more is added once stopped.
+        let extra = branch.peer.as_ref().map(|peer| {
             peer.stop();
-        }
+            peer.take_extra()
+        });
+        let extra = extra.unwrap_or_default();
         // Stopped source first, and only then unlinked, so no element pushes into an unlinked pad.
-        for e in &branch.elements {
+        for e in branch.elements.iter().chain(&extra) {
             let _ = e.set_state(gst::State::Null);
         }
         if let Some(last) = branch.elements.last() {
             last.unlink(&self.sink);
         }
         let _ = self.pipeline.remove_many(&branch.elements);
+        let _ = self.pipeline.remove_many(&extra);
+    }
+
+    /// The peer of the current branch, if it is a WebRTC branch.
+    fn current_peer(&self) -> Option<Arc<webrtc::Peer>> {
+        self.current.lock().unwrap_or_else(PoisonError::into_inner).as_ref().and_then(|b| b.peer.clone())
     }
 
     /// The WebRTC peer of the current branch if it is the WebRTC branch of `leg`.
@@ -339,17 +369,18 @@ impl VideoPipeline {
                 bin.upcast()
             }
         };
-        let mut p = Self::build(decoder_override, sink)?;
+        let mut p = Self::build(decoder_override, sink, AudioIo::default())?;
         p.sink_mode = Some(mode);
         Ok((p, paintable))
     }
 
-    /// Builds a pipeline ending in an arbitrary sink (used headless in tests).
+    /// Builds a pipeline ending in an arbitrary sink (used headless in tests). WebRTC sound goes to a
+    /// `fakesink` and the microphone is a test tone ([`AudioIo::for_tests`]): never a real device.
     pub fn new_with_sink(decoder_override: Option<&str>, sink: gst::Element) -> Result<Self> {
-        Self::build(decoder_override, sink)
+        Self::build(decoder_override, sink, AudioIo::for_tests())
     }
 
-    fn build(decoder_override: Option<&str>, sink: gst::Element) -> Result<Self> {
+    fn build(decoder_override: Option<&str>, sink: gst::Element, audio_io: AudioIo) -> Result<Self> {
         let decoder = pick_decoder(decoder_override, |n| gst::ElementFactory::find(n).is_some())
             .ok_or_else(|| anyhow!("no H.264 decoder available"))?;
         info!("using decoder {decoder}");
@@ -363,6 +394,9 @@ impl VideoPipeline {
             current: Mutex::new(None),
             failed: Mutex::new(None),
             failed_webrtc: Mutex::new(None),
+            audio_io,
+            muted: Arc::default(),
+            faults: Arc::default(),
         };
         Ok(Self { shared: Arc::new(shared), sink_mode: None })
     }
@@ -441,15 +475,34 @@ impl VideoPipeline {
         self.shared.pipeline.bus().expect("pipeline has a bus")
     }
 
-    /// Calls `f` with the error text of every `ERROR` bus message (from a streaming thread).
-    pub fn on_error(&self, f: impl Fn(String) + Send + Sync + 'static) {
+    /// Calls `f` with every `ERROR` bus message, classified by the part of the pipeline it came from, and with
+    /// the sound and microphone faults the WebRTC branch finds itself (from GStreamer threads).
+    pub fn on_error(&self, f: impl Fn(PipelineFault) + Send + Sync + 'static) {
+        let f: webrtc::Faults = Arc::new(f);
+        *self.shared.faults.write().unwrap_or_else(PoisonError::into_inner) = Some(f.clone());
         self.bus().set_sync_handler(move |_, msg| {
             if let gst::MessageView::Error(e) = msg.view() {
-                error!("pipeline error: {} ({:?})", e.error(), e.debug());
-                f(e.error().to_string());
+                let src = msg.src().map(|s| s.path_string()).unwrap_or_default();
+                error!("pipeline error from {src}: {} ({:?})", e.error(), e.debug());
+                f(fault_of(src.as_str(), e.error().to_string()));
             }
             gst::BusSyncReply::Pass
         });
+    }
+
+    /// Mutes or unmutes the WebRTC sound, now and for later branches. The stream keeps flowing.
+    pub fn set_muted(&self, on: bool) {
+        self.shared.muted.store(on, Ordering::SeqCst);
+        if let Some(peer) = self.shared.current_peer() {
+            peer.set_muted(on);
+        }
+    }
+
+    /// The sink element of the current WebRTC branch's sound bin (a `fakesink` in tests), once the sound pad
+    /// has appeared.
+    #[doc(hidden)]
+    pub fn audio_sink_for_tests(&self) -> Option<gst::Element> {
+        self.shared.current_peer()?.audio_sink()
     }
 
     pub fn frame_pusher(&self) -> FramePusher {
@@ -474,5 +527,200 @@ mod offer_failure_tests {
         // A stale leg's offer stays ignored.
         assert_eq!(offer_failure(Some(&failed), LegId::for_test(2)), None);
         assert_eq!(offer_failure(None, LegId::for_test(3)), None);
+    }
+}
+
+/// The WebRTC branch's sound, driven without a peer: an Opus RTP source in the pipeline stands in for
+/// `webrtcbin`'s audio pad, so no UDP and no device are needed.
+#[cfg(test)]
+mod branch_audio_tests {
+    use std::collections::HashSet;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Instant;
+
+    use fake_kvmd::skip::{Need, skip};
+
+    use super::*;
+    use crate::audio::{AUDIO_SINK, OUT_BIN, VOLUME, audio_support};
+
+    /// GStreamer with the WebRTC and Opus plugins (and an H.264 decoder); otherwise skips.
+    fn ready(test: &str) -> bool {
+        gst::init().unwrap();
+        let has = |n: &str| gst::ElementFactory::find(n).is_some();
+        if !(audio_support() && has("webrtcbin") && pick_decoder(None, has).is_some()) {
+            skip(test, Need::GstElements, "GStreamer WebRTC/Opus plugins or an H.264 decoder are missing");
+            return false;
+        }
+        true
+    }
+
+    fn pipeline_with(io: AudioIo) -> VideoPipeline {
+        let sink = gst::ElementFactory::make("fakesink").property("sync", false).property("async", false).build();
+        VideoPipeline::build(None, sink.unwrap(), io).unwrap()
+    }
+
+    /// `audiotestsrc ! opusenc ! rtpopuspay` added to the pipeline, not started; returns its elements, source
+    /// first. The payloader's src pad looks like `webrtcbin`'s Opus pad.
+    fn opus_source(p: &VideoPipeline) -> Vec<gst::Element> {
+        let src = gst::ElementFactory::make("audiotestsrc").property("is-live", true).build().unwrap();
+        let enc = gst::ElementFactory::make("opusenc").build().unwrap();
+        let pay = gst::ElementFactory::make("rtpopuspay").build().unwrap();
+        let elements = vec![src, enc, pay];
+        p.shared.pipeline.add_many(&elements).unwrap();
+        gst::Element::link_many(&elements).unwrap();
+        elements
+    }
+
+    fn webrtc_peer(p: &VideoPipeline, leg: LegId) -> Arc<webrtc::Peer> {
+        p.set_branch(StreamKind::WebRtc, leg).unwrap();
+        p.shared.peer(leg).expect("the WebRTC branch's peer")
+    }
+
+    fn pad_of(e: &gst::Element) -> gst::Pad {
+        e.static_pad("src").unwrap()
+    }
+
+    fn children(p: &VideoPipeline) -> HashSet<String> {
+        p.shared.pipeline.children().iter().map(|c| c.name().to_string()).collect()
+    }
+
+    fn bin(p: &VideoPipeline) -> gst::Pipeline {
+        p.shared.pipeline.clone()
+    }
+
+    #[test]
+    fn opus_pad_plays_through_the_sound_bin_and_mute_follows() {
+        if !ready("opus_pad_plays_through_the_sound_bin_and_mute_follows") {
+            return;
+        }
+        let p = pipeline_with(AudioIo::for_tests());
+        p.set_muted(true);
+        let peer = webrtc_peer(&p, LegId::for_test(1));
+        p.play().unwrap();
+        // As `webrtcbin` does: the pad appears while playing, then data flows.
+        let source = opus_source(&p);
+        peer.on_pad(bin(&p).upcast_ref(), &pad_of(source.last().unwrap()));
+        // `webrtcbin`'s own sources are playing already; the new sound sink's preroll only puts the pipeline
+        // into lost state, in which `sync_state_with_parent` would leave this live source paused.
+        for e in source.iter().rev() {
+            e.set_state(gst::State::Playing).unwrap();
+        }
+
+        let sink = p.audio_sink_for_tests().expect("the sound bin's sink");
+        assert_eq!(sink.name(), AUDIO_SINK);
+        assert_eq!(sink.factory().unwrap().name(), "fakesink");
+        let out = bin(&p).by_name(OUT_BIN).expect("the sound bin is in the pipeline");
+        let vol = out.downcast_ref::<gst::Bin>().unwrap().by_name(VOLUME).unwrap();
+        assert!(vol.property::<bool>("mute"), "starts with the pipeline's mute flag");
+
+        let buffers = Arc::new(AtomicUsize::new(0));
+        let count = buffers.clone();
+        sink.static_pad("sink").unwrap().add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            count.fetch_add(1, Ordering::SeqCst);
+            gst::PadProbeReturn::Ok
+        });
+        let wait_for = |n: usize| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while buffers.load(Ordering::SeqCst) < n {
+                assert!(Instant::now() < deadline, "{} sound buffers", buffers.load(Ordering::SeqCst));
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait_for(10);
+        p.set_muted(false);
+        assert!(!vol.property::<bool>("mute"));
+        p.set_muted(true);
+        assert!(vol.property::<bool>("mute"));
+        let seen = buffers.load(Ordering::SeqCst);
+        wait_for(seen + 10);
+        p.stop();
+    }
+
+    #[test]
+    fn replacing_the_branch_removes_sound_and_fallback_sinks() {
+        if !ready("replacing_the_branch_removes_sound_and_fallback_sinks") {
+            return;
+        }
+        let p = pipeline_with(AudioIo::for_tests());
+        let peer = webrtc_peer(&p, LegId::for_test(1));
+        let opus = opus_source(&p);
+        // A second Opus pad gets a fakesink, not a second sound bin.
+        let opus2 = opus_source(&p);
+        // Raw audio is no stream the branch knows: it gets a fakesink.
+        let other = gst::ElementFactory::make("audiotestsrc").build().unwrap();
+        bin(&p).add(&other).unwrap();
+        let before = children(&p);
+        peer.on_pad(bin(&p).upcast_ref(), &pad_of(opus.last().unwrap()));
+        peer.on_pad(bin(&p).upcast_ref(), &pad_of(opus2.last().unwrap()));
+        peer.on_pad(bin(&p).upcast_ref(), &pad_of(&other));
+        let added: HashSet<String> = children(&p).difference(&before).cloned().collect();
+        assert_eq!(added.len(), 3, "a sound bin and two fakesinks: {added:?}");
+        assert!(added.contains(OUT_BIN));
+        assert!(pad_of(&other).is_linked() && pad_of(opus2.last().unwrap()).is_linked());
+
+        p.set_branch(StreamKind::WebRtc, LegId::for_test(2)).unwrap();
+        let left: Vec<_> = children(&p).intersection(&added).cloned().collect();
+        assert!(left.is_empty(), "left in the pipeline: {left:?}");
+        assert!(p.audio_sink_for_tests().is_none());
+    }
+
+    #[test]
+    fn late_pad_of_a_removed_branch_adds_nothing() {
+        if !ready("late_pad_of_a_removed_branch_adds_nothing") {
+            return;
+        }
+        let p = pipeline_with(AudioIo::for_tests());
+        let old = webrtc_peer(&p, LegId::for_test(1));
+        p.set_branch(StreamKind::WebRtc, LegId::for_test(2)).unwrap();
+        let opus = opus_source(&p);
+        let before = children(&p);
+        old.on_pad(bin(&p).upcast_ref(), &pad_of(opus.last().unwrap()));
+        assert_eq!(children(&p), before);
+        assert!(!pad_of(opus.last().unwrap()).is_linked());
+        assert!(p.audio_sink_for_tests().is_none());
+    }
+
+    #[test]
+    fn sound_output_that_cant_start_is_removed_and_reported() {
+        if !ready("sound_output_that_cant_start_is_removed_and_reported") {
+            return;
+        }
+        // `filesink` without a location fails to start, as an unopenable sound device does. No device involved.
+        let p = pipeline_with(AudioIo { sink: "filesink".into(), mic: "audiotestsrc".into() });
+        let faults = Arc::new(Mutex::new(Vec::new()));
+        let seen = faults.clone();
+        p.on_error(move |f| seen.lock().unwrap().push(f));
+        let peer = webrtc_peer(&p, LegId::for_test(1));
+        p.shared.pipeline.set_state(gst::State::Paused).unwrap();
+        let opus = opus_source(&p);
+        let pay_src = pad_of(opus.last().unwrap());
+        peer.on_pad(bin(&p).upcast_ref(), &pay_src);
+
+        assert!(bin(&p).by_name(OUT_BIN).is_none(), "the failed sound bin is removed");
+        assert!(p.audio_sink_for_tests().is_none());
+        assert!(pay_src.is_linked(), "the pad goes to a fakesink instead");
+        let faults = faults.lock().unwrap();
+        assert!(
+            faults.iter().any(|f| matches!(f, PipelineFault::AudioOut(_))),
+            "a sound fault is reported: {faults:?}"
+        );
+        assert!(!faults.iter().any(|f| matches!(f, PipelineFault::Video(_))), "no video fault: {faults:?}");
+        drop(faults);
+        p.stop();
+    }
+
+    #[test]
+    fn mute_flag_is_kept_for_later_branches() {
+        if !ready("mute_flag_is_kept_for_later_branches") {
+            return;
+        }
+        let p = pipeline_with(AudioIo::for_tests());
+        p.set_muted(true);
+        let _ = webrtc_peer(&p, LegId::for_test(1));
+        let peer = webrtc_peer(&p, LegId::for_test(2));
+        let opus = opus_source(&p);
+        peer.on_pad(bin(&p).upcast_ref(), &pad_of(opus.last().unwrap()));
+        let out = bin(&p).by_name(OUT_BIN).unwrap();
+        assert!(out.downcast_ref::<gst::Bin>().unwrap().by_name(VOLUME).unwrap().property::<bool>("mute"));
     }
 }
