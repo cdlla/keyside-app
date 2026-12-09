@@ -1,0 +1,346 @@
+#!/usr/bin/env bash
+# Builds a self-contained "PiKVM Viewer.app" from Homebrew's GTK and GStreamer (spec §5.8).
+# Run from anywhere on a Mac with the Homebrew packages already installed; see README.md.
+# It never installs anything, never signs with an identity (ad-hoc only) and never notarises.
+#
+# ALLOW_GPL=formula[,formula...] lets the named GPL-only formulae through for a local smoke
+# build only. THIRD-PARTY.md is then stamped NOT REDISTRIBUTABLE.
+set -euo pipefail
+
+APP_NAME="PiKVM Viewer"
+BUNDLE_ID="io.github.pikvm-viewer.PikvmViewer"
+OUT="target/macos/$APP_NAME.app"
+PLUGINS=(coreelements app typefindfunctions videoparsersbad applemedia jpeg videoconvertscale opengl webrtc nice rtp rtpmanager srtp dtls sctp)
+BREW="$(brew --prefix)"
+ICON_SVG="crates/pikvm-viewer/resources/icons/scalable/apps/io.github.pikvm_viewer.PikvmViewer.svg"
+
+# Formulae whose Homebrew licence names GPL parts that are not in the bundled library.
+# Format: "formula|licence of the bundled library|reason".
+LICENCE_OVERRIDES=(
+  "xz|0BSD|liblzma is 0BSD; the GPL parts of xz are scripts that are not bundled"
+  "zstd|BSD-3-Clause|libzstd is dual BSD-3-Clause OR GPL-2.0-only; the BSD side is taken"
+)
+
+cd "$(dirname "$0")/../.."
+ROOT="$(pwd)"
+CONTENTS="$OUT/Contents"
+FW="$CONTENTS/Frameworks"
+RES="$CONTENTS/Resources"
+LICENSES="$RES/licenses"
+THIRD_PARTY="$LICENSES/THIRD-PARTY.md"
+
+die() { echo "make-app: $*" >&2; exit 1; }
+
+for tool in cargo otool install_name_tool codesign iconutil rsvg-convert ruby gst-inspect-1.0 gdk-pixbuf-query-loaders file realpath; do
+  command -v "$tool" >/dev/null || die "missing tool: $tool"
+done
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+# gst-inspect-1.0 would otherwise update the user's own registry.
+export GST_REGISTRY_1_0="$WORK/gst-registry.bin"
+BREW_JSON="$WORK/brew.json"
+brew info --json=v2 --installed > "$BREW_JSON"
+: > "$WORK/formulae"     # formulae already checked, one per line
+: > "$WORK/gpl-allowed"  # "file (formula)" lines let through by ALLOW_GPL
+: > "$WORK/third-party-rows"
+
+# Prints 0 when an SPDX expression permits bundling in an MIT/Apache app, 1 otherwise (P2).
+# "A OR B" passes if either side passes, "A AND B" if both do; a single licence fails when it
+# names GPL but not LGPL (AGPL included). "X WITH exception" is judged on X.
+SPDX_RUBY='
+s = ARGV[0].to_s
+abort "empty licence" if s.strip.empty?
+@t = s.scan(/\(|\)|[^\s()]+/)
+def peek; @t.first; end
+def take; @t.shift; end
+def atom
+  if peek == "("
+    take; v = expr; take == ")" or abort "unbalanced"; v
+  else
+    id = take or abort "truncated"
+    if peek == "WITH" then take; take end
+    !(id =~ /GPL/ && id !~ /LGPL/)
+  end
+end
+def conj; v = atom; while peek == "AND"; take; w = atom; v &&= w; end; v; end
+def expr; v = conj; while peek == "OR"; take; w = conj; v ||= w; end; v; end
+r = expr
+abort "trailing tokens" unless @t.empty?
+puts(r ? 0 : 1)
+'
+
+# formula_of <path>: the Cellar/<formula>/ component of the path's real location.
+formula_of() {
+  realpath "$1" | sed -nE 's|.*/Cellar/([^/]+)/.*|\1|p'
+}
+
+# version_of <path>: the Cellar/<formula>/<version>/ component.
+version_of() {
+  realpath "$1" | sed -nE 's|.*/Cellar/[^/]+/([^/]+)/.*|\1|p'
+}
+
+# check_licence <file>: refuse a GPL-only formula, record it in THIRD-PARTY.md, copy its licence files.
+check_licence() {
+  local file="$1" formula version info licence homepage verdict override note="" o
+  formula="$(formula_of "$file")"
+  [ -n "$formula" ] || die "$file is not inside $BREW/Cellar; cannot tell its licence"
+  grep -qxF "$formula" "$WORK/formulae" && return 0
+  echo "$formula" >> "$WORK/formulae"
+  version="$(version_of "$file")"
+  info="$(ruby -rjson -e '
+    f = JSON.parse(File.read(ARGV[0]))["formulae"].find { |x| x["name"] == ARGV[1] } or abort "formula #{ARGV[1]} not in brew info"
+    print f["license"].to_s, "|", f["homepage"].to_s' "$BREW_JSON" "$formula")" || die "no brew info for formula $formula"
+  IFS="|" read -r licence homepage <<< "$info"
+  for o in "${LICENCE_OVERRIDES[@]}"; do
+    if [ "${o%%|*}" = "$formula" ]; then
+      override="${o#*|}"
+      note=" (Homebrew lists \`$licence\`; ${override#*|})"
+      licence="${override%%|*}"
+    fi
+  done
+  # The spec rule first: a licence that names GPL but also LGPL passes (Homebrew lists the licences of
+  # the whole formula, whose library is normally the LGPL part). Then the SPDX test for "A OR B".
+  if [[ "$licence" != *GPL* || "$licence" == *LGPL* ]]; then
+    verdict=0
+  else
+    verdict="$(ruby -e "$SPDX_RUBY" "$licence")" || die "cannot parse licence of $formula: '$licence'"
+  fi
+  if [ "$verdict" != 0 ]; then
+    if [[ ",${ALLOW_GPL:-}," == *",$formula,"* ]]; then
+      echo "make-app: WARNING: GPL formula $formula ($licence) allowed by ALLOW_GPL for $(basename "$file")" >&2
+      echo "$(basename "$file") ($formula)" >> "$WORK/gpl-allowed"
+      note="$note **GPL: NOT REDISTRIBUTABLE**"
+    else
+      die "refusing $(basename "$file"): formula $formula is licensed '$licence' (GPL without LGPL)"
+    fi
+  fi
+  echo "| $formula | $version | \`$licence\`$note | $homepage |" >> "$WORK/third-party-rows"
+  mkdir -p "$LICENSES/$formula"
+  find "$BREW/Cellar/$formula/$version" -maxdepth 1 -type f \( -name 'COPYING*' -o -name 'LICENSE*' -o -name 'LICENCE*' \) \
+    -exec cp {} "$LICENSES/$formula/" \;
+  rmdir "$LICENSES/$formula" 2>/dev/null || true
+}
+
+# check_plugin_licence <plugin>: refuse a GStreamer plugin whose own licence is GPL without LGPL.
+check_plugin_licence() {
+  local lib="$BREW/lib/gstreamer-1.0/libgst$1.dylib" licence
+  [ -f "$lib" ] || die "missing GStreamer plugin $1 ($lib)$([ "$1" = nice ] && echo '; it comes from the libnice-gstreamer formula')"
+  licence="$(gst-inspect-1.0 "$lib" 2>/dev/null | sed -nE 's/^[[:space:]]*License[[:space:]]+//p' | head -n 1)"
+  [ -n "$licence" ] || die "gst-inspect-1.0 shows no licence for plugin $1"
+  if [[ "$licence" == *GPL* && "$licence" != *LGPL* ]]; then
+    die "refusing GStreamer plugin $1: licence $licence"
+  fi
+}
+
+# name_tool <args>: install_name_tool without its "will invalidate the code signature" warning;
+# every Mach-O is signed again before anything loads it.
+name_tool() {
+  local status=0
+  install_name_tool "$@" 2> "$WORK/name_tool.err" || status=$?
+  grep -v 'will invalidate the code signature' "$WORK/name_tool.err" >&2 || true
+  return "$status"
+}
+
+# add_rpath <macho> <rpath>: add an LC_RPATH unless it is already there.
+add_rpath() {
+  otool -l "$1" | grep -A2 LC_RPATH | grep -qF " path $2 " && return 0
+  name_tool -add_rpath "$2" "$1"
+}
+
+# rpaths_of <macho>: its LC_RPATH entries, one per line.
+rpaths_of() {
+  otool -l "$1" | awk '/cmd LC_RPATH/ { r = 1; next } r && $1 == "path" { print $2; r = 0 }'
+}
+
+# rpath_for <macho>: where Contents/Frameworks is, seen from this file (P4).
+rpath_for() {
+  local rel dir up=""
+  rel="${1#"$CONTENTS"/}"
+  case "$rel" in
+    MacOS/*) echo "@executable_path/../Frameworks"; return ;;
+    Frameworks/*) echo "@loader_path"; return ;;
+  esac
+  dir="$(dirname "$rel")"
+  while [ "$dir" != "." ]; do up="../$up"; dir="$(dirname "$dir")"; done
+  echo "@loader_path/${up}Frameworks"
+}
+
+# resolve_ref <reference> <origin>: the file a dependency reference names, judged from the
+# original (Homebrew) location of the file that holds it. Some Homebrew libraries refer to their
+# siblings as @rpath/... or @loader_path/...; anything else is an absolute path.
+resolve_ref() {
+  local ref="$1" origin="$2" dir rp cand
+  dir="$(dirname "$origin")"
+  case "$ref" in
+    @loader_path/*) cand="$dir/${ref#@loader_path/}" ;;
+    @rpath/*)
+      cand=""
+      while IFS= read -r rp; do
+        [ -n "$rp" ] || continue
+        rp="${rp/#@loader_path/$dir}"
+        if [ -e "$rp/${ref#@rpath/}" ]; then cand="$rp/${ref#@rpath/}"; break; fi
+      done <<< "$(rpaths_of "$origin")"
+      ;;
+    *) cand="$ref" ;;
+  esac
+  [ -n "$cand" ] && [ -e "$cand" ] || return 1
+  realpath "$cand"
+}
+
+# copy_deps <macho> <origin>: copy every Homebrew dependency into Frameworks (once), point the
+# reference at @rpath/<name>, and recurse. <origin> is where the file came from, for resolving
+# @rpath references. Also gives a Homebrew id a bundle one, removes Homebrew rpaths and adds the
+# bundle rpath for the file's depth.
+copy_deps() {
+  local macho="$1" origin="$2" own_id deps dep real base rp
+  chmod u+w "$macho"
+  own_id="$(otool -D "$macho" | sed -n 2p)"
+  # Drop the header line and the file's own id; keep everything else (P4).
+  deps="$(otool -L "$macho" | sed 1d | sed -E 's/^[[:space:]]+//; s/ \(compatibility version.*$//')"
+  case "$own_id" in "$BREW"/* | /usr/local/*) name_tool -id "@rpath/$(basename "$macho")" "$macho" ;; esac
+  while IFS= read -r dep; do
+    [ -n "$dep" ] && [ "$dep" != "$own_id" ] || continue
+    case "$dep" in
+      "$BREW"/* | /usr/local/*) ;;
+      @rpath/* | @loader_path/*) [[ "$origin" == "$BREW"/* ]] || continue ;;
+      *) continue ;;
+    esac
+    real="$(resolve_ref "$dep" "$origin")" || die "$(basename "$macho") needs $dep, which cannot be found"
+    case "$real" in "$BREW"/* | /usr/local/*) ;; *) continue ;; esac
+    base="$(basename "$real")"
+    if [ ! -e "$FW/$base" ]; then
+      check_licence "$real"
+      cp "$real" "$FW/$base"
+      copy_deps "$FW/$base" "$real"
+    fi
+    [ "$dep" = "@rpath/$base" ] || name_tool -change "$dep" "@rpath/$base" "$macho"
+  done <<< "$deps"
+  while IFS= read -r rp; do
+    case "$rp" in "$BREW"/* | /usr/local/*) name_tool -delete_rpath "$rp" "$macho" ;; esac
+  done <<< "$(rpaths_of "$macho")"
+  add_rpath "$macho" "$(rpath_for "$macho")"
+}
+
+echo "==> 1. cargo build"
+cargo build --release -p pikvm-viewer
+VERSION="$(cargo metadata --no-deps --format-version 1 | ruby -rjson -e '
+  print JSON.parse(STDIN.read)["packages"].find { |p| p["name"] == "pikvm-viewer" }["version"]')"
+
+echo "==> 2. bundle folders: $OUT"
+rm -rf "$OUT"
+mkdir -p "$CONTENTS/MacOS" "$FW" "$RES/lib/gstreamer-1.0" "$RES/share" "$RES/libexec" "$LICENSES"
+
+echo "==> 3. binary and launcher"
+cp target/release/pikvm-viewer "$CONTENTS/MacOS/pikvm-viewer-bin"
+cp packaging/macos/launcher.sh "$CONTENTS/MacOS/pikvm-viewer"
+chmod 755 "$CONTENTS/MacOS/pikvm-viewer" "$CONTENTS/MacOS/pikvm-viewer-bin"
+
+echo "==> 4. GStreamer plugins and scanner"
+for p in "${PLUGINS[@]}"; do
+  check_plugin_licence "$p"
+  check_licence "$BREW/lib/gstreamer-1.0/libgst$p.dylib"
+  cp "$(realpath "$BREW/lib/gstreamer-1.0/libgst$p.dylib")" "$RES/lib/gstreamer-1.0/libgst$p.dylib"
+done
+SCANNER="$(brew --prefix gstreamer)/libexec/gstreamer-1.0/gst-plugin-scanner"
+[ -x "$SCANNER" ] || die "missing gst-plugin-scanner ($SCANNER)"
+check_licence "$SCANNER"
+cp "$(realpath "$SCANNER")" "$RES/libexec/gst-plugin-scanner"
+
+echo "==> 5-6. Homebrew dependencies (with licence check)"
+copy_deps "$CONTENTS/MacOS/pikvm-viewer-bin" "$ROOT/target/release/pikvm-viewer"
+for p in "${PLUGINS[@]}"; do
+  copy_deps "$RES/lib/gstreamer-1.0/libgst$p.dylib" "$(realpath "$BREW/lib/gstreamer-1.0/libgst$p.dylib")"
+done
+copy_deps "$RES/libexec/gst-plugin-scanner" "$(realpath "$SCANNER")"
+
+echo "==> 7. GDK-Pixbuf loaders and GLib schemas"
+LOADERS="$RES/lib/gdk-pixbuf-2.0/2.10.0/loaders"
+mkdir -p "$LOADERS"
+for so in "$BREW"/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.so; do
+  check_licence "$so"
+  cp "$(realpath "$so")" "$LOADERS/$(basename "$so")"
+  copy_deps "$LOADERS/$(basename "$so")" "$(realpath "$so")"
+done
+mkdir -p "$RES/share/glib-2.0/schemas"
+cp "$BREW/share/glib-2.0/schemas/gschemas.compiled" "$RES/share/glib-2.0/schemas/"
+# Modified Mach-O files must be signed before anything loads them (gdk-pixbuf-query-loaders below).
+find "$OUT" -type f \( -perm +111 -o -name '*.dylib' -o -name '*.so' \) -print0 |
+  while IFS= read -r -d '' f; do
+    if file "$f" | grep -q 'Mach-O'; then codesign --force --sign - "$f" 2>/dev/null; fi
+  done
+ABS_RES="$ROOT/$RES"
+# The Homebrew tool loads the bundled copies next to its own GLib; objc warns about the duplicate
+# classes, which is harmless here.
+gdk-pixbuf-query-loaders "$ROOT/$LOADERS"/*.so > "$WORK/loaders.cache" 2> "$WORK/query-loaders.err" ||
+  { cat "$WORK/query-loaders.err" >&2; die "gdk-pixbuf-query-loaders failed"; }
+grep -v 'is implemented in both' "$WORK/query-loaders.err" >&2 || true
+ABS_RES="$ABS_RES" ruby -e 'print STDIN.read.gsub(ENV["ABS_RES"], "@BUNDLE_RESOURCES@")' \
+  < "$WORK/loaders.cache" > "$RES/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
+grep -q '@BUNDLE_RESOURCES@' "$RES/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache" || die "loaders.cache lists no bundled loader"
+
+echo "==> 8. icon"
+ICONSET="$WORK/$APP_NAME.iconset"
+mkdir -p "$ICONSET"
+for s in 16 32 128 256 512; do
+  rsvg-convert -w "$s" -h "$s" "$ICON_SVG" -o "$ICONSET/icon_${s}x${s}.png"
+  rsvg-convert -w $((s * 2)) -h $((s * 2)) "$ICON_SVG" -o "$ICONSET/icon_${s}x${s}@2x.png"
+done
+iconutil -c icns "$ICONSET" -o "$RES/$APP_NAME.icns"
+
+echo "==> 9. Info.plist (version $VERSION)"
+sed -e "s|@VERSION@|$VERSION|g" packaging/macos/Info.plist.in > "$CONTENTS/Info.plist"
+plutil -lint "$CONTENTS/Info.plist" >/dev/null
+[ "$(plutil -extract CFBundleIdentifier raw "$CONTENTS/Info.plist")" = "$BUNDLE_ID" ] || die "Info.plist bundle id is not $BUNDLE_ID"
+
+echo "==> 10. THIRD-PARTY.md"
+cp LICENSE-MIT LICENSE-APACHE "$LICENSES/"
+{
+  if [ -s "$WORK/gpl-allowed" ]; then
+    echo "# NOT REDISTRIBUTABLE: contains GPL $(paste -sd ',' - < "$WORK/gpl-allowed" | sed 's/,/, /g')"
+    echo
+    echo "This bundle was built with ALLOW_GPL=${ALLOW_GPL:-} for a local test. Do not share it."
+    echo
+  fi
+  echo "# Third-party software in $APP_NAME.app"
+  echo
+  echo "$APP_NAME itself is MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE). The bundle also contains"
+  echo "these Homebrew formulae, copied as built by Homebrew. Their licence files are in the folder named"
+  echo "after each formula, where Homebrew installed any."
+  echo
+  echo "| Formula | Version | Licence | Homepage |"
+  echo "|---|---|---|---|"
+  sort "$WORK/third-party-rows"
+} > "$THIRD_PARTY"
+
+echo "==> 11. no Homebrew paths left"
+bad=0
+while IFS= read -r -d '' f; do
+  file "$f" | grep -q 'Mach-O' || continue
+  if otool -L "$f" | sed 1d | grep -qE "$BREW|/usr/local"; then
+    echo "make-app: Homebrew path left in $f:" >&2
+    otool -L "$f" | sed 1d | grep -E "$BREW|/usr/local" >&2
+    bad=1
+  fi
+  if rpaths_of "$f" | grep -qE "$BREW|/usr/local"; then
+    echo "make-app: Homebrew rpath left in $f" >&2
+    bad=1
+  fi
+  # Every @rpath reference except the file's own id must be satisfied by a bundled library.
+  id="$(otool -D "$f" | sed -n 2p)"
+  for ref in $(otool -L "$f" | sed 1d | awk '{ print $1 }' | grep '^@rpath/' | grep -vxF "${id:-//}" || true); do
+    [ -e "$FW/${ref#@rpath/}" ] || { echo "make-app: $f needs $ref, which is not in Frameworks" >&2; bad=1; }
+  done
+done < <(find "$OUT" -type f \( -perm +111 -o -name '*.dylib' -o -name '*.so' \) -print0)
+[ "$bad" = 0 ] || exit 1
+
+echo "==> 12. ad-hoc signature"
+# Finder and file-provider attributes on the folders make codesign refuse ("detritus").
+/usr/bin/xattr -cr "$OUT"
+codesign --force --deep --sign - "$OUT"
+codesign --verify --deep --strict "$OUT"
+
+echo "Built $OUT ($(du -sh "$OUT" | cut -f1))"
+if [ -s "$WORK/gpl-allowed" ]; then
+  echo "NOT REDISTRIBUTABLE: contains GPL $(paste -sd ',' - < "$WORK/gpl-allowed" | sed 's/,/, /g') (ALLOW_GPL=${ALLOW_GPL:-})" >&2
+fi
