@@ -240,6 +240,36 @@ impl ProfileStore {
         self.save(&file)
     }
 
+    /// Deletes the profile named `name`; `Ok(false)` when there was none (the file is not created).
+    pub fn remove(&self, name: &str) -> Result<bool> {
+        let mut file = self.load()?;
+        let before = file.profiles.len();
+        file.profiles.retain(|p| p.name != name);
+        if file.profiles.len() == before {
+            return Ok(false);
+        }
+        self.save(&file)?;
+        Ok(true)
+    }
+
+    /// One atomic write: the entry named `old_name` becomes `profile`, in the same place in the list. When `old_name`
+    /// is missing, `profile` is appended. Errors when `profile.name` is empty, or when another entry (not `old_name`)
+    /// already has `profile.name`.
+    pub fn replace(&self, old_name: &str, profile: &Profile) -> Result<()> {
+        ensure!(!profile.name.trim().is_empty(), "profile name must not be empty");
+        let mut file = self.load()?;
+        ensure!(
+            !file.profiles.iter().any(|p| p.name == profile.name && p.name != old_name),
+            "a profile named {:?} already exists",
+            profile.name
+        );
+        match file.profiles.iter_mut().find(|p| p.name == old_name) {
+            Some(slot) => *slot = profile.clone(),
+            None => file.profiles.push(profile.clone()),
+        }
+        self.save(&file)
+    }
+
     fn save(&self, file: &ProfilesFile) -> Result<()> {
         let text = toml::to_string(file).context("serialising profiles")?;
         let dir = match self.path.parent() {
@@ -448,6 +478,65 @@ mod tests {
         assert_eq!(again[0], list[0]);
         assert_eq!(again[1], b);
         assert!(again[0].macros[1].schedule().is_none(), "still disabled after a save");
+    }
+
+    #[test]
+    fn remove_deletes_only_that_profile() {
+        let d = tempfile::tempdir().unwrap();
+        let s = ProfileStore::new(d.path().join("p.toml"));
+        for n in ["a", "b", "c"] {
+            s.upsert(&p(n)).unwrap();
+        }
+        assert!(s.remove("b").unwrap());
+        assert_eq!(s.list().unwrap(), vec![p("a"), p("c")]);
+        assert!(!s.remove("b").unwrap());
+    }
+
+    #[test]
+    fn remove_without_file_creates_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("p.toml");
+        assert!(!ProfileStore::new(path.clone()).remove("a").unwrap());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn replace_renames_in_place() {
+        let d = tempfile::tempdir().unwrap();
+        let s = ProfileStore::new(d.path().join("p.toml"));
+        for n in ["a", "b", "c"] {
+            s.upsert(&p(n)).unwrap();
+        }
+        let mut z = p("z");
+        z.port = 8443;
+        z.user = "operator".into();
+        s.replace("b", &z).unwrap();
+        assert_eq!(s.list().unwrap(), vec![p("a"), z, p("c")]);
+    }
+
+    #[test]
+    fn replace_refuses_a_taken_name_or_empty_name() {
+        let d = tempfile::tempdir().unwrap();
+        let s = ProfileStore::new(d.path().join("p.toml"));
+        for n in ["a", "c"] {
+            s.upsert(&p(n)).unwrap();
+        }
+        assert!(s.replace("a", &p("c")).is_err());
+        assert!(s.replace("a", &p("  ")).is_err());
+        assert_eq!(s.list().unwrap(), vec![p("a"), p("c")]);
+    }
+
+    #[test]
+    fn replace_same_name_updates_and_missing_old_appends() {
+        let d = tempfile::tempdir().unwrap();
+        let s = ProfileStore::new(d.path().join("p.toml"));
+        s.upsert(&p("a")).unwrap();
+        let mut a = p("a");
+        a.port = 8443;
+        s.replace("a", &a).unwrap();
+        assert_eq!(s.list().unwrap(), vec![a.clone()]);
+        s.replace("gone", &p("n")).unwrap();
+        assert_eq!(s.list().unwrap(), vec![a, p("n")]);
     }
 
     #[test]

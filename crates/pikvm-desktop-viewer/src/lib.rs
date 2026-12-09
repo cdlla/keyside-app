@@ -8,6 +8,7 @@ pub mod cli;
 pub mod env;
 pub mod macos_bundle;
 pub mod mic_access;
+pub mod profile_edit;
 pub mod profiles;
 pub mod runtime;
 pub mod sdp_audio;
