@@ -1,5 +1,5 @@
-//! The Power menu (spec section 5.4): the ATX LEDs and power on, power off, force off and reset, the last three
-//! confirmed first.
+//! The Power menu (spec section 5.4): the ATX LEDs and power on, power off, force off and reset, each confirmed
+//! first (Ruling W: with an unwired power LED, "power on" presses the button of a running machine).
 
 use std::cell::Cell;
 use std::rc::{Rc, Weak};
@@ -57,7 +57,7 @@ impl PowerChoice {
 
     fn label(self) -> &'static str {
         match self {
-            PowerChoice::On => "Power on",
+            PowerChoice::On => "Power on…",
             PowerChoice::Off => "Power off…",
             PowerChoice::ForceOff => "Force off (long press)…",
             PowerChoice::Reset => "Reset…",
@@ -83,25 +83,30 @@ pub struct ConfirmCopy {
     pub accept: &'static str,
 }
 
-/// What to ask before `c`; `None` when it runs at once.
-pub fn confirm_copy(c: PowerChoice) -> Option<ConfirmCopy> {
+/// What to ask before `c`: every action asks.
+pub fn confirm_copy(c: PowerChoice) -> ConfirmCopy {
     match c {
-        PowerChoice::On => None,
-        PowerChoice::Off => Some(ConfirmCopy {
+        PowerChoice::On => ConfirmCopy {
+            heading: "Power on the remote machine?",
+            body: "This presses the power button briefly. If the PiKVM can't see the power LED, the machine may \
+                   already be on, and the press may shut it down.",
+            accept: "Power on",
+        },
+        PowerChoice::Off => ConfirmCopy {
             heading: "Power off the remote machine?",
             body: "This presses the power button briefly. The remote operating system decides whether to shut down.",
             accept: "Power off",
-        }),
-        PowerChoice::ForceOff => Some(ConfirmCopy {
+        },
+        PowerChoice::ForceOff => ConfirmCopy {
             heading: "Force the remote machine off?",
             body: "This holds the power button for several seconds. Unsaved work on the remote machine will be lost.",
             accept: "Force off",
-        }),
-        PowerChoice::Reset => Some(ConfirmCopy {
+        },
+        PowerChoice::Reset => ConfirmCopy {
             heading: "Reset the remote machine?",
             body: "This presses the reset button. Unsaved work on the remote machine will be lost.",
             accept: "Reset",
-        }),
+        },
     }
 }
 
@@ -184,16 +189,12 @@ impl PowerMenu {
         }
     }
 
-    /// Runs `c`, asking first when it has a confirmation. Checked again after the question: the state may have
-    /// changed while it was open.
+    /// Runs `c` once confirmed. Checked again after the question: the state may have changed while it was open.
     fn activate(self: &Rc<Self>, v: Rc<Viewer>, c: PowerChoice) {
         if !c.allowed_by(self.allowed(&v)) {
             return;
         }
-        let Some(copy) = confirm_copy(c) else {
-            self.send(&v, c);
-            return;
-        };
+        let copy = confirm_copy(c);
         let this = self.clone();
         glib::spawn_future_local(async move {
             if !confirm(&v, copy).await {
@@ -290,23 +291,30 @@ mod tests {
     }
 
     #[test]
-    fn confirm_copy_for_destructive_actions() {
-        assert_eq!(confirm_copy(PowerChoice::On), None);
-        let off = confirm_copy(PowerChoice::Off).expect("power off asks");
+    fn confirm_copy_for_every_action() {
+        let on = confirm_copy(PowerChoice::On);
+        assert_eq!(on.heading, "Power on the remote machine?");
+        assert_eq!(
+            on.body,
+            "This presses the power button briefly. If the PiKVM can't see the power LED, the machine may already \
+             be on, and the press may shut it down."
+        );
+        assert_eq!(on.accept, "Power on");
+        let off = confirm_copy(PowerChoice::Off);
         assert_eq!(off.heading, "Power off the remote machine?");
         assert_eq!(
             off.body,
             "This presses the power button briefly. The remote operating system decides whether to shut down."
         );
         assert_eq!(off.accept, "Power off");
-        let force = confirm_copy(PowerChoice::ForceOff).expect("force off asks");
+        let force = confirm_copy(PowerChoice::ForceOff);
         assert_eq!(force.heading, "Force the remote machine off?");
         assert_eq!(
             force.body,
             "This holds the power button for several seconds. Unsaved work on the remote machine will be lost."
         );
         assert_eq!(force.accept, "Force off");
-        let reset = confirm_copy(PowerChoice::Reset).expect("reset asks");
+        let reset = confirm_copy(PowerChoice::Reset);
         assert_eq!(reset.heading, "Reset the remote machine?");
         assert_eq!(reset.body, "This presses the reset button. Unsaved work on the remote machine will be lost.");
         assert_eq!(reset.accept, "Reset");
@@ -334,7 +342,7 @@ mod tests {
 
         let actions = section(1);
         let expected = [
-            ("Power on", "win.atx-on"),
+            ("Power on…", "win.atx-on"),
             ("Power off…", "win.atx-off"),
             ("Force off (long press)…", "win.atx-force-off"),
             ("Reset…", "win.atx-reset"),

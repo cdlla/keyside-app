@@ -75,7 +75,7 @@ pub struct AtxActions {
 }
 
 /// Spec section 5.4: none while offline, while ATX is busy or while a call from this app is in flight (no double
-/// fire); otherwise "Power on" only with the power LED off, "Power off…" only with it on, the others always.
+/// fire); otherwise "Power on…" only with the power LED off, "Power off…" only with it on, the others always.
 pub fn atx_actions(a: &AtxState, online: bool, in_flight: bool) -> AtxActions {
     if !online || a.busy || in_flight {
         return AtxActions::default();
