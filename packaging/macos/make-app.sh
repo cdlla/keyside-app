@@ -7,7 +7,8 @@
 # (cairo-script-nolzo.sh) and the bundle gets that copy instead.
 #
 # ALLOW_GPL=formula[,formula...] lets the named GPL-only formulae through for a local smoke
-# build only. THIRD-PARTY.md is then stamped NOT REDISTRIBUTABLE.
+# build only. THIRD-PARTY.md is then stamped NOT REDISTRIBUTABLE. It never lets lzo through:
+# step 11 refuses liblzo2 whatever ALLOW_GPL says.
 set -euo pipefail
 
 PLUGINS=(coreelements app typefindfunctions videoparsersbad applemedia jpeg videoconvertscale opengl webrtc nice rtp rtpmanager srtp dtls sctp opus audioconvert audioresample volume autodetect osxaudio)
@@ -60,11 +61,16 @@ done
 echo "==> 0. cairo script interpreter without lzo"
 HB_CSI="$BREW/opt/cairo/lib/libcairo-script-interpreter.2.dylib"
 CSI_DIR=""
-hb_csi_links="$(otool -L "$HB_CSI")" || die "cannot read $HB_CSI"
+hb_csi_links=""
+if [ -f "$HB_CSI" ]; then hb_csi_links="$(otool -L "$HB_CSI")" || die "cannot read $HB_CSI"; fi
 if [[ "$hb_csi_links" == *liblzo2* ]]; then
   packaging/macos/cairo-script-nolzo.sh
   CSI_DIR="$(packaging/macos/cairo-script-nolzo.sh --print-dir)"
   case "$CSI_DIR" in /*) ;; *) CSI_DIR="$ROOT/$CSI_DIR" ;; esac
+  # The THIRD-PARTY.md row names the source the script pins, so the two can't drift apart.
+  CSI_PINS="$(packaging/macos/cairo-script-nolzo.sh --print-pins)"
+  { IFS= read -r CSI_VERSION; IFS= read -r CSI_URL; IFS= read -r CSI_SHA256; } <<< "$CSI_PINS"
+  [ -n "$CSI_VERSION" ] && [ -n "$CSI_URL" ] && [ "${#CSI_SHA256}" = 64 ] || die "cairo-script-nolzo.sh --print-pins gave '$CSI_PINS'"
 else
   echo "make-app: Homebrew's cairo script interpreter no longer links lzo; cairo-script-nolzo.sh can be retired"
 fi
@@ -272,7 +278,7 @@ copy_deps() {
     if [ ! -e "$FW/$base" ] && [ "$base" = libcairo-script-interpreter.2.dylib ] && [ -n "$CSI_DIR" ]; then
       # The copy rebuilt without lzo (step 0) replaces Homebrew's; its licence is cairo's own.
       cp "$CSI_DIR/$base" "$FW/$base"
-      echo "| cairo (libcairo-script-interpreter, rebuilt without lzo) | 1.18.6 | \`LGPL-2.1-only OR MPL-1.1\` | https://cairographics.org/releases/cairo-1.18.6.tar.xz (sha256 1c767308…f157d4); see cairo-script-interpreter/SOURCE.md |" \
+      echo "| cairo (libcairo-script-interpreter, rebuilt without lzo) | $CSI_VERSION | \`LGPL-2.1-only OR MPL-1.1\` | $CSI_URL (sha256 ${CSI_SHA256:0:8}…${CSI_SHA256: -6}); see cairo-script-interpreter/SOURCE.md |" \
         >> "$WORK/third-party-rows"
       mkdir -p "$LICENSES/cairo-script-interpreter"
       cp "$CSI_DIR/SOURCE.md" "$CSI_DIR"/COPYING* "$LICENSES/cairo-script-interpreter/"
@@ -381,6 +387,12 @@ packaging/third-party-crates.sh "$LICENSES/rust-crates"
   echo
   echo "The bundle also contains these Homebrew formulae, copied as built by Homebrew. Their licence"
   echo "files are in the folder named after each formula, where Homebrew installed any."
+  if [ -n "$CSI_DIR" ]; then
+    echo
+    echo "One row is the exception: cairo's script interpreter (libcairo-script-interpreter) was not"
+    echo "copied from Homebrew but rebuilt from cairo's unmodified source without lzo. Its row gives that"
+    echo "source in place of a homepage, and cairo-script-interpreter/SOURCE.md says how it was built."
+  fi
   echo
   echo "| Formula | Version | Licence | Homepage |"
   echo "|---|---|---|---|"

@@ -92,7 +92,8 @@ The app is MIT OR Apache-2.0, so the bundle must not contain GPL-only code.
 `ALLOW_GPL=formula[,formula...]` lets the named GPL-only formulae through, for a local test build
 only. It stamps `THIRD-PARTY.md` "NOT REDISTRIBUTABLE" and prints a warning at the end; do not share
 a bundle built this way. No build needs it today. It stays as an escape hatch in case a new Homebrew
-release pulls in another GPL-only library.
+release pulls in another GPL-only library. It does not apply to lzo: `ALLOW_GPL=lzo` no longer
+builds anything, because step 11 refuses `liblzo2` whatever `ALLOW_GPL` says.
 
 Formulae whose Homebrew licence lists both GPL and LGPL parts (for example `gettext`, `fribidi`,
 `gnutls`, `libidn2`) pass under the rule above. The rule assumes the bundled library is the LGPL
@@ -108,24 +109,30 @@ cairo's build lzo is optional.
 **What GTK uses it for.** Only GSK's render-node parser calls the interpreter, when it reads a
 `cairo` render node that holds a script (GTK's inspector and `gtk4-rendernode-tool` do this). The app
 never parses render nodes, so the rebuilt copy changes nothing it does. Without lzo, the interpreter
-can't read LZO-compressed data in a cairo script; nothing else changes.
+can't read LZO-compressed data in a cairo script, and `cairo_script_interpreter_translate_stream`
+stores data uncompressed instead of compressing it. Nothing GTK uses changes.
 
 **The script.** `cairo-script-nolzo.sh` builds the library on its own from the unmodified upstream
 source, with `clang`, against Homebrew's installed cairo, freetype and fontconfig:
 
-1. It refuses unless Homebrew's cairo (`pkg-config --modversion cairo`) is the pinned version.
+1. It refuses unless Homebrew's cairo (`pkg-config --modversion cairo`) is the pinned version, and
+   unless `pkg-config` finds cairo, freetype and fontconfig in Homebrew's own kegs.
 2. It downloads the pinned tarball to `target/macos/deps/` once, and checks its sha256 before every
    build. On a mismatch it deletes the file and stops.
-3. It compiles the interpreter's seven C files with a small `config.h` that leaves lzo out, for
-   arm64 and the same minimum macOS as Homebrew's `libcairo`, and links them with the same install
-   name (`@rpath/libcairo-script-interpreter.2.dylib`) and Darwin versions as cairo's own build.
+3. It compiles the interpreter's seven C files with a small `config.h` that leaves lzo out, with the
+   C flags cairo's own build adds (`-std=gnu11 -fno-strict-aliasing` and the rest), for arm64 and
+   the same minimum macOS as Homebrew's `libcairo`. It links them with the same install name
+   (`@rpath/libcairo-script-interpreter.2.dylib`) and Darwin versions as cairo's own build.
 4. It checks the result against Homebrew's copy and stops on any difference: the same exported
-   symbols, the same imported symbols minus lzo's, every cairo symbol it imports exported by
-   Homebrew's `libcairo`, no lzo anywhere, the install name, the versions, and arm64 only.
+   symbols, the same imported symbols minus lzo's (both sides also leave out the `___*` symbols the
+   compiler and C library supply), every cairo symbol it imports exported by Homebrew's `libcairo`,
+   no lzo anywhere, the install name, Homebrew's Darwin versions, and arm64 only.
 5. It writes `target/macos/deps/cairo-script-interpreter-<version>-nolzo/`: the library, cairo's
-   `COPYING*` files, `SOURCE.md` (the source URL, the sha256, the `config.h` and the exact commands)
-   and a stamp. While the stamp matches the script and its pins, a later run prints `up to date` and
-   does nothing.
+   `COPYING*` files, `SOURCE.md` (the source URL, the sha256, the `config.h`, the exact commands and
+   the compiler and library versions) and a stamp. The stamp records the script, its pins, the
+   sha256 of Homebrew's `libcairo` and interpreter, the freetype and fontconfig versions and the
+   header paths. While it matches, a later run prints `up to date` and does nothing. When Homebrew
+   changes cairo, even as a rebuild of the same version, the script builds and checks again.
 
 `make-app.sh` runs it only when Homebrew's interpreter links `liblzo2`, bundles the rebuilt copy in
 place of Homebrew's, lists it in `THIRD-PARTY.md` as "cairo (libcairo-script-interpreter, rebuilt
@@ -137,9 +144,9 @@ then be retired.
 `CAIRO_SHA256`. When Homebrew moves to a new cairo, the script refuses until they are updated. Update
 all three together: the version Homebrew has installed, the release tarball's URL on
 `cairographics.org/releases/`, and its sha256, which must equal the checksum in Homebrew's `cairo`
-formula (`urls.stable.checksum` in `brew info --json=v2 cairo`). Also update the version and sha256 in
-the `THIRD-PARTY.md` row in `make-app.sh`. Then run the script: its checks show whether the
-interpreter's interface changed.
+formula (`urls.stable.checksum` in `brew info --json=v2 cairo`). `make-app.sh` takes the
+`THIRD-PARTY.md` row's version, URL and sha256 from the script (`--print-pins`), so nothing else
+needs editing. Then run the script: its checks show whether the interpreter's interface changed.
 
 ## Gatekeeper
 
