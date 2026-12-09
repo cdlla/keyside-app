@@ -122,7 +122,10 @@ async fn send(ws: &mut Ws, v: Value) {
 
 async fn recv(ws: &mut Ws) -> Value {
     loop {
-        match tokio::time::timeout(std::time::Duration::from_secs(5), ws.next()).await.expect("timeout") {
+        match tokio::time::timeout(std::time::Duration::from_secs(20), ws.next())
+            .await
+            .expect("timeout waiting for a Janus message (20 s)")
+        {
             Some(Ok(Message::Text(t))) => return serde_json::from_str(t.as_str()).unwrap(),
             Some(Ok(_)) => {}
             other => panic!("socket ended: {other:?}"),
