@@ -103,6 +103,37 @@ pub async fn login_dialog(
     })
 }
 
+/// A dialog body: `content` above a right-aligned row of `buttons`, inside a header-bar toolbar view.
+pub(crate) fn dialog_view(content: &[&gtk::Widget], buttons: &[&gtk::Button]) -> adw::ToolbarView {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    row.set_halign(gtk::Align::End);
+    for b in buttons {
+        row.append(*b);
+    }
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 18);
+    body.set_margin_top(12);
+    body.set_margin_bottom(18);
+    body.set_margin_start(18);
+    body.set_margin_end(18);
+    for w in content {
+        body.append(*w);
+    }
+    body.append(&row);
+    let view = adw::ToolbarView::new();
+    view.add_top_bar(&adw::HeaderBar::new());
+    view.set_content(Some(&body));
+    view
+}
+
+pub(crate) fn close_on_click(button: &gtk::Button, dialog: &adw::Dialog) {
+    let dialog = dialog.downgrade();
+    button.connect_clicked(move |_| {
+        if let Some(d) = dialog.upgrade() {
+            d.close();
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -7,7 +7,7 @@ use adw::prelude::*;
 use gtk::{gdk, gio};
 use tracing::debug;
 
-use crate::ui::keys::{close_on_click, dialog_view};
+use crate::ui::dialogs::{close_on_click, dialog_view};
 use crate::ui::viewer::Viewer;
 
 /// Text longer than this many characters is confirmed before it is typed.
