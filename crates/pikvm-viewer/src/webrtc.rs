@@ -68,7 +68,7 @@ pub fn on_session_event(
     send: impl Fn(WebRtcSignal) + Clone + Send + Sync + 'static,
 ) {
     match ev {
-        SessionEvent::WebRtcOffer { leg, sdp, stun } => {
+        SessionEvent::WebRtcOffer { leg, sdp, stun, .. } => {
             debug!("WebRTC offer: {sdp}");
             pipeline.webrtc_offer(*leg, sdp, stun.as_deref(), WebRtcOut::signals(*leg, send));
         }

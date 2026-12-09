@@ -132,9 +132,18 @@ impl Leg {
         Some(from + start_timeout(timing, self.kind))
     }
 
-    fn spawn(id: LegId, kind: StreamKind, env: &LegEnv, sink: &SharedSink, emit: &OnEvent, wake: &Arc<Notify>) -> Leg {
+    /// `mic`: send the microphone (WebRTC only).
+    fn spawn(
+        id: LegId,
+        kind: StreamKind,
+        env: &LegEnv,
+        mic: bool,
+        sink: &SharedSink,
+        emit: &OnEvent,
+        wake: &Arc<Notify>,
+    ) -> Leg {
         let (ep, pin, token, timing) = (env.ep.clone(), env.pin, env.token.clone(), env.timing);
-        let want = AvRequest { audio: env.audio, mic: false };
+        let want = AvRequest { audio: env.audio, mic };
         let events_on = Arc::new(AtomicBool::new(true));
         let offered = Arc::new(Mutex::new(None));
         let mut sink = sink.clone();
@@ -165,7 +174,13 @@ impl Leg {
                                 tracing::debug!("webrtc offer (features {features:?}, sent {sent:?}): {sdp}");
                                 *offered.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
                                 wake.notify_one();
-                                emit(SessionEvent::WebRtcOffer { leg: id, sdp, stun: stun_for(&host, stun) });
+                                emit(SessionEvent::WebRtcOffer {
+                                    leg: id,
+                                    sdp,
+                                    stun: stun_for(&host, stun),
+                                    features,
+                                    sent,
+                                });
                             }
                             WebRtcEvent::Candidate { mline, candidate } => {
                                 emit(SessionEvent::WebRtcCandidate { leg: id, mline, candidate });
@@ -257,6 +272,8 @@ pub(super) struct Video {
     failures: u32,
     /// The id of the last leg started.
     last_id: u64,
+    /// Send the microphone on the WebRTC leg. Only `set_mic` sets it; every leg start except `restart` clears it.
+    mic: bool,
     sink: SharedSink,
     emit: OnEvent,
     timing: Timing,
@@ -272,6 +289,7 @@ impl Video {
             retry: None,
             failures: 0,
             last_id: 0,
+            mic: false,
             sink,
             emit,
             timing,
@@ -283,12 +301,43 @@ impl Video {
     pub fn set_mode(&mut self, mode: StreamMode) {
         self.policy.set_mode(mode);
         self.failures = 0;
+        self.mic = false;
     }
 
     /// A new connection starts: failures of the previous one don't count (Auto keeps its sticky kind).
     pub fn on_connect(&mut self) {
         self.failures = 0;
         self.policy.reset_failures();
+        self.mic = false;
+    }
+
+    fn on_webrtc(&self) -> bool {
+        self.leg.as_ref().is_some_and(|l| l.kind == StreamKind::WebRtc)
+    }
+
+    /// Replaces a running WebRTC leg with a new one (new `LegId`) that asks for `env.audio` and `self.mic`. Not a
+    /// failure: no `StreamFailed`, the failure count and the policy are untouched. Does nothing on other kinds.
+    pub async fn restart(&mut self, env: &LegEnv) {
+        if self.on_webrtc() {
+            self.stop().await;
+            self.start_with_mic(StreamKind::WebRtc, env);
+        }
+    }
+
+    /// The sound setting in `env` changed: a running WebRTC leg restarts to ask for it (keeping the mic). Other
+    /// kinds carry no sound; the next WebRTC leg picks it up from `env`.
+    pub async fn on_audio_change(&mut self, env: &LegEnv) {
+        self.restart(env).await;
+    }
+
+    /// Turns the microphone on or off by restarting the running WebRTC leg; ignored on other kinds.
+    pub async fn set_mic(&mut self, on: bool, env: &LegEnv) {
+        if !self.on_webrtc() {
+            tracing::debug!("mic ignored: not WebRTC");
+            return;
+        }
+        self.mic = on;
+        self.restart(env).await;
     }
 
     pub fn set_device_h264(&mut self, h264: Option<bool>) {
@@ -323,12 +372,20 @@ impl Video {
         self.begin(env).await;
     }
 
+    /// Starts a leg with the mic off. Every leg start goes through here (a new connection, a stream switch, an
+    /// Auto move, a retry) except `restart`, so the mic never comes back without `set_mic`.
     fn start(&mut self, kind: StreamKind, env: &LegEnv) {
+        self.mic = false;
+        self.start_with_mic(kind, env);
+    }
+
+    /// Starts a leg that keeps the current mic flag.
+    fn start_with_mic(&mut self, kind: StreamKind, env: &LegEnv) {
         self.last_id += 1;
         let id = LegId(self.last_id);
         self.sink.begin_leg(kind, id);
         (self.emit)(SessionEvent::StreamStarting { kind, leg: id });
-        self.leg = Some(Leg::spawn(id, kind, env, &self.sink, &self.emit, &self.offer_wake));
+        self.leg = Some(Leg::spawn(id, kind, env, self.mic, &self.sink, &self.emit, &self.offer_wake));
     }
 
     /// Stops the running leg and cancels a pending retry.

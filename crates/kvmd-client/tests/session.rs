@@ -4,9 +4,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{ReportingSink, admin, ms, secs, wait_until};
-use fake_kvmd::{FakeKvmd, FakeOptions};
+use fake_kvmd::{FakeKvmd, FakeOptions, JanusOptions};
 use kvmd_client::auth::{Credentials, Password};
 use kvmd_client::hid::event::InputEvent;
+use kvmd_client::janus::AvRequest;
 use kvmd_client::session::{
     LegId, SessionConfig, SessionEvent, SessionHandle, SessionStatus, backoff_delay, spawn_session,
 };
@@ -847,4 +848,165 @@ async fn print_text_queued_at_shutdown_still_completes() {
     h.shutdown().await;
     let r = tokio::time::timeout(secs(1), rx).await.unwrap().expect("done must be called");
     assert!(matches!(r, Err(kvmd_client::Error::Unreachable(_))), "{r:?}");
+}
+
+/// A fake whose Janus has sound and a microphone.
+fn av_fake(opts: FakeOptions) -> FakeOptions {
+    FakeOptions { janus: JanusOptions { audio: true, mic: true, ..Default::default() }, ..opts }
+}
+
+/// Offers in these tests are never answered: a long start timeout keeps the leg from failing and retrying on its
+/// own, so a new leg can only come from the restart under test.
+fn unanswered(config: SessionConfig) -> SessionConfig {
+    SessionConfig { timing: Timing { webrtc_first_frame_timeout: secs(30), ..common::fast() }, ..config }
+}
+
+/// `(audio, mic)` of every Janus `watch` so far, in order.
+fn watches(f: &FakeKvmd) -> Vec<(bool, bool)> {
+    f.janus_requests()
+        .iter()
+        .filter(|r| r["body"]["request"] == "watch")
+        .map(|r| {
+            let p = &r["body"]["params"];
+            (p["audio"].as_bool().unwrap(), p["mic"].as_bool().unwrap())
+        })
+        .collect()
+}
+
+async fn wait_watches(f: &FakeKvmd, n: usize) -> Vec<(bool, bool)> {
+    wait_until(|| watches(f).len() >= n, secs(5)).await;
+    watches(f)
+}
+
+/// The `sent` of leg `leg`'s offer, once it arrives.
+async fn sent_of(rec: &Recorder, leg: LegId) -> AvRequest {
+    rec.wait_for(offer_for(leg), secs(5)).await;
+    rec.0
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|e| match e {
+            SessionEvent::WebRtcOffer { leg: l, sent, .. } if *l == leg => Some(*sent),
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// Waits for WebRTC leg number `n` (1-based) and returns its id.
+async fn webrtc_leg(rec: &Recorder, n: usize) -> LegId {
+    rec.wait_for_count(starting(StreamKind::WebRtc), n, secs(5)).await;
+    legs(rec, StreamKind::WebRtc)[n - 1]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_audio_restarts_only_a_webrtc_leg() {
+    let (f, ep, pin) = common::start(av_fake(Default::default())).await;
+    let (h, rec, _sink) = spawn(unanswered(with_mode(&ep, &pin, StreamMode::WebRtc)));
+    let first = webrtc_leg(&rec, 1).await;
+    assert_eq!(sent_of(&rec, first).await, AvRequest { audio: false, mic: false });
+    h.send(InputEvent::Key { code: "KeyA", pressed: true });
+    h.set_audio(true);
+    let second = webrtc_leg(&rec, 2).await;
+    assert_ne!(second, first);
+    assert_eq!(wait_watches(&f, 2).await, vec![(false, false), (true, false)]);
+    assert_eq!(sent_of(&rec, second).await, AvRequest { audio: true, mic: false });
+    assert_eq!(rec.count(failed), 0);
+    // Input runs on `/api/ws`, which the restart leaves alone: the held key is released on the same socket.
+    h.send(InputEvent::Key { code: "KeyA", pressed: false });
+    wait_until(|| f.input_messages().len() >= 2, secs(2)).await;
+    let seen: Vec<String> = f.input_messages().iter().map(|m| fake_kvmd::describe_input(m)).collect();
+    assert_eq!(seen, vec!["key KeyA down".to_string(), "key KeyA up".to_string()]);
+    assert_eq!(f.ws_queries().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_audio_on_direct_waits_for_webrtc() {
+    let (f, ep, pin) = common::start(av_fake(Default::default())).await;
+    let (h, rec, _sink) = spawn(unanswered(with_mode(&ep, &pin, StreamMode::Direct)));
+    rec.wait_for(active(StreamKind::Direct), secs(5)).await;
+    h.set_audio(true);
+    tokio::time::sleep(ms(500)).await;
+    assert_eq!(rec.count(|e| matches!(e, SessionEvent::StreamStarting { .. })), 1);
+    assert!(watches(&f).is_empty());
+    h.set_stream(StreamMode::WebRtc);
+    assert_eq!(wait_watches(&f, 1).await, vec![(true, false)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_mic_restarts_with_mic() {
+    let (f, ep, pin) = common::start(av_fake(Default::default())).await;
+    let (h, rec, _sink) = spawn(unanswered(with_mode(&ep, &pin, StreamMode::WebRtc)));
+    let first = webrtc_leg(&rec, 1).await;
+    sent_of(&rec, first).await;
+    h.set_mic(true);
+    let second = webrtc_leg(&rec, 2).await;
+    assert_eq!(wait_watches(&f, 2).await[1], (false, true));
+    assert_eq!(sent_of(&rec, second).await, AvRequest { audio: false, mic: true });
+    h.set_audio(true);
+    let third = webrtc_leg(&rec, 3).await;
+    assert_eq!(wait_watches(&f, 3).await[2], (true, true));
+    sent_of(&rec, third).await;
+    h.set_mic(false);
+    webrtc_leg(&rec, 4).await;
+    assert_eq!(wait_watches(&f, 4).await[3], (true, false));
+    assert_eq!(rec.count(failed), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mic_is_cleared_by_reconnect_and_stream_switch() {
+    let (f, ep, pin) = common::start(av_fake(Default::default())).await;
+    let (h, rec, _sink) = spawn(unanswered(with_mode(&ep, &pin, StreamMode::WebRtc)));
+    sent_of(&rec, webrtc_leg(&rec, 1).await).await;
+    h.set_mic(true);
+    sent_of(&rec, webrtc_leg(&rec, 2).await).await;
+    assert_eq!(wait_watches(&f, 2).await[1], (false, true));
+    h.reconnect_now();
+    sent_of(&rec, webrtc_leg(&rec, 3).await).await;
+    assert_eq!(wait_watches(&f, 3).await[2], (false, false));
+    h.set_mic(true);
+    sent_of(&rec, webrtc_leg(&rec, 4).await).await;
+    assert_eq!(wait_watches(&f, 4).await[3], (false, true));
+    h.set_stream(StreamMode::WebRtc);
+    webrtc_leg(&rec, 5).await;
+    assert_eq!(wait_watches(&f, 5).await[4], (false, false));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_is_not_a_failure() {
+    let (f, ep, pin) = common::start(av_fake(FakeOptions { offer_h264: false, ..Default::default() })).await;
+    let (h, rec, _sink) = spawn(unanswered(cfg(&ep, &pin, admin())));
+    sent_of(&rec, webrtc_leg(&rec, 1).await).await;
+    // Auto reaches WebRTC only after Direct failed.
+    assert_eq!(rec.count(|e| matches!(e, SessionEvent::StreamFailed { kind: StreamKind::Direct, .. })), 1);
+    assert_eq!(rec.count(failed), 1);
+    h.set_audio(true);
+    sent_of(&rec, webrtc_leg(&rec, 2).await).await;
+    assert_eq!(wait_watches(&f, 2).await[1], (true, false));
+    tokio::time::sleep(ms(200)).await;
+    let kinds: Vec<StreamKind> = rec
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            SessionEvent::StreamStarting { kind, .. } => Some(*kind),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kinds, vec![StreamKind::Direct, StreamKind::WebRtc, StreamKind::WebRtc]);
+    assert_eq!(rec.count(failed), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mic_is_cleared_by_a_retry() {
+    // `fast()` fails an unanswered WebRTC leg after 1 s; fixed WebRTC then retries the same kind.
+    let (f, ep, pin) = common::start(av_fake(Default::default())).await;
+    let (h, rec, _sink) = spawn(with_mode(&ep, &pin, StreamMode::WebRtc));
+    rec.wait_for(offer_for(webrtc_leg(&rec, 1).await), secs(5)).await;
+    h.set_mic(true);
+    let second = webrtc_leg(&rec, 2).await;
+    assert_eq!(sent_of(&rec, second).await, AvRequest { audio: false, mic: true });
+    rec.wait_for(failed, secs(5)).await;
+    webrtc_leg(&rec, 3).await;
+    assert_eq!(wait_watches(&f, 3).await[1..], [(false, true), (false, false)]);
 }

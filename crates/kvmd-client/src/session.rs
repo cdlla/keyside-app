@@ -21,7 +21,7 @@ use crate::device::{self, DeviceCall, UploadProgress, UploadRequest};
 use crate::hid::event::InputEvent;
 use crate::http::https_request;
 use crate::input::{InputEnd, InputMsg, run_input};
-use crate::janus::WebRtcCtl;
+use crate::janus::{AvFeatures, AvRequest, WebRtcCtl};
 use crate::media::FrameSink;
 use crate::proto::device::{AtxState, GpioState, MsdState, StreamerSettings};
 use crate::proto::kvmd::{HidState, KvmdEvent};
@@ -101,11 +101,14 @@ pub enum SessionEvent {
         reason: String,
         offer_auto: bool,
     },
-    /// The device's WebRTC offer; answer with `SessionHandle::webrtc_answer`.
+    /// The device's WebRTC offer; answer with `SessionHandle::webrtc_answer`. `features` is what the device has;
+    /// `sent` is what this leg asked for and the offer carries (sound, and whether this leg takes the microphone).
     WebRtcOffer {
         leg: LegId,
         sdp: String,
         stun: Option<String>,
+        features: AvFeatures,
+        sent: AvRequest,
     },
     /// A remote ICE candidate.
     WebRtcCandidate {
@@ -179,6 +182,8 @@ enum Cmd {
     SetStream(StreamMode),
     WebRtc(LegId, WebRtcCtl),
     WebRtcFailed(LegId, String),
+    SetAudio(bool),
+    SetMic(bool),
     PrintText(String, PrintDone),
     Device(DeviceCall, DeviceDone),
     Snapshot(PathBuf, SnapshotDone),
@@ -192,16 +197,26 @@ fn fail(cmd: Cmd, e: Error) {
         Cmd::Device(_, done) => done(Err(e)),
         Cmd::Snapshot(_, done) => done(Err(e)),
         Cmd::Upload(_, _, _, done) => done(Err(e)),
-        Cmd::Keyframe | Cmd::SetStream(_) | Cmd::WebRtc(..) | Cmd::WebRtcFailed(..) => {}
+        Cmd::Keyframe
+        | Cmd::SetStream(_)
+        | Cmd::WebRtc(..)
+        | Cmd::WebRtcFailed(..)
+        | Cmd::SetAudio(_)
+        | Cmd::SetMic(_) => {}
     }
 }
 
-/// Applies a command received while no connection runs: only a stream change matters then. Keyframe and
-/// WebRTC commands are dropped on purpose: they belong to a leg that no longer exists. Prints, device calls, snapshots
-/// and uploads fail at once.
-fn absorb(video: &mut Video, cmd: Cmd) {
+/// Applies a command received while no connection runs: only a stream change and the sound setting (`audio`, the
+/// session's `SessionConfig::audio`) matter then. Keyframe, WebRTC and mic commands are dropped on purpose: they
+/// belong to a leg that no longer exists, and the next connection starts with the mic off. Prints, device calls,
+/// snapshots and uploads fail at once.
+fn absorb(video: &mut Video, audio: &mut bool, cmd: Cmd) {
     match cmd {
         Cmd::SetStream(mode) => video.set_mode(mode),
+        Cmd::SetAudio(on) => {
+            tracing::info!("sound {}", if on { "on" } else { "off" });
+            *audio = on;
+        }
         cmd => fail(cmd, Error::Unreachable("not connected".into())),
     }
 }
@@ -244,6 +259,20 @@ impl SessionHandle {
     /// Switches the stream: stops the current leg and starts one for `mode`. Input is not interrupted.
     pub fn set_stream(&self, mode: StreamMode) {
         let _ = self.cmds.send(Cmd::SetStream(mode));
+    }
+
+    /// Play sound (`SessionConfig::audio`) for the rest of the session. A running WebRTC leg is restarted to ask
+    /// for it (a restart is not a failure, and keeps the mic as it is); otherwise it applies to the next WebRTC leg.
+    /// Input is not interrupted.
+    pub fn set_audio(&self, on: bool) {
+        let _ = self.cmds.send(Cmd::SetAudio(on));
+    }
+
+    /// Sends the microphone to the device, or stops it. Only a running WebRTC leg can carry it: that leg is
+    /// restarted with the mic on or off (not a failure). Ignored otherwise. The mic is turned off by every other
+    /// leg start: a new connection, a reconnect, a stream switch or a retry. Input is not interrupted.
+    pub fn set_mic(&self, on: bool) {
+        let _ = self.cmds.send(Cmd::SetMic(on));
     }
 
     /// The reporter the viewer calls for every frame that reaches its video sink.
@@ -524,7 +553,7 @@ impl Supervisor {
     /// Applies commands queued while no connection runs.
     fn absorb_commands(&mut self) {
         while let Ok(cmd) = self.cmds.try_recv() {
-            absorb(&mut self.video, cmd);
+            absorb(&mut self.video, &mut self.cfg.audio, cmd);
         }
     }
 
@@ -566,14 +595,14 @@ impl Supervisor {
                     end
                 }
                 None => {
-                    let cfg = &self.cfg;
-                    let attempt_login = login(&cfg.endpoint, &cfg.pin, &cfg.credentials);
+                    // Field borrows, so `absorb` can store the sound setting meanwhile.
+                    let attempt_login = login(&self.cfg.endpoint, &self.cfg.pin, &self.cfg.credentials);
                     tokio::pin!(attempt_login);
                     let r = loop {
                         tokio::select! {
                             r = &mut attempt_login => break Some(r),
                             _ = &mut self.shutdown => break None,
-                            Some(cmd) = self.cmds.recv() => absorb(&mut self.video, cmd),
+                            Some(cmd) = self.cmds.recv() => absorb(&mut self.video, &mut self.cfg.audio, cmd),
                         }
                     };
                     match r {
@@ -618,7 +647,7 @@ impl Supervisor {
                     _ = &mut nap => break,
                     _ = self.reconnect.recv() => break,
                     _ = &mut self.shutdown => return,
-                    Some(cmd) = self.cmds.recv() => absorb(&mut self.video, cmd),
+                    Some(cmd) = self.cmds.recv() => absorb(&mut self.video, &mut self.cfg.audio, cmd),
                 }
             }
             self.status(SessionStatus::Connecting);
@@ -633,7 +662,7 @@ impl Supervisor {
             let _ = kvmd_tx.send((Instant::now(), ev));
         };
         let (ep, pin, timing) = (&self.cfg.endpoint, &self.cfg.pin, self.cfg.timing);
-        let env = LegEnv { ep: ep.clone(), pin: *pin, token: token.cloned(), timing, audio: self.cfg.audio };
+        let mut env = LegEnv { ep: ep.clone(), pin: *pin, token: token.cloned(), timing, audio: self.cfg.audio };
         let input = run_input(ep, pin, token, timing, &mut self.input, &mut on_kvmd);
         tokio::pin!(input);
 
@@ -655,6 +684,16 @@ impl Supervisor {
                     Cmd::Keyframe => video.keyframe(),
                     Cmd::SetStream(mode) => video.set_stream(mode, &env).await,
                     Cmd::WebRtc(leg, msg) => video.webrtc(leg, msg),
+                    Cmd::SetAudio(on) => {
+                        tracing::info!("sound {}", if on { "on" } else { "off" });
+                        self.cfg.audio = on;
+                        env.audio = on;
+                        video.on_audio_change(&env).await;
+                    }
+                    Cmd::SetMic(on) => {
+                        tracing::info!("mic {}", if on { "on" } else { "off" });
+                        video.set_mic(on, &env).await;
+                    }
                     Cmd::PrintText(text, done) => {
                         let (ep, pin, token) = (ep.clone(), *pin, token.cloned());
                         tokio::spawn(async move { done(print_text(ep, pin, token, text).await) });
