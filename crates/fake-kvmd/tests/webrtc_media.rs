@@ -133,6 +133,17 @@ async fn recv(ws: &mut Ws) -> Value {
     }
 }
 
+/// The next Janus message that isn't a `trickle`: candidates the fake gathers arrive unsolicited and interleave with
+/// replies once the offer is out.
+async fn recv_reply(ws: &mut Ws) -> Value {
+    loop {
+        let v = recv(ws).await;
+        if v["janus"] != "trickle" {
+            return v;
+        }
+    }
+}
+
 struct Handles {
     s: u64,
     h: u64,
@@ -600,8 +611,10 @@ async fn mic_pad_after_remote_offer_answers_on_the_audio_line() {
         let mut start = msg(&h, "s", json!({"request":"start"}));
         start["jsep"] = json!({"type":"answer","sdp":answer});
         send(&mut ws, start).await;
-        assert_eq!(recv(&mut ws).await["janus"], "ack");
-        assert_eq!(recv(&mut ws).await["plugindata"]["data"]["result"]["status"], "started");
+        // The fake's candidates for the offer trickle from its own thread and may come before, between or after
+        // the replies to `start`.
+        assert_eq!(recv_reply(&mut ws).await["janus"], "ack");
+        assert_eq!(recv_reply(&mut ws).await["plugindata"]["data"]["result"]["status"], "started");
     }
 }
 
