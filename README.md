@@ -2,6 +2,8 @@
 
 A native desktop viewer for PiKVM devices. It shows the H.264 video stream and sends keyboard and mouse input over the kvmd WebSocket API, without a browser.
 
+Free and open source. If it saves you time, you can [buy me a coffee](https://buymeacoffee.com/codilla) ☕
+
 ## Screenshots
 
 <!-- OWNER-TODO: screenshot -->
@@ -135,5 +137,7 @@ The Power, Drive and GPIO menus come after Text on the bar, in the PiKVM web UI'
 Status: early development.
 
 Contributing: see `CONTRIBUTING.md`.
+
+Support development: [buymeacoffee.com/codilla](https://buymeacoffee.com/codilla).
 
 Licensed under either of MIT or Apache-2.0, at your option (see `LICENSE-MIT` and `LICENSE-APACHE`).
