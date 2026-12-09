@@ -3,3 +3,4 @@
 /packaging/flatpak/cargo-sources.json
 /packaging/flatpak/build-dir/
 /.flatpak-builder/
+__pycache__/

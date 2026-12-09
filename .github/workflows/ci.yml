@@ -63,6 +63,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test (skips are reported as SKIPPED lines)
         run: cargo test --workspace --no-fail-fast
+      - name: Packaging tools (Python unit tests)
+        run: python3 -I -m unittest discover -s packaging/macos/tests -p 'test_*.py'
 
   packaging:
     name: Desktop file and AppStream metadata
