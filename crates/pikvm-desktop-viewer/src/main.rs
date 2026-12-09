@@ -53,6 +53,21 @@ fn on_activate(first: bool, has_window: bool) -> Activation {
     }
 }
 
+/// What a start with no arguments shows, from the saved profiles. A file that can't be read shows the PiKVMs window,
+/// which shows the error, rather than an exit nobody sees when the app starts from the Dock.
+fn choose_start(listed: anyhow::Result<Vec<Profile>>) -> Start {
+    match listed {
+        Ok(profiles) => match launch_for(profiles) {
+            Launch::Open(p) => Start::Viewer { profile: p, password_stdin: false, stream_override: None },
+            Launch::Choose(_) | Launch::NoProfiles => Start::Profiles,
+        },
+        Err(e) => {
+            tracing::warn!("{e:#}");
+            Start::Profiles
+        }
+    }
+}
+
 fn main() -> ExitCode {
     // SAFETY: the first statement of main; no other thread exists yet.
     #[cfg(target_os = "macos")]
@@ -114,16 +129,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         },
-        Command::Choose => match store.list() {
-            Ok(profiles) => match launch_for(profiles) {
-                Launch::Open(p) => Start::Viewer { profile: p, password_stdin: false, stream_override: None },
-                Launch::Choose(_) | Launch::NoProfiles => Start::Profiles,
-            },
-            Err(e) => {
-                eprintln!("{e:#}");
-                return ExitCode::FAILURE;
-            }
-        },
+        Command::Choose => choose_start(store.list()),
     };
 
     if let Err(e) = video::init() {
@@ -268,6 +274,8 @@ fn read_stdin_password() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use pikvm_desktop_viewer::profile_edit::{ValidForm, new_profile};
+
     use super::*;
 
     #[test]
@@ -277,5 +285,27 @@ mod tests {
         // Later: never the start-up profile again, so no stale copy and no second use of the stdin password.
         assert_eq!(on_activate(false, true), Activation::PresentWindow);
         assert_eq!(on_activate(false, false), Activation::Profiles);
+    }
+
+    #[test]
+    fn start_up_shows_the_pikvms_window_when_the_profiles_cant_be_read() {
+        let dir = tempfile::tempdir().expect("scratch directory");
+        let store = ProfileStore::new(dir.path().join("profiles.toml"));
+        // None saved, or several: the PiKVMs window. One: its viewer.
+        assert!(matches!(choose_start(store.list()), Start::Profiles));
+        let form = ValidForm {
+            name: "office-pikvm".into(),
+            host: "pikvm.local".into(),
+            port: 443,
+            user: "admin".into(),
+            swap_cmd_ctrl: false,
+            stream: StreamMode::default(),
+        };
+        store.upsert(&new_profile(&form)).expect("scratch store");
+        assert!(matches!(choose_start(store.list()), Start::Viewer { profile, .. } if profile.name == "office-pikvm"));
+        // An unreadable file: the PiKVMs window, which shows the error, instead of an exit.
+        std::fs::write(dir.path().join("profiles.toml"), "R&D <lab> = [").expect("scratch store");
+        assert!(store.list().is_err());
+        assert!(matches!(choose_start(store.list()), Start::Profiles));
     }
 }
