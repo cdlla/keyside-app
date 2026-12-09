@@ -2214,6 +2214,7 @@ name = "pikvm-desktop-viewer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "apple-native-keyring-store",
  "async-channel",
  "block2",
  "bytes",
@@ -2227,6 +2228,7 @@ dependencies = [
  "gstreamer-webrtc",
  "gtk4",
  "keyring",
+ "keyring-core",
  "kvmd-client",
  "libadwaita",
  "objc2",

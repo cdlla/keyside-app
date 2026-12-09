@@ -1,4 +1,7 @@
 //! Password storage. The real store is the platform keyring; tests use `MemoryStore`.
+//!
+//! A sandboxed macOS build (the Mac App Store one) uses the data protection keychain, in the app's own access group.
+//! It never sees the login-keychain items of other builds, so a user moving to it logs in once.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -17,37 +20,91 @@ const SERVICE: &str = "pikvm-desktop-viewer";
 /// (and copied to [`SERVICE`]) for one release; drop it after that.
 const LEGACY_SERVICE: &str = "pikvm-viewer";
 
+/// Which credential store holds the passwords.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keychain {
+    /// keyring's default: the login keychain on macOS, Secret Service on Linux, Credential Manager on Windows.
+    Default,
+    /// The data protection keychain, in the app's own access group (sandboxed macOS app; TN3137).
+    DataProtection,
+}
+
+/// `DataProtection` only for a sandboxed macOS process.
+pub fn keychain_for(macos: bool, sandboxed: bool) -> Keychain {
+    if macos && sandboxed { Keychain::DataProtection } else { Keychain::Default }
+}
+
+/// The pre-rename service is searched only in the default store (the data protection store never held it).
+pub fn legacy_service_for(k: Keychain) -> Option<&'static str> {
+    match k {
+        Keychain::Default => Some(LEGACY_SERVICE),
+        Keychain::DataProtection => None,
+    }
+}
+
 /// The platform credential store (macOS Keychain, Secret Service, Windows Credential Manager).
 ///
-/// Reads fall back to the service name from before the rename; see [`get_with_legacy`].
+/// In the default store, reads fall back to the service name from before the rename; see [`get_with_legacy`].
 #[derive(Debug)]
 pub struct KeyringStore {
     current: ServiceStore,
-    legacy: ServiceStore,
+    legacy: Option<ServiceStore>,
 }
 
 impl KeyringStore {
-    /// Selects the platform store. keyring 4 (`v1` feature) installs its default store lazily on the
-    /// first use; `store_status()` forces that installation and reports whether it succeeded.
+    /// Selects the store for this process: the data protection keychain when sandboxed on macOS, keyring's default
+    /// otherwise. Touches the real keychain, so tests never call it.
     pub fn new() -> Result<KeyringStore> {
-        keyring::Entry::store_status().as_ref().map_err(|e| anyhow!("no keyring available: {e}"))?;
-        Ok(KeyringStore { current: ServiceStore(SERVICE), legacy: ServiceStore(LEGACY_SERVICE) })
+        KeyringStore::for_keychain(keychain_for(cfg!(target_os = "macos"), crate::macos_bundle::is_sandboxed()))
     }
+
+    /// Selects store `k`. keyring 4 (`v1` feature) installs its default store lazily on the first use;
+    /// `store_status()` forces that installation and reports whether it succeeded. For `DataProtection` the data
+    /// protection keychain then replaces it, before any entry is created. Touches the real keychain, so tests never
+    /// call it.
+    pub fn for_keychain(k: Keychain) -> Result<KeyringStore> {
+        keyring::Entry::store_status().as_ref().map_err(|e| anyhow!("no keyring available: {e}"))?;
+        if k == Keychain::DataProtection {
+            use_data_protection_keychain()?;
+        }
+        Ok(KeyringStore { current: ServiceStore(SERVICE), legacy: legacy_service_for(k).map(ServiceStore) })
+    }
+}
+
+/// Makes the data protection keychain keyring's default store.
+#[cfg(target_os = "macos")]
+fn use_data_protection_keychain() -> Result<()> {
+    let store =
+        apple_native_keyring_store::protected::Store::new().map_err(|e| anyhow!("no data protection keychain: {e}"))?;
+    keyring_core::set_default_store(store);
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn use_data_protection_keychain() -> Result<()> {
+    Err(anyhow!("the data protection keychain is macOS only"))
 }
 
 impl SecretStore for KeyringStore {
     fn get(&self, account: &str) -> Result<Option<String>> {
-        get_with_legacy(&self.current, &self.legacy, account)
+        match &self.legacy {
+            Some(legacy) => get_with_legacy(&self.current, legacy, account),
+            None => self.current.get(account),
+        }
     }
 
     fn set(&self, account: &str, secret: &str) -> Result<()> {
         self.current.set(account, secret)
     }
 
-    /// Deletes under both service names, so a forgotten password isn't read back from the old one.
+    /// Deletes under both service names (when the store has the old one), so a forgotten password isn't read back
+    /// from the old one.
     fn delete(&self, account: &str) -> Result<()> {
         self.current.delete(account)?;
-        self.legacy.delete(account)
+        match &self.legacy {
+            Some(legacy) => legacy.delete(account),
+            None => Ok(()),
+        }
     }
 }
 
@@ -198,6 +255,20 @@ mod tests {
         let legacy = MemoryStore::default();
         legacy.set("a", "old").unwrap();
         assert!(get_with_legacy(&Broken, &legacy, "a").is_err());
+    }
+
+    #[test]
+    fn keychain_is_data_protection_only_when_sandboxed_on_macos() {
+        assert_eq!(keychain_for(true, true), Keychain::DataProtection);
+        assert_eq!(keychain_for(true, false), Keychain::Default);
+        assert_eq!(keychain_for(false, true), Keychain::Default);
+        assert_eq!(keychain_for(false, false), Keychain::Default);
+    }
+
+    #[test]
+    fn legacy_service_only_in_the_default_store() {
+        assert_eq!(legacy_service_for(Keychain::Default), Some(LEGACY_SERVICE));
+        assert_eq!(legacy_service_for(Keychain::DataProtection), None);
     }
 
     #[test]

@@ -38,6 +38,8 @@ gst-plugin-gtk4 = { version = "0.15", features = ["wayland", "dmabuf", "gtk_v4_1
 objc2 = "0.6"
 block2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+keyring-core = "1.1"
+apple-native-keyring-store = { version = "1.0", features = ["protected"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 gst-plugin-gtk4 = { version = "0.15", features = ["gtk_v4_14"] }
