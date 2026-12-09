@@ -2,6 +2,7 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
@@ -18,6 +19,7 @@ jobs:
   linux:
     name: Linux (Ubuntu 24.04)
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       GDK_BACKEND: x11
       GSETTINGS_BACKEND: memory
@@ -47,6 +49,7 @@ jobs:
   macos:
     name: macOS (Homebrew)
     runs-on: macos-15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Install GTK, libadwaita and GStreamer
@@ -63,6 +66,7 @@ jobs:
   packaging:
     name: Desktop file and AppStream metadata
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends desktop-file-utils appstream
