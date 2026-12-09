@@ -91,7 +91,7 @@ The microphone sends your voice to the remote machine. The microphone button on 
 
 A grey bar like the PiKVM web UI's holds the viewer's controls: the profile name, the stream kind with a status dot, the System, Keys and Text menus, the Power, Drive and GPIO menus (see [Device controls](#device-controls)), full screen and disconnect.
 
-- **System:** the stream choice, Device settings…, Save screenshot…, Bar position, Reconnect, Trust new certificate…, and Quit.
+- **System:** the stream choice, Device settings…, Reset video stream, Save screenshot…, Bar position, Reconnect, Trust new certificate…, and Quit.
 - **Keys:** built-in combinations (Ctrl+Alt+Del, Ctrl+Alt+Backspace, Alt+Tab, Alt+F4, Super, Print Screen, Ctrl+Alt+F1…F12), your saved combinations and macros, and:
   - **Send combination…** captures one combination from your keyboard and sends it, optionally saving it under a name. This is also how to send a combination your own system would otherwise intercept.
   - **Record macro…** records key presses with their timing (up to 5 minutes or 2,000 events). Choosing a saved macro plays it; the bar shows "Playing <name>… Stop", and any key press or click also stops it.
@@ -100,8 +100,9 @@ A grey bar like the PiKVM web UI's holds the viewer's controls: the profile name
 - **Text:**
   - **Paste clipboard** types your clipboard's text on the remote machine.
   - **Type text…** opens a box to write text, then types it.
+  - **Keyboard layout** types in the remote machine's layout, saved per profile; PiKVM default is kvmd's configured keymap.
 
-  Typing uses the PiKVM's own typer (`/api/hid/print`) with the keyboard layout set on the PiKVM server, not your local one. Characters that layout can't type are skipped. Text over 1,024 characters is confirmed first, and text over 256 KiB (of UTF-8) isn't typed at all. The bar shows "Typing…" until the PiKVM accepts the text; with long text the remote machine may still be typing after that. If typing fails, the error shows in the bar for 5 seconds.
+  Typing uses the PiKVM's own typer (`/api/hid/print`) with the keyboard layout chosen under Text → Keyboard layout (by default the one set on the PiKVM server), not your local one. Characters that layout can't type are skipped. Text over 1,024 characters is confirmed first, and text over 256 KiB (of UTF-8) isn't typed at all. The bar shows "Typing…" until the PiKVM accepts the text; with long text the remote machine may still be typing after that. If typing fails, the error shows in the bar for 5 seconds.
 
 **Bar position:** top (default), bottom, left or right, from System → Bar position. On the left and right the menus show as icons.
 
@@ -116,13 +117,16 @@ While the pointer is on the bar or one of its menus or dialogs is open, held key
 The Power, Drive and GPIO menus come after Text on the bar, in the PiKVM web UI's order. Each one is hidden when the PiKVM doesn't have the feature: no ATX board (or ATX disabled), no mass storage drive, or no GPIO view configured. A kvmd-compatible device that reports none of them shows none of these menus. While the connection to the PiKVM is down they stay on the bar, greyed out, with "Not connected" as their tooltip.
 
 - **Power:** the power and HDD LEDs, then Power on… (only while the power LED is off), Power off… (only while it is on), Force off (long press)… and Reset…. All four ask first: if the power LED isn't wired to the PiKVM, it reads as off, and Power on then presses the power button of a machine that may be running. The actions are unavailable while the PiKVM's ATX is busy or an action from the viewer hasn't finished.
-- **Drive:** the drive's status, Connect to remote machine, Disconnect from remote machine… (it asks first only for a connected read-write flash drive), and Mass storage…, which opens a dialog to:
+- **Drive:** the drive's status, Connect to remote machine, Disconnect from remote machine… (it asks first only for a connected read-write flash drive), Mass storage…, which opens a dialog to:
   - choose the drive's image (or None), its mode (CD-ROM or Flash) and Read-write, and connect it. These can only change while the drive is disconnected;
   - see the images on the PiKVM and remove one (asked first);
   - upload an image with Upload image….
 
+  Then **Reset drive…** ejects the image and disconnects the drive; it asks first. It is greyed out while the drive is busy or an upload is running.
+
   Drive is greyed out with "Storage not found" when the PiKVM's mass storage has no storage.
 - **GPIO:** the PiKVM's own GPIO view: the labels, LEDs, switches and buttons it lists, in its table layout. A switch shows the state the PiKVM reports, not your click: it changes once the PiKVM says it has. Items the PiKVM marks for confirmation ask "Are you sure you want to perform this action?" first, and items it marks to hide close the menu after the click. A control is greyed out while its channel is busy or offline.
+- **System → Reset video stream:** restarts the PiKVM's video streamer, for a black or frozen picture; video drops for a few seconds for every client. The viewer restarts its own stream in the same mode after 3 seconds. A failure shows in the bar for 5 seconds.
 - **System → Device settings…:** the PiKVM's video stream (JPEG quality, frame rate limit, resolution, H.264 bitrate and keyframe interval; changing these restarts the stream) and its keyboard and mouse (mouse mode, mouse jiggler, keyboard output, whether they are connected to the remote machine, and a reset). Only the settings the PiKVM supports are shown. These settings live on the PiKVM, not in the viewer's profile: they apply to every client, including the web UI. When the PiKVM mouse is in relative mode, a banner says so and, where the PiKVM can switch, offers "Use absolute".
 - **System → Save screenshot…:** saves the PiKVM's current frame as a JPEG. The file dialog opens in your Pictures folder (`~/Pictures` on macOS; the XDG Pictures folder, or your home folder without one, elsewhere) with a name like `<profile>-2026-12-09-140322.jpg`.
 

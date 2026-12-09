@@ -357,6 +357,15 @@ fn bar_position_menu() -> gio::Menu {
     menu
 }
 
+/// The System menu's device section: Device settings…, Reset video stream, Save screenshot….
+fn device_section() -> gio::Menu {
+    let section = gio::Menu::new();
+    section.append(Some("Device settings…"), Some("win.device-settings"));
+    section.append(Some("Reset video stream"), Some("win.reset-stream"));
+    section.append(Some("Save screenshot…"), Some("win.save-screenshot"));
+    section
+}
+
 impl ViewerWindow {
     pub fn new(
         app: &adw::Application,
@@ -375,10 +384,7 @@ impl ViewerWindow {
 
         let system_menu = gio::Menu::new();
         system_menu.append_section(Some("Stream"), &stream_section(local, audio));
-        let device_section = gio::Menu::new();
-        device_section.append(Some("Device settings…"), Some("win.device-settings"));
-        device_section.append(Some("Save screenshot…"), Some("win.save-screenshot"));
-        system_menu.append_section(None, &device_section);
+        system_menu.append_section(None, &device_section());
         let bar_section = gio::Menu::new();
         bar_section.append_submenu(Some("Bar position"), &bar_position_menu());
         system_menu.append_section(None, &bar_section);
@@ -735,6 +741,21 @@ impl ViewerWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_section_items() {
+        let m = device_section();
+        let attr = |i, name| m.item_attribute_value(i, name, None).and_then(|v| v.get::<String>());
+        let got: Vec<_> = (0..m.n_items())
+            .map(|i| (attr(i, gio::MENU_ATTRIBUTE_LABEL).unwrap(), attr(i, gio::MENU_ATTRIBUTE_ACTION).unwrap()))
+            .collect();
+        let want = [
+            ("Device settings…", "win.device-settings"),
+            ("Reset video stream", "win.reset-stream"),
+            ("Save screenshot…", "win.save-screenshot"),
+        ];
+        assert_eq!(got, want.map(|(a, b)| (a.to_owned(), b.to_owned())));
+    }
 
     #[test]
     fn relative_mouse_banner_copy() {

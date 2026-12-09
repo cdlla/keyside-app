@@ -37,6 +37,7 @@ impl Viewer {
     pub(super) fn refresh_device(&self) {
         let view = device_view(&self.device.borrow());
         self.device_settings.set_enabled(view.settings);
+        self.reset_stream.set_enabled(self.device.borrow().online);
         self.win.bar().set_device_items(&view);
         for f in self.device_listeners.borrow().iter() {
             f(self);
@@ -65,6 +66,25 @@ impl Viewer {
         then: impl FnOnce(&Rc<Viewer>, Result<(), kvmd_client::Error>) + 'static,
     ) {
         debug!("device call {}", call.path());
+        self.session_call(then, |s, done| s.device_call(call, done));
+    }
+
+    /// Restarts the PiKVM's video streamer (System → Reset video stream); a failure shows as a bar notice.
+    pub(crate) fn reset_stream(self: &Rc<Self>) {
+        if !self.device().online {
+            return;
+        }
+        debug!("reset the video stream");
+        self.session_call(report("reset the video stream"), |s, done| s.reset_streamer(done));
+    }
+
+    /// Starts `start` on the session with a completion that runs `then` on the GTK thread exactly once, or runs
+    /// `then` at once with `Error::Unreachable` without a session.
+    fn session_call(
+        self: &Rc<Self>,
+        then: impl FnOnce(&Rc<Viewer>, Result<(), kvmd_client::Error>) + 'static,
+        start: impl FnOnce(&kvmd_client::session::SessionHandle, kvmd_client::session::DeviceDone),
+    ) {
         let session = self.session.borrow();
         let Some(s) = session.as_ref() else {
             drop(session);
@@ -75,8 +95,8 @@ impl Viewer {
         self.last_device_call.set(id);
         self.device_calls.borrow_mut().insert(id, Box::new(then));
         let tx = self.tx.clone();
-        s.device_call(
-            call,
+        start(
+            s,
             Box::new(move |result| {
                 let _ = tx.send_blocking(UiMsg::DeviceDone(id, result));
             }),

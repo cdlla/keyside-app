@@ -109,6 +109,8 @@ pub struct Viewer {
     device_listeners: RefCell<Vec<DeviceListener>>,
     /// System → Device settings…, enabled while there are settings to show.
     device_settings: gio::SimpleAction,
+    /// System → Reset video stream, enabled while `/api/ws` is up.
+    reset_stream: gio::SimpleAction,
     /// The open Device settings dialog, refreshed with the device state; dead while it is closed.
     pub(crate) settings_dialog: RefCell<Weak<SettingsDialog>>,
     /// The open Mass storage dialog, refreshed with the device state; dead while it is closed.
@@ -197,6 +199,7 @@ impl Viewer {
             last_device_call: Cell::new(0),
             device_listeners: RefCell::default(),
             device_settings: gio::SimpleAction::new("device-settings", None),
+            reset_stream: gio::SimpleAction::new("reset-stream", None),
             settings_dialog: RefCell::new(Weak::new()),
             drive_dialog: RefCell::new(Weak::new()),
             tracker: Rc::new(RefCell::new(PressedTracker::new())),
@@ -314,6 +317,15 @@ impl Viewer {
             }
         });
         viewer.win.window().add_action(&viewer.device_settings);
+
+        viewer.reset_stream.set_enabled(false);
+        let weak = Rc::downgrade(&viewer);
+        viewer.reset_stream.connect_activate(move |_, _| {
+            if let Some(v) = weak.upgrade() {
+                v.reset_stream();
+            }
+        });
+        viewer.win.window().add_action(&viewer.reset_stream);
 
         let save_screenshot = gio::SimpleAction::new("save-screenshot", None);
         {

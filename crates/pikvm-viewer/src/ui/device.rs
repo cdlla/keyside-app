@@ -109,6 +109,8 @@ pub struct MsdControls {
     pub cdrom_allowed: bool,
     /// The drive can be made read-write: flash mode and a writable image.
     pub rw_allowed: bool,
+    /// The drive can be reset: nothing is uploading (kvmd would answer 409).
+    pub can_reset: bool,
     /// Why some controls are unavailable: the drive is connected, or someone else is uploading.
     pub busy_reason: Option<&'static str>,
 }
@@ -137,6 +139,7 @@ pub fn msd_controls(m: &MsdState, online: bool, uploading_here: bool) -> MsdCont
         can_select: !connected,
         can_connect: !connected && image.is_some_and(|i| i.complete),
         can_disconnect: connected,
+        can_reset: !other_upload && !uploading_here,
         can_upload: !connected && !other_upload && !uploading_here,
         cdrom_allowed: image.is_none_or(|i| i.cdromable),
         rw_allowed: !cdrom && image.is_some_and(|i| i.writable),
@@ -529,6 +532,27 @@ mod tests {
         assert!(!msd_controls(&partial, true, false).can_connect, "an incomplete image can't be connected");
 
         assert!(!msd_controls(&msd_fixture(), true, true).can_upload, "this app is uploading");
+    }
+
+    #[test]
+    fn msd_controls_reset_rules() {
+        let idle = msd_fixture();
+        assert!(msd_controls(&idle, true, false).can_reset, "disconnected, idle");
+        let mut connected = msd_fixture();
+        drive_mut(&mut connected).connected = true;
+        assert!(msd_controls(&connected, true, false).can_reset, "connected, idle");
+        let mut busy = msd_fixture();
+        busy.busy = true;
+        assert!(!msd_controls(&busy, true, false).can_reset, "busy");
+        let mut offline = msd_fixture();
+        offline.online = false;
+        assert!(!msd_controls(&offline, true, false).can_reset, "storage offline");
+        assert!(!msd_controls(&idle, false, false).can_reset, "/api/ws down");
+        assert!(!msd_controls(&idle, true, true).can_reset, "uploading here");
+        let mut other = msd_fixture();
+        uploading(&mut other, "new.iso", 1000, 500);
+        assert!(!other.busy);
+        assert!(!msd_controls(&other, true, false).can_reset, "another client's upload, busy not yet reported");
     }
 
     #[test]

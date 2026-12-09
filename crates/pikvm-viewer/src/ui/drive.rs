@@ -24,7 +24,7 @@ const STATUS_CHILD: &str = "msd-status";
 /// The Mode row's options, in order: CD-ROM is index 0.
 const MODES: [&str; 2] = ["CD-ROM", "Flash"];
 
-/// The Drive menu: the status line (a custom child), Connect and Disconnect…, then Mass storage….
+/// The Drive menu: the status line (a custom child), Connect and Disconnect…, then Mass storage… and Reset drive….
 pub fn drive_menu() -> gio::Menu {
     let menu = gio::Menu::new();
     let status = gio::Menu::new();
@@ -38,6 +38,7 @@ pub fn drive_menu() -> gio::Menu {
     menu.append_section(None, &connection);
     let storage = gio::Menu::new();
     storage.append(Some("Mass storage…"), Some("win.mass-storage"));
+    storage.append(Some("Reset drive…"), Some("win.msd-reset"));
     menu.append_section(None, &storage);
     menu
 }
@@ -72,6 +73,13 @@ pub fn storage_description(m: &MsdState) -> Option<String> {
 /// The disconnect question, asked only for a connected read-write flash drive.
 const DISCONNECT_COPY: (&str, &str, &str) =
     ("Disconnect the drive?", "The remote machine may lose data it hasn't written yet.", "Disconnect");
+
+/// The reset question: heading, body and the accept button.
+const RESET_COPY: (&str, &str, &str) = (
+    "Reset the drive?",
+    "The image is ejected and the drive is disconnected from the remote machine, which may lose data it hasn't written yet.",
+    "Reset",
+);
 
 /// The MSD state as last reported (default when absent) and whether `/api/ws` is up.
 fn msd(v: &Viewer) -> (MsdState, bool) {
@@ -126,6 +134,25 @@ fn disconnect_drive(v: &Rc<Viewer>) {
             send(&v, DeviceCall::MsdSetConnected(false));
         } else {
             debug!("disconnect no longer possible after the confirmation");
+        }
+    });
+}
+
+/// Resets the drive once confirmed. Checked again after the question: the state may have changed while it was open.
+fn reset_drive(v: &Rc<Viewer>) {
+    if !controls(v).can_reset {
+        return;
+    }
+    let v = v.clone();
+    glib::spawn_future_local(async move {
+        let (heading, body, accept) = RESET_COPY;
+        if !confirm(&v, heading, body, accept).await {
+            return;
+        }
+        if controls(&v).can_reset {
+            send(&v, DeviceCall::MsdReset);
+        } else {
+            debug!("reset no longer possible after the confirmation");
         }
     });
 }
@@ -245,6 +272,7 @@ struct DriveMenu {
     status: gtk::Label,
     connect: gio::SimpleAction,
     disconnect: gio::SimpleAction,
+    reset: gio::SimpleAction,
 }
 
 impl DriveMenu {
@@ -254,6 +282,7 @@ impl DriveMenu {
         let c = msd_controls(&m, online, v.uploading());
         self.connect.set_enabled(c.can_connect);
         self.disconnect.set_enabled(c.can_disconnect);
+        self.reset.set_enabled(c.can_reset);
     }
 }
 
@@ -292,6 +321,7 @@ pub(crate) fn install(viewer: &Rc<Viewer>) {
         status,
         connect: add_action(viewer, "msd-connect", connect_drive),
         disconnect: add_action(viewer, "msd-disconnect", disconnect_drive),
+        reset: add_action(viewer, "msd-reset", reset_drive),
     };
     add_action(viewer, "mass-storage", open);
     menu.refresh(viewer);
@@ -587,7 +617,19 @@ mod tests {
                 ("Disconnect from remote machine…", "win.msd-disconnect"),
             ],
         );
-        check(&section(2), &[("Mass storage…", "win.mass-storage")]);
+        check(&section(2), &[("Mass storage…", "win.mass-storage"), ("Reset drive…", "win.msd-reset")]);
+    }
+
+    #[test]
+    fn reset_copy_is_destructive_question() {
+        assert_eq!(
+            RESET_COPY,
+            (
+                "Reset the drive?",
+                "The image is ejected and the drive is disconnected from the remote machine, which may lose data it hasn't written yet.",
+                "Reset"
+            )
+        );
     }
 
     #[test]
