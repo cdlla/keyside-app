@@ -28,9 +28,19 @@ enum Start {
 }
 
 fn main() -> ExitCode {
+    // SAFETY: the first statement of main; no other thread exists yet.
+    #[cfg(target_os = "macos")]
+    let bundle = unsafe { pikvm_desktop_viewer::macos_bundle::apply_at_start() };
+
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
+    #[cfg(target_os = "macos")]
+    match bundle {
+        Ok(Some(c)) => tracing::info!("running from {}", c.display()),
+        Ok(None) => {}
+        Err(e) => tracing::warn!("setting the bundle environment: {e:#}"),
+    }
 
     let args: Vec<String> = std::env::args().collect();
     let argv0 = args.first().cloned().unwrap_or_else(|| "pikvm-desktop-viewer".into());

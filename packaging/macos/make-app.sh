@@ -61,6 +61,11 @@ STAGE="$WORK/$APP_NAME.app"
 CONTENTS="$STAGE/Contents"
 FW="$CONTENTS/Frameworks"
 RES="$CONTENTS/Resources"
+# No dot in folder names under PlugIns: codesign takes a folder with an extension there for a nested
+# bundle and refuses it. PlugIns holds Mach-O files only, for the same reason.
+PLUGINS_DIR="$CONTENTS/PlugIns/gstreamer"
+LOADERS="$CONTENTS/PlugIns/gdk-pixbuf/loaders"
+LOADERS_CACHE="$RES/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
 LICENSES="$RES/licenses"
 THIRD_PARTY="$LICENSES/THIRD-PARTY.md"
 # gst-inspect-1.0 would otherwise update the user's own registry.
@@ -169,6 +174,14 @@ name_tool() {
   return "$status"
 }
 
+# sign_adhoc <path>: ad-hoc signature, without codesign's "replacing existing signature" notice.
+sign_adhoc() {
+  local status=0
+  codesign --force --sign - "$1" 2> "$WORK/codesign.err" || status=$?
+  grep -v 'replacing existing signature' "$WORK/codesign.err" >&2 || true
+  return "$status"
+}
+
 # add_rpath <macho> <rpath>: add an LC_RPATH unless it is already there.
 add_rpath() {
   # Capture first: grep -q exiting early would SIGPIPE otool and fail the pipeline under pipefail.
@@ -256,42 +269,42 @@ echo "==> 1. cargo build"
 cargo build --release -p pikvm-desktop-viewer
 
 echo "==> 2. bundle folders (staged in $STAGE)"
-mkdir -p "$CONTENTS/MacOS" "$FW" "$RES/lib/gstreamer-1.0" "$RES/share" "$RES/libexec" "$LICENSES"
+# Apple's layout: code in MacOS, Frameworks and PlugIns; Resources holds no code.
+mkdir -p "$CONTENTS/MacOS" "$FW" "$PLUGINS_DIR" "$LOADERS" "$RES/share" "$RES/lib/gio/modules" \
+  "$(dirname "$LOADERS_CACHE")" "$LICENSES"
 
-echo "==> 3. binary and launcher"
-cp target/release/pikvm-desktop-viewer "$CONTENTS/MacOS/pikvm-desktop-viewer-bin"
-cp packaging/macos/launcher.sh "$CONTENTS/MacOS/pikvm-desktop-viewer"
-chmod 755 "$CONTENTS/MacOS/pikvm-desktop-viewer" "$CONTENTS/MacOS/pikvm-desktop-viewer-bin"
+echo "==> 3. binary"
+# The Rust binary is the main executable; it points GStreamer, GDK-Pixbuf, GIO and XDG at the bundle
+# itself at start (crates/pikvm-desktop-viewer/src/macos_bundle.rs).
+cp target/release/pikvm-desktop-viewer "$CONTENTS/MacOS/pikvm-desktop-viewer"
+chmod 755 "$CONTENTS/MacOS/pikvm-desktop-viewer"
 
 echo "==> 4. GStreamer plugins and scanner"
 for p in "${PLUGINS[@]}"; do
   check_plugin_licence "$p"
   check_licence "$BREW/lib/gstreamer-1.0/libgst$p.dylib"
-  cp "$(realpath "$BREW/lib/gstreamer-1.0/libgst$p.dylib")" "$RES/lib/gstreamer-1.0/libgst$p.dylib"
+  cp "$(realpath "$BREW/lib/gstreamer-1.0/libgst$p.dylib")" "$PLUGINS_DIR/libgst$p.dylib"
 done
 SCANNER="$(brew --prefix gstreamer)/libexec/gstreamer-1.0/gst-plugin-scanner"
 [ -x "$SCANNER" ] || die "missing gst-plugin-scanner ($SCANNER)"
 check_licence "$SCANNER"
-cp "$(realpath "$SCANNER")" "$RES/libexec/gst-plugin-scanner"
+cp "$(realpath "$SCANNER")" "$CONTENTS/MacOS/gst-plugin-scanner"
 
 echo "==> 5-6. Homebrew dependencies (with licence check)"
-copy_deps "$CONTENTS/MacOS/pikvm-desktop-viewer-bin" "$ROOT/target/release/pikvm-desktop-viewer"
+copy_deps "$CONTENTS/MacOS/pikvm-desktop-viewer" "$ROOT/target/release/pikvm-desktop-viewer"
 for p in "${PLUGINS[@]}"; do
-  copy_deps "$RES/lib/gstreamer-1.0/libgst$p.dylib" "$(realpath "$BREW/lib/gstreamer-1.0/libgst$p.dylib")"
+  copy_deps "$PLUGINS_DIR/libgst$p.dylib" "$(realpath "$BREW/lib/gstreamer-1.0/libgst$p.dylib")"
 done
-copy_deps "$RES/libexec/gst-plugin-scanner" "$(realpath "$SCANNER")"
+copy_deps "$CONTENTS/MacOS/gst-plugin-scanner" "$(realpath "$SCANNER")"
 
 echo "==> 7. GDK-Pixbuf loaders and GLib schemas"
-LOADERS="$RES/lib/gdk-pixbuf-2.0/2.10.0/loaders"
-mkdir -p "$LOADERS"
 for so in "$BREW"/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.so; do
   check_licence "$so"
   cp "$(realpath "$so")" "$LOADERS/$(basename "$so")"
   copy_deps "$LOADERS/$(basename "$so")" "$(realpath "$so")"
 done
-# The launcher points GIO_MODULE_DIR here so the bundled GLib never loads Homebrew's GIO modules.
+# The app points GIO_MODULE_DIR here so the bundled GLib never loads Homebrew's GIO modules.
 # No GIO module is bundled; the empty folder is kept with a README.
-mkdir -p "$RES/lib/gio/modules"
 echo "Empty on purpose: GIO_MODULE_DIR points here so no system GIO modules are loaded." > "$RES/lib/gio/modules/README"
 mkdir -p "$RES/share/glib-2.0/schemas"
 cp "$BREW/share/glib-2.0/schemas/gschemas.compiled" "$RES/share/glib-2.0/schemas/"
@@ -300,15 +313,16 @@ find "$STAGE" -type f \( -perm +111 -o -name '*.dylib' -o -name '*.so' \) -print
   while IFS= read -r -d '' f; do
     if [[ "$(file "$f")" == *Mach-O* ]]; then codesign --force --sign - "$f" 2>/dev/null; fi
   done
-ABS_RES="$RES"
+ABS_CONTENTS="$CONTENTS"
 # The Homebrew tool loads the bundled copies next to its own GLib; objc warns about the duplicate
 # classes, which is harmless here.
 gdk-pixbuf-query-loaders "$LOADERS"/*.so > "$WORK/loaders.cache" 2> "$WORK/query-loaders.err" ||
   { cat "$WORK/query-loaders.err" >&2; die "gdk-pixbuf-query-loaders failed"; }
 grep -v 'is implemented in both' "$WORK/query-loaders.err" >&2 || true
-ABS_RES="$ABS_RES" ruby -e 'print STDIN.read.gsub(ENV["ABS_RES"], "@BUNDLE_RESOURCES@")' \
-  < "$WORK/loaders.cache" > "$RES/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
-grep -q '@BUNDLE_RESOURCES@' "$RES/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache" || die "loaders.cache lists no bundled loader"
+# The app writes a per-user copy with its own Contents path in place of the placeholder.
+ABS_CONTENTS="$ABS_CONTENTS" ruby -e 'print STDIN.read.gsub(ENV["ABS_CONTENTS"], "@BUNDLE_CONTENTS@")' \
+  < "$WORK/loaders.cache" > "$LOADERS_CACHE"
+grep -q '@BUNDLE_CONTENTS@' "$LOADERS_CACHE" || die "loaders.cache lists no bundled loader"
 
 echo "==> 8. icon"
 ICONSET="$WORK/$APP_NAME.iconset"
@@ -348,8 +362,12 @@ packaging/third-party-crates.sh "$LICENSES/rust-crates"
   sort "$WORK/third-party-rows"
 } > "$THIRD_PARTY"
 
-echo "==> 11. no Homebrew paths left"
+echo "==> 11. no Homebrew paths left, no code in Resources"
 bad=0
+while IFS= read -r -d '' f; do
+  kind="$(file "$f")"
+  if [[ "$kind" == *Mach-O* ]]; then echo "make-app: code in Resources: $f" >&2; bad=1; fi
+done < <(find "$RES" -type f -print0)
 while IFS= read -r -d '' f; do
   # Each tool's output is captured, then tested: grep -q exiting early would SIGPIPE the producer
   # and make the pipeline fail under pipefail, so a test could pass or fail for the wrong reason.
@@ -377,7 +395,14 @@ done < <(find "$STAGE" -type f \( -perm +111 -o -name '*.dylib' -o -name '*.so' 
 echo "==> 12. ad-hoc signature"
 # Finder and file-provider attributes on the folders make codesign refuse ("detritus").
 /usr/bin/xattr -cr "$STAGE"
-codesign --force --deep --sign - "$STAGE"
+# Inside out, never --deep (Apple advises against signing with it): libraries and plugins, then
+# the helper, then the app, which seals everything inside it.
+find "$FW" "$CONTENTS/PlugIns" -type f -print0 |
+  while IFS= read -r -d '' f; do
+    if [[ "$(file "$f")" == *Mach-O* ]]; then sign_adhoc "$f"; fi
+  done
+sign_adhoc "$CONTENTS/MacOS/gst-plugin-scanner"
+sign_adhoc "$STAGE"
 codesign --verify --deep --strict "$STAGE"
 rm -rf "$OUT"
 mkdir -p "$(dirname "$OUT")"

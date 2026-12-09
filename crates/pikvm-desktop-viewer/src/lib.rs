@@ -6,6 +6,7 @@ pub const MACOS_BUNDLE_ID: &str = env!("PIKVM_MACOS_BUNDLE_ID");
 pub mod audio;
 pub mod cli;
 pub mod env;
+pub mod macos_bundle;
 pub mod mic_access;
 pub mod profiles;
 pub mod runtime;
