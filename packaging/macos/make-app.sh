@@ -27,7 +27,8 @@ ROOT="$(pwd)"
 
 die() { echo "make-app: $*" >&2; exit 1; }
 
-# CFBundleVersion: the store wants a number that rises with every upload. Checked before anything is built.
+# CFBundleVersion: a number that rises with every release; APPSTORE_BUILD_NUMBER overrides the commit count.
+# Checked before anything is built.
 BUILD="${APPSTORE_BUILD_NUMBER:-$(git rev-list --count HEAD)}"
 [[ "$BUILD" =~ ^[0-9]+$ ]] || die "APPSTORE_BUILD_NUMBER must be digits, got '$BUILD'"
 export BUILD

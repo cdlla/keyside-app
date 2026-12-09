@@ -66,8 +66,9 @@ What the script does, in order:
    - `NSCameraUsageDescription` says the app doesn't use the camera. The bundled `applemedia` plugin
      references the camera API, and App Store processing wants a purpose string for it; there is no
      camera entitlement.
-   - `CFBundleVersion` is the build number: `APPSTORE_BUILD_NUMBER` if set (digits only, checked before
-     anything is built), else `git rev-list --count HEAD` (so CI must fetch the full history).
+   - `CFBundleVersion` is the build number, which must rise with every release: the environment
+     variable `APPSTORE_BUILD_NUMBER` if set (digits only, checked before anything is built), else
+     `git rev-list --count HEAD` (so CI must fetch the full history).
    - `LSMinimumSystemVersion` is computed as the highest `minos` over every Mach-O in the bundle
      (`LC_BUILD_VERSION`, else `LC_VERSION_MIN_MACOSX`), so it cannot be lower than the bundled libraries
      need. Homebrew builds its libraries for the macOS it runs on, so a bundle built on macOS 26 needs
@@ -85,7 +86,8 @@ What the script does, in order:
     file. Also fails if any file in the bundle is named `liblzo2*` or links it, if any Mach-O file is not
     arm64 only, or (after `chmod -R a+rX`) if any file lacks the other-read bit. Also fails if any
     file in the bundle holds the home folder path or `/Users/<account>`
-    (`bundle_checks.py private-paths`, which prints only the count and the file names).
+    (`bundle_checks.py private-paths`, which prints only the count and the file names, never the
+    matched text).
 12. Signs the bundle ad hoc (`codesign --sign -`) and verifies the signature. Apple silicon will
     not run modified binaries without a signature. An ad-hoc signature carries no identity.
 
@@ -203,7 +205,9 @@ ad-hoc builds don't.
 
 ## Mac App Store
 
-A sandboxed Mac App Store version, built from the same bundle, is planned.
+A sandboxed Mac App Store version, built from the same bundle, is planned. The keys `Info.plist`
+carries for it are described in step 9 above, and the app's sandbox support in `macos_bundle.rs` and
+`secrets.rs`.
 
 ## Notes
 
