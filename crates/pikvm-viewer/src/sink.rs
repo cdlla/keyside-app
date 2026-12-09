@@ -17,6 +17,11 @@ impl FrameSink for FramePusher {
         }
     }
 
+    /// Releases the leg's WebRTC branch, with its sound output and microphone, when no other leg replaced it.
+    fn end_leg(&mut self, leg: LegId) {
+        FramePusher::end_leg(self, leg);
+    }
+
     fn frame(&mut self, kind: FrameKind, data: Bytes) {
         match kind {
             FrameKind::H264 { key } => self.push(key, data),

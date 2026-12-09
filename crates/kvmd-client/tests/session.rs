@@ -665,12 +665,16 @@ async fn stale_frame_report_is_ignored() {
     .await;
 }
 
-/// Logs `begin_leg` calls and frames in the order the session makes them.
+/// Logs `begin_leg` and `end_leg` calls and frames in the order the session makes them.
 struct LegLog(Arc<Mutex<Vec<String>>>);
 
 impl kvmd_client::media::FrameSink for LegLog {
     fn begin_leg(&mut self, kind: StreamKind, leg: LegId) {
         self.0.lock().unwrap().push(format!("begin {kind:?} {leg:?}"));
+    }
+
+    fn end_leg(&mut self, leg: LegId) {
+        self.0.lock().unwrap().push(format!("end {leg:?}"));
     }
 
     fn frame(&mut self, _kind: kvmd_client::stream::FrameKind, _data: bytes::Bytes) {
@@ -690,6 +694,54 @@ async fn sink_is_told_each_leg_before_its_first_frame() {
     let log = log.lock().unwrap().clone();
     assert_eq!(log[0], format!("begin Direct {leg:?}"), "{log:?}");
     h.shutdown().await;
+}
+
+/// A fixed-WebRTC session with a long back-off, whose sink logs legs; returns once the first leg's offer is out.
+async fn logged_webrtc(ep: &Endpoint, pin: &Fingerprint) -> (SessionHandle, Recorder, Arc<Mutex<Vec<String>>>, LegId) {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let rec = Recorder::new();
+    let config = SessionConfig {
+        timing: Timing { backoff_unit: secs(10), ..common::fast() },
+        ..with_mode(ep, pin, StreamMode::WebRtc)
+    };
+    let h = spawn_session(&Handle::current(), config, Box::new(LegLog(log.clone())), rec.callback());
+    rec.wait_for(offer, secs(5)).await;
+    let leg = legs(&rec, StreamKind::WebRtc)[0];
+    (h, rec, log, leg)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sink_is_told_a_leg_ended_on_connection_loss() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let (h, rec, log, leg) = logged_webrtc(&ep, &pin).await;
+    f.drop_connections();
+    rec.wait_for(|e| matches!(e, SessionEvent::Status(SessionStatus::Reconnecting { attempt: 1, .. })), secs(5)).await;
+    // No leg follows during the back-off: the sink must not wait for one to release this leg.
+    let end = format!("end {leg:?}");
+    wait_until(|| log.lock().unwrap().contains(&end), secs(2)).await;
+    assert_eq!(log.lock().unwrap().clone(), vec![format!("begin WebRtc {leg:?}"), end]);
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sink_is_told_a_leg_ended_before_a_retry_wait() {
+    let (_f, ep, pin) = common::start(Default::default()).await;
+    let (h, rec, log, leg) = logged_webrtc(&ep, &pin).await;
+    h.webrtc_failed(leg, "ICE failed".into());
+    rec.wait_for(failed, secs(5)).await;
+    let end = format!("end {leg:?}");
+    wait_until(|| log.lock().unwrap().contains(&end), secs(2)).await;
+    tokio::time::sleep(ms(200)).await;
+    assert_eq!(log.lock().unwrap().clone(), vec![format!("begin WebRtc {leg:?}"), end]);
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sink_is_told_the_last_leg_ended_on_shutdown() {
+    let (_f, ep, pin) = common::start(Default::default()).await;
+    let (h, _rec, log, leg) = logged_webrtc(&ep, &pin).await;
+    h.shutdown().await;
+    assert_eq!(log.lock().unwrap().clone(), vec![format!("begin WebRtc {leg:?}"), format!("end {leg:?}")]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

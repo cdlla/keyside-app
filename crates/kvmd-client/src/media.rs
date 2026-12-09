@@ -20,6 +20,11 @@ pub trait FrameSink: Send + 'static {
     /// Called synchronously, before the leg can deliver any frame; frames that follow belong to this leg.
     fn begin_leg(&mut self, _kind: StreamKind, _leg: LegId) {}
 
+    /// Leg `leg` has ended: stopped, failed or its task finished, whether or not another leg follows. A sink
+    /// releases what it holds only for that leg (a WebRTC branch's sound output and microphone), so a late call
+    /// for an old leg leaves a newer one alone.
+    fn end_leg(&mut self, _leg: LegId) {}
+
     fn frame(&mut self, kind: FrameKind, data: Bytes);
 }
 

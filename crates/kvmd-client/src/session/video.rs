@@ -83,6 +83,10 @@ impl FrameSink for SharedSink {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).begin_leg(kind, leg);
     }
 
+    fn end_leg(&mut self, leg: LegId) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).end_leg(leg);
+    }
+
     fn frame(&mut self, kind: FrameKind, data: Bytes) {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).frame(kind, data);
     }
@@ -393,20 +397,24 @@ impl Video {
         self.leg = Some(Leg::spawn(id, kind, env, self.mic, &self.sink, &self.emit, &self.offer_wake));
     }
 
-    /// Stops the running leg and cancels a pending retry.
+    /// Stops the running leg and cancels a pending retry. The sink is told the leg ended (`end_leg`), so what
+    /// it holds for the leg goes now, not when a next leg starts (there may be none: a reconnect, a retry wait).
     pub async fn stop(&mut self) {
         self.retry = None;
         if let Some(leg) = self.leg.take() {
+            self.sink.end_leg(leg.id);
             leg.stop().await;
         }
     }
 
-    /// Resolves when the running leg's task ends; pending while no leg runs. The leg is gone afterwards.
+    /// Resolves when the running leg's task ends; pending while no leg runs. The leg is gone afterwards, and the
+    /// sink is told so (`end_leg`).
     pub async fn done(&mut self) -> (StreamKind, Result<(), Error>) {
         let Some(leg) = &mut self.leg else { return std::future::pending().await };
         let r = (&mut leg.task).await;
-        let kind = leg.kind;
+        let (kind, id) = (leg.kind, leg.id);
         self.leg = None;
+        self.sink.end_leg(id);
         (kind, r.unwrap_or_else(|e| Err(Error::Unreachable(e.to_string()))))
     }
 

@@ -250,6 +250,19 @@ impl Shared {
         let _ = self.pipeline.remove_many(&extra);
     }
 
+    /// Leg `leg` ended: when the current branch is that leg's WebRTC branch, it is removed, and with it the sound
+    /// output and the microphone, which would otherwise stay open until the next leg (there may be none for a
+    /// while: a reconnect, a retry wait, a refused login). The sink keeps its last frame. Direct and MJPEG
+    /// branches stay, as before; so does a newer leg's branch when the call comes late.
+    fn end_leg(&self, leg: LegId) {
+        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        if current.as_ref().is_some_and(|b| b.kind == StreamKind::WebRtc && b.leg == Some(leg))
+            && let Some(branch) = current.take()
+        {
+            self.remove(branch);
+        }
+    }
+
     /// The peer of the current branch, if it is a WebRTC branch.
     fn current_peer(&self) -> Option<Arc<webrtc::Peer>> {
         self.current.lock().unwrap_or_else(PoisonError::into_inner).as_ref().and_then(|b| b.peer.clone())
@@ -319,6 +332,11 @@ impl FramePusher {
     /// Makes the branch for `kind` the current one; its buffers are reported with `leg`.
     pub fn set_branch(&self, kind: StreamKind, leg: LegId) -> Result<()> {
         self.shared.set_branch(kind, Some(leg)).map(drop)
+    }
+
+    /// Leg `leg` ended; see `Shared::end_leg`.
+    pub fn end_leg(&self, leg: LegId) {
+        self.shared.end_leg(leg);
     }
 
     fn push_buffer(&self, kind: StreamKind, key: bool, data: bytes::Bytes, pts: Option<gst::ClockTime>) {
@@ -737,6 +755,81 @@ mod branch_audio_tests {
         assert!(bin(&p).by_name(MIC_BIN).is_none(), "the microphone bin is removed with its branch");
         assert_eq!(mic.current_state(), gst::State::Null, "the microphone is closed");
         p.stop();
+    }
+
+    /// The WebRTC branch of `leg`, answered for an offer with sound and a microphone the device receives, with
+    /// its sound pad added; returns once the microphone and sound bins are in the pipeline.
+    fn branch_with_sound_and_mic(p: &VideoPipeline, leg: LegId) {
+        let peer = webrtc_peer(p, leg);
+        p.play().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let out = WebRtcOut {
+            answer: Box::new(move |sdp| {
+                let _ = tx.send(sdp);
+            }),
+            candidate: Box::new(|_, _| {}),
+            done: Box::new(|| {}),
+            failed: Box::new(|_| {}),
+        };
+        p.webrtc_offer(leg, &webrtc::tests::ustreamer_offer(Some("sendrecv")), None, true, out);
+        rx.recv_timeout(Duration::from_secs(10)).expect("an answer");
+        let opus = opus_source(p);
+        peer.on_pad(bin(p).upcast_ref(), &pad_of(opus.last().unwrap()));
+        assert!(bin(p).by_name(MIC_BIN).is_some() && bin(p).by_name(OUT_BIN).is_some());
+    }
+
+    #[test]
+    fn ending_the_leg_closes_its_sound_and_mic() {
+        if !ready("ending_the_leg_closes_its_sound_and_mic") {
+            return;
+        }
+        let p = pipeline_with(AudioIo::for_tests());
+        let leg = LegId::for_test(1);
+        branch_with_sound_and_mic(&p, leg);
+        let mic = bin(&p).by_name(MIC_BIN).unwrap();
+        let out = bin(&p).by_name(OUT_BIN).unwrap();
+
+        // Another leg's end (a late call for an older leg) leaves this one alone.
+        p.frame_pusher().end_leg(LegId::for_test(7));
+        assert!(bin(&p).by_name(MIC_BIN).is_some() && bin(&p).by_name(OUT_BIN).is_some());
+
+        // No leg follows (a reconnect, a retry wait): the leg's end alone closes both.
+        kvmd_client::media::FrameSink::end_leg(&mut p.frame_pusher(), leg);
+        assert!(bin(&p).by_name(MIC_BIN).is_none(), "the microphone bin is removed");
+        assert!(bin(&p).by_name(OUT_BIN).is_none(), "the sound bin is removed");
+        assert_eq!(mic.current_state(), gst::State::Null, "the microphone is closed");
+        assert_eq!(out.current_state(), gst::State::Null, "the sound output is closed");
+        assert!(p.shared.peer(leg).is_none(), "the leg's branch is gone");
+        p.stop();
+    }
+
+    #[test]
+    fn a_late_end_of_an_old_leg_keeps_the_new_branch() {
+        if !ready("a_late_end_of_an_old_leg_keeps_the_new_branch") {
+            return;
+        }
+        let p = pipeline_with(AudioIo::for_tests());
+        let _ = webrtc_peer(&p, LegId::for_test(1));
+        let new = LegId::for_test(2);
+        branch_with_sound_and_mic(&p, new);
+        p.frame_pusher().end_leg(LegId::for_test(1));
+        assert!(p.shared.peer(new).is_some());
+        assert!(bin(&p).by_name(MIC_BIN).is_some() && bin(&p).by_name(OUT_BIN).is_some());
+        p.stop();
+    }
+
+    #[test]
+    fn ending_a_direct_leg_keeps_its_branch() {
+        if !ready("ending_a_direct_leg_keeps_its_branch") {
+            return;
+        }
+        let p = pipeline_with(AudioIo::for_tests());
+        let leg = LegId::for_test(1);
+        p.set_branch(StreamKind::Direct, leg).unwrap();
+        let before = children(&p);
+        p.frame_pusher().end_leg(leg);
+        assert_eq!(children(&p), before);
+        assert!(p.shared.current_appsrc().is_some(), "the Direct branch stays, as before");
     }
 
     #[test]
