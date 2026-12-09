@@ -2,6 +2,65 @@
 
 A native desktop viewer for PiKVM devices. It shows the H.264 video stream and sends keyboard and mouse input over the kvmd WebSocket API, without a browser.
 
+## Screenshots
+
+<!-- OWNER-TODO: screenshot -->
+![The viewer showing a remote desktop with the command bar](docs/screenshots/viewer.png)
+
+<!-- OWNER-TODO: screenshot -->
+![The Keys menu open on the command bar](docs/screenshots/command-bar.png)
+
+<!-- OWNER-TODO: screenshot -->
+![The Power, Drive and GPIO menus](docs/screenshots/device-controls.png)
+
+## Install
+
+**Flatpak.** Until it is on Flathub, build it yourself from `packaging/flatpak/`; see [`packaging/flatpak/README.md`](packaging/flatpak/README.md) for the prerequisites and commands.
+
+**macOS.** `packaging/macos/make-app.sh` builds a self-contained `PiKVM Viewer.app` from Homebrew's libraries (see [`packaging/macos/README.md`](packaging/macos/README.md), including its licence and Gatekeeper notes), or build from source as below.
+
+**From source.** Install Rust and the packages for your system, then:
+
+```sh
+cargo build --release -p pikvm-viewer
+```
+
+The binary is `target/release/pikvm-viewer`. The build needs `glib-compile-resources` (GLib's development tools) to compile the icons into the binary.
+
+- Fedora: `sudo dnf install gtk4-devel libadwaita-devel gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-bad-free-devel`
+- Debian and Ubuntu (the packages CI installs):
+
+  ```sh
+  sudo apt-get install --no-install-recommends \
+    pkg-config libglib2.0-dev-bin \
+    libgtk-4-dev libadwaita-1-dev \
+    libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev \
+    gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
+    gstreamer1.0-libav gstreamer1.0-nice
+  ```
+
+- macOS: `brew install gtk4 libadwaita gstreamer libnice-gstreamer pkgconf`
+
+The playback plugins each stream mode needs are listed under [Stream modes](#stream-modes).
+
+## First run
+
+Add a profile (replace `HOST` and `USER` with your PiKVM's address and user name):
+
+```sh
+pikvm-viewer --add work --host HOST --user USER
+```
+
+This saves the profile and opens it. The viewer shows the certificate your PiKVM presents and asks you to confirm it before pinning it; check the fingerprint against one you trust. It then asks for the password and keeps it in the system keyring. Open the saved profile later with:
+
+```sh
+pikvm-viewer --profile work
+```
+
+Started with no arguments, the viewer opens the only profile, or lets you pick one when there are several. `pikvm-viewer --list` shows the saved profiles.
+
+## macOS keyboard
+
 On macOS, Command maps to the remote Meta (Super) key and Option to Alt; add a profile with `--swap-cmd-ctrl` to swap Command and Control.
 
 ## Stream modes
@@ -64,5 +123,7 @@ The Power, Drive and GPIO menus come after Text on the bar, in the PiKVM web UI'
 **Uploads:** the image streams from disk, so even a large ISO isn't read into memory. The file name becomes the image name on the PiKVM; the upload is refused before it starts if that name can't be used, an image with that name is already there, the PiKVM hasn't enough free space, the drive is connected, or another upload is running. Progress shows in the Mass storage dialog and on the bar ("Uploading <name>… <n>%"). Cancel in the dialog cancels it, and so does Stop on the bar while the bar shows the upload; the viewer then asks the PiKVM to remove the partial image. Closing the window during an upload asks first: "Keep uploading" or "Cancel upload and close".
 
 Status: early development.
+
+Contributing: see `CONTRIBUTING.md`. Before a release, see `docs/release-checks.md`.
 
 Licensed under either of MIT or Apache-2.0, at your option (see `LICENSE-MIT` and `LICENSE-APACHE`).
