@@ -22,6 +22,9 @@ fn opus_rtp_caps() -> gst::Caps {
         .field("media", "audio")
         .field("encoding-name", "OPUS")
         .field("clock-rate", 48000i32)
+        // RFC 7587: Opus is always `opus/48000/2` in SDP, as ustreamer writes it. Some GStreamer versions leave the
+        // channel count out of `rtpopuspay`'s caps, so pin it here.
+        .field("encoding-params", "2")
         .field("payload", 111i32)
         .build()
 }

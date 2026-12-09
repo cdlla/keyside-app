@@ -714,6 +714,9 @@ async fn logged_webrtc(ep: &Endpoint, pin: &Fingerprint) -> (SessionHandle, Reco
 async fn sink_is_told_a_leg_ended_on_connection_loss() {
     let (f, ep, pin) = common::start(Default::default()).await;
     let (h, rec, log, leg) = logged_webrtc(&ep, &pin).await;
+    // The offer can arrive before `/api/ws` is up (seen on a slow CI runner): drop only once the input socket has
+    // delivered state, or there is no connection to lose.
+    rec.wait_for(|e| matches!(e, SessionEvent::DeviceOnline(true)), secs(5)).await;
     f.drop_connections();
     rec.wait_for(|e| matches!(e, SessionEvent::Status(SessionStatus::Reconnecting { attempt: 1, .. })), secs(5)).await;
     // No leg follows during the back-off: the sink must not wait for one to release this leg.
