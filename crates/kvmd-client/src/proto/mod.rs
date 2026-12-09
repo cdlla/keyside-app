@@ -1,5 +1,6 @@
 //! Wire-protocol message parsing for kvmd websocket streams.
 
+pub mod device;
 pub mod kvmd;
 pub mod media;
 

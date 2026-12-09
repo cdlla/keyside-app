@@ -103,9 +103,9 @@ async fn reports_hid_and_streamer_state() {
     f.set_source_online(false);
     wait_until(
         || {
-            seen.lock()
-                .unwrap()
-                .contains(&KvmdEvent::Streamer(StreamerPatch { source_online: Some(false), h264: Some(true) }))
+            seen.lock().unwrap().iter().any(|e| {
+                matches!(e, KvmdEvent::Streamer(StreamerPatch { source_online: Some(false), h264: Some(true), .. }))
+            })
         },
         secs(2),
     )
