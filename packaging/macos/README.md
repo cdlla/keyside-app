@@ -43,7 +43,9 @@ What the script does, in order:
 9. Writes `Info.plist` (bundle ID `io.github.pikvm-viewer.PikvmViewer`, version from `Cargo.toml`,
    macOS 13.0 or later).
 10. Writes `Resources/licenses/THIRD-PARTY.md` (formula, version, licence and homepage of each
-    bundled library) and copies each formula's licence files.
+    bundled library) and copies each formula's licence files. Runs
+    `packaging/third-party-crates.sh` to write `Resources/licenses/rust-crates/` (the Rust crates
+    linked into the binary, including MPL-2.0 `gst-plugin-gtk4`, with their licence texts).
 11. Fails if `otool` still shows a `/opt/homebrew` or `/usr/local` path, or an `@rpath` library
     that is not bundled, in any Mach-O file.
 12. Signs the bundle ad hoc (`codesign --sign -`) and verifies the signature. Apple silicon will
@@ -73,7 +75,9 @@ ALLOW_GPL=lzo packaging/macos/make-app.sh
 ```
 
 This stamps `THIRD-PARTY.md` "NOT REDISTRIBUTABLE" and prints a warning at the end. Do not share a
-bundle built this way. Shipping one needs a GTK/cairo build without lzo, which is the owner's call.
+bundle built this way. Shipping one needs one of: a GTK/cairo build without lzo, or distributing
+the bundle (not the source repository) under GPL-3.0-or-later with an offer of the corresponding
+source. Which one is the owner's call (see `docs/release-checks.md`).
 
 Formulae whose Homebrew licence lists both GPL and LGPL parts (for example `gettext`, `fribidi`,
 `gnutls`, `libidn2`) pass under the rule above. The rule assumes the bundled library is the LGPL

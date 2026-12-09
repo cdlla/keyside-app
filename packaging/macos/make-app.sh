@@ -26,7 +26,7 @@ ROOT="$(pwd)"
 
 die() { echo "make-app: $*" >&2; exit 1; }
 
-for tool in cargo otool install_name_tool codesign iconutil rsvg-convert ruby gst-inspect-1.0 gdk-pixbuf-query-loaders file realpath; do
+for tool in cargo otool install_name_tool codesign iconutil rsvg-convert ruby python3 gst-inspect-1.0 gdk-pixbuf-query-loaders file realpath; do
   command -v "$tool" >/dev/null || die "missing tool: $tool"
 done
 
@@ -304,8 +304,9 @@ sed -e "s|@VERSION@|$VERSION|g" packaging/macos/Info.plist.in > "$CONTENTS/Info.
 plutil -lint "$CONTENTS/Info.plist" >/dev/null
 [ "$(plutil -extract CFBundleIdentifier raw "$CONTENTS/Info.plist")" = "$BUNDLE_ID" ] || die "Info.plist bundle id is not $BUNDLE_ID"
 
-echo "==> 10. THIRD-PARTY.md"
+echo "==> 10. THIRD-PARTY.md and the Rust crate notices"
 cp LICENSE-MIT LICENSE-APACHE "$LICENSES/"
+packaging/third-party-crates.sh "$LICENSES/rust-crates"
 {
   if [ -s "$WORK/gpl-allowed" ]; then
     echo "# NOT REDISTRIBUTABLE: contains GPL $(paste -sd ',' - < "$WORK/gpl-allowed" | sed 's/,/, /g')"
@@ -315,7 +316,11 @@ cp LICENSE-MIT LICENSE-APACHE "$LICENSES/"
   fi
   echo "# Third-party software in $APP_NAME.app"
   echo
-  echo "$APP_NAME itself is MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE). The bundle also contains"
+  echo "$APP_NAME itself is MIT OR Apache-2.0 (LICENSE-MIT, LICENSE-APACHE). The Rust crates linked"
+  echo "into its binary, with their licence texts, are listed in rust-crates/RUST-CRATES.md; one of"
+  echo "them, gst-plugin-gtk4, is MPL-2.0, and its source code is at https://crates.io/crates/gst-plugin-gtk4."
+  echo
+  echo "The bundle also contains"
   echo "these Homebrew formulae, copied as built by Homebrew. Their licence files are in the folder named"
   echo "after each formula, where Homebrew installed any."
   echo

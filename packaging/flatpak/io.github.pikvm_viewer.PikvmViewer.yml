@@ -40,6 +40,9 @@ modules:
       - install -Dm644 data/io.github.pikvm_viewer.PikvmViewer.desktop /app/share/applications/io.github.pikvm_viewer.PikvmViewer.desktop
       - install -Dm644 data/io.github.pikvm_viewer.PikvmViewer.metainfo.xml /app/share/metainfo/io.github.pikvm_viewer.PikvmViewer.metainfo.xml
       - install -Dm644 crates/pikvm-viewer/resources/icons/scalable/apps/io.github.pikvm_viewer.PikvmViewer.svg /app/share/icons/hicolor/scalable/apps/io.github.pikvm_viewer.PikvmViewer.svg
+      - install -Dm644 -t /app/share/licenses/io.github.pikvm_viewer.PikvmViewer LICENSE-MIT LICENSE-APACHE
+      # Licence texts of the Rust crates linked into the binary (MPL-2.0 gst-plugin-gtk4 included).
+      - ./packaging/third-party-crates.sh /app/share/licenses/io.github.pikvm_viewer.PikvmViewer/rust-crates
     sources:
       - type: dir
         skip: [target, .git, .superpowers]
