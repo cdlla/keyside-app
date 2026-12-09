@@ -80,13 +80,19 @@ pub fn loaders_cache(template: &str, contents: &Path) -> String {
     template.replace(LOADERS_PLACEHOLDER, &contents.to_string_lossy())
 }
 
-/// Whether `APP_SANDBOX_CONTAINER_ID` (set by macOS for sandboxed processes) is present and not empty.
-pub fn sandboxed(container_id: Option<&OsStr>) -> bool {
-    container_id.is_some_and(|id| !id.is_empty())
+/// Whether this process runs in the App Sandbox: `APP_SANDBOX_CONTAINER_ID` (set by macOS for sandboxed processes)
+/// is present and not empty, or, should that variable ever be missing, `home` is this app's container
+/// (`…/Library/Containers/<bundle_id>/Data`), which is where macOS points HOME in the sandbox.
+pub fn sandboxed(container_id: Option<&OsStr>, home: Option<&OsStr>, bundle_id: &str) -> bool {
+    if container_id.is_some_and(|id| !id.is_empty()) {
+        return true;
+    }
+    let container = Path::new("Library/Containers").join(bundle_id).join("Data");
+    !bundle_id.is_empty() && home.is_some_and(|h| Path::new(h).ends_with(&container))
 }
 
 pub fn is_sandboxed() -> bool {
-    sandboxed(std::env::var_os(SANDBOX_ENV).as_deref())
+    sandboxed(std::env::var_os(SANDBOX_ENV).as_deref(), std::env::var_os("HOME").as_deref(), crate::MACOS_BUNDLE_ID)
 }
 
 /// Applies `env` when running from a bundle; returns the `Contents` folder if it did.
@@ -240,10 +246,34 @@ mod tests {
         assert_eq!(loaders_cache(template, Path::new(C)), template);
     }
 
+    const ID: &str = "a.b";
+
+    fn home(path: &str) -> Option<&OsStr> {
+        Some(OsStr::new(path))
+    }
+
     #[test]
     fn sandboxed_needs_a_non_empty_container_id() {
-        assert!(!sandboxed(None));
-        assert!(!sandboxed(Some(OsStr::new(""))));
-        assert!(sandboxed(Some(OsStr::new("io.github.cdlla.pikvm-desktop-viewer"))));
+        assert!(!sandboxed(None, home("/Users/u"), ID));
+        assert!(!sandboxed(Some(OsStr::new("")), home("/Users/u"), ID));
+        assert!(sandboxed(Some(OsStr::new("io.github.cdlla.pikvm-desktop-viewer")), home("/Users/u"), ID));
+    }
+
+    #[test]
+    fn sandboxed_when_home_is_this_apps_container_without_the_variable() {
+        assert!(sandboxed(None, home("/Users/u/Library/Containers/a.b/Data"), ID));
+        assert!(sandboxed(Some(OsStr::new("")), home("/Users/u/Library/Containers/a.b/Data/"), ID));
+    }
+
+    #[test]
+    fn not_sandboxed_when_home_is_not_this_apps_container() {
+        assert!(!sandboxed(None, None, ID));
+        assert!(!sandboxed(None, home(""), ID));
+        assert!(!sandboxed(None, home("/Users/u"), ID));
+        assert!(!sandboxed(None, home("/Users/u/Library/Containers/other.app/Data"), ID));
+        assert!(!sandboxed(None, home("/Users/u/Library/Containers/a.b"), ID));
+        assert!(!sandboxed(None, home("/Users/u/Library/Containers/a.b/Data/sub"), ID));
+        assert!(!sandboxed(None, home("/Users/u/Library/Containers/xa.b/Data"), ID));
+        assert!(!sandboxed(None, home("/Users/u/Library/Containers/Data"), ""));
     }
 }
