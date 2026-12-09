@@ -81,6 +81,9 @@ pub struct FakeOptions {
     pub hid_connected: Option<bool>,
     /// Sleep after each received `/api/msd/write` body chunk. Default zero.
     pub msd_write_delay: Duration,
+    /// Whether `/api/ws` starts with kvmd's `loop` event; false is a kvmd-compatible device that never sends it.
+    /// Default true.
+    pub ws_loop: bool,
 }
 
 impl Default for FakeOptions {
@@ -107,6 +110,7 @@ impl Default for FakeOptions {
             device_events: true,
             hid_connected: None,
             msd_write_delay: Duration::ZERO,
+            ws_loop: true,
         }
     }
 }
@@ -131,6 +135,7 @@ struct Shared {
     device: Mutex<DeviceModel>,
     device_requests: Mutex<Vec<(String, String)>>,
     ws_delay: std::time::Duration,
+    ws_loop: bool,
     jpegs: Vec<Vec<u8>>,
     mjpeg_content_length: bool,
     mjpeg_clients: AtomicUsize,
@@ -375,7 +380,8 @@ async fn ws_events(
         let _guard = guard;
         let hello = r#"{"event_type":"loop","event":{"version":{"major":4,"minor":242}}}"#;
         let state = sh.device.lock().unwrap().events();
-        for text in std::iter::once(hello.to_string()).chain(state) {
+        let hello = sh.ws_loop.then(|| hello.to_string());
+        for text in hello.into_iter().chain(state) {
             if socket.send(Message::text(text)).await.is_err() {
                 return;
             }
@@ -627,6 +633,7 @@ impl FakeKvmd {
             device: Mutex::new(DeviceModel::new(&opts)),
             device_requests: Mutex::new(Vec::new()),
             ws_delay: opts.ws_delay,
+            ws_loop: opts.ws_loop,
             jpegs: load_jpegs()?,
             mjpeg_content_length: opts.mjpeg_content_length,
             mjpeg_clients: AtomicUsize::new(0),

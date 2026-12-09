@@ -114,8 +114,8 @@ pub enum SessionEvent {
         mline: u32,
         candidate: String,
     },
-    /// `/api/ws` is up (true, after its first message) or the connection ended (false). Device calls are only
-    /// worth offering while online.
+    /// `/api/ws` is up (true, after its first `loop` or device-state event) or the connection ended (false).
+    /// Device calls are only worth offering while online.
     DeviceOnline(bool),
     /// Merged ATX state, after every `atx` event.
     Atx(AtxState),
@@ -442,14 +442,13 @@ impl ConnState {
 
     /// Applies an event `/api/ws` received `at`.
     fn apply(&mut self, (at, ev): (Instant, KvmdEvent), video: &mut Video, emit: &OnEvent) {
+        if !self.online && marks_online(&ev) {
+            self.online = true;
+            emit(SessionEvent::DeviceOnline(true));
+        }
         match ev {
             KvmdEvent::Pong => self.last_pong = self.last_pong.max(at),
-            KvmdEvent::Loop { .. } => {
-                if !self.online {
-                    self.online = true;
-                    emit(SessionEvent::DeviceOnline(true));
-                }
-            }
+            KvmdEvent::Loop { .. } => {}
             KvmdEvent::Atx(v) => {
                 self.atx.apply(&v);
                 emit(SessionEvent::Atx(self.atx.clone()));
@@ -487,6 +486,13 @@ impl ConnState {
             KvmdEvent::Unknown => {}
         }
     }
+}
+
+/// Whether `ev` shows the device is online: kvmd's `loop`, or any device state. kvmd sends `loop` on every
+/// connection, but a kvmd-compatible device may not, and its state events prove the same thing. A pong only shows
+/// the socket is up, and an unknown event isn't the device's state.
+fn marks_online(ev: &KvmdEvent) -> bool {
+    !matches!(ev, KvmdEvent::Pong | KvmdEvent::Unknown)
 }
 
 impl Supervisor {
@@ -703,5 +709,22 @@ impl Supervisor {
         }
         video.stop().await;
         (end, live_since.map(|t| t.elapsed()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::kvmd::parse_kvmd_text;
+
+    #[test]
+    fn online_on_loop_or_any_device_state() {
+        let ev = |t: &str| parse_kvmd_text(t).unwrap();
+        assert!(marks_online(&ev(r#"{"event_type":"loop","event":{"version":{"major":4,"minor":242}}}"#)));
+        assert!(marks_online(&ev(r#"{"event_type":"hid","event":{"online":true}}"#)));
+        assert!(marks_online(&ev(r#"{"event_type":"streamer","event":{"params":{"quality":80}}}"#)));
+        assert!(marks_online(&ev(r#"{"event_type":"atx","event":{"enabled":true}}"#)));
+        assert!(!marks_online(&KvmdEvent::Pong));
+        assert!(!marks_online(&ev(r#"{"event_type":"something_new","event":{}}"#)));
     }
 }

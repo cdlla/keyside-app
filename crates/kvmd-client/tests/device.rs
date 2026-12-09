@@ -145,6 +145,17 @@ async fn session_emits_device_state_and_online() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn device_without_loop_goes_online_on_its_state() {
+    // A kvmd-compatible device that never sends `loop` (spec section 10: NanoKVM's events are unconfirmed).
+    let (_fake, _h, rec) = start(FakeOptions { ws_loop: false, ..Default::default() }).await;
+    let online = rec.wait_for(|e| *e == SessionEvent::DeviceOnline(true), secs(1)).await;
+    let state = rec.wait_for(|e| matches!(e, SessionEvent::Hid(_)), secs(2)).await;
+    assert!(online < state, "online before the state it brings");
+    tokio::time::sleep(ms(200)).await;
+    assert_eq!(rec.count(|e| *e == SessionEvent::DeviceOnline(true)), 1, "once per connection");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn streamer_settings_emitted_only_on_change() {
     let (fake, h, rec) = start(Default::default()).await;
     rec.wait_for(|e| matches!(e, SessionEvent::StreamerSettings(_)), secs(2)).await;
