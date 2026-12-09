@@ -66,6 +66,7 @@ fn no_profiles_window() -> adw::ApplicationWindow {
 }
 
 /// Checks run by `tests/gtk_widgets.rs` on the main thread.
+#[doc(hidden)]
 pub mod widget_checks {
     use std::cell::RefCell;
     use std::rc::Rc;
