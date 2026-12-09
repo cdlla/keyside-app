@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::io::Read;
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -20,7 +21,7 @@ use pikvm_desktop_viewer::video;
 
 const APP_ID: &str = "io.github.cdlla.pikvm_desktop_viewer";
 
-/// What the app's `activate` shows.
+/// What the app's first `activate` shows.
 enum Start {
     Viewer {
         profile: Profile,
@@ -29,6 +30,27 @@ enum Start {
     },
     /// The PiKVMs window.
     Profiles,
+}
+
+/// What an `activate` does.
+#[derive(Debug, PartialEq, Eq)]
+enum Activation {
+    /// The first activation: show what the command line asked for.
+    Start,
+    /// A later one (a Dock click on macOS) while a window is open: bring it forward.
+    PresentWindow,
+    /// A later one with no window open: the PiKVMs window.
+    Profiles,
+}
+
+/// What an activation does. Only the first runs `Start`: by a later one the start-up profile may have been edited or
+/// removed in the PiKVMs window, and the `--password-stdin` password must not be used again.
+fn on_activate(first: bool, has_window: bool) -> Activation {
+    match (first, has_window) {
+        (true, _) => Activation::Start,
+        (false, true) => Activation::PresentWindow,
+        (false, false) => Activation::Profiles,
+    }
 }
 
 fn main() -> ExitCode {
@@ -177,11 +199,27 @@ fn main() -> ExitCode {
         gtk::Window::set_default_icon_name(APP_ID);
     });
 
-    app.connect_activate(move |app| match &start {
-        Start::Viewer { profile, stream_override, .. } => {
-            opener.open_viewer(app, profile.clone(), *stream_override, stdin_password.clone());
+    // Taken by the first activation.
+    let start = RefCell::new(Some((start, stdin_password)));
+    app.connect_activate(move |app| {
+        let windows = app.windows();
+        // Its own statement: a borrow in the `match` head would last through the arms, and `take` would panic.
+        let first = start.borrow().is_some();
+        match on_activate(first, !windows.is_empty()) {
+            Activation::Start => match start.take() {
+                Some((Start::Viewer { profile, stream_override, .. }, stdin_password)) => {
+                    opener.open_viewer(app, profile, stream_override, stdin_password);
+                }
+                Some((Start::Profiles, _)) => present_profiles(app, &env),
+                None => {}
+            },
+            Activation::PresentWindow => {
+                if let Some(w) = app.active_window().or_else(|| windows.into_iter().next()) {
+                    w.present();
+                }
+            }
+            Activation::Profiles => present_profiles(app, &env),
         }
-        Start::Profiles => present_profiles(app, &env),
     });
     let code = app.run_with_args(&[argv0]);
     rt.shutdown_timeout(Duration::from_secs(2));
@@ -228,4 +266,18 @@ fn read_stdin_password() -> Option<String> {
     std::io::stdin().read_to_string(&mut text).ok()?;
     let text = text.trim_end_matches(['\r', '\n']).to_owned();
     (!text.is_empty()).then_some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_first_activation_runs_the_start() {
+        assert_eq!(on_activate(true, false), Activation::Start);
+        assert_eq!(on_activate(true, true), Activation::Start);
+        // Later: never the start-up profile again, so no stale copy and no second use of the stdin password.
+        assert_eq!(on_activate(false, true), Activation::PresentWindow);
+        assert_eq!(on_activate(false, false), Activation::Profiles);
+    }
 }

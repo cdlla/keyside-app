@@ -77,6 +77,10 @@ impl Viewer {
             }
             Err(e) => return PinOutcome::Unreachable(format!("Cannot reach {}:{}: {e}", profile.host, profile.port)),
         };
+        // A prompt on a closed window never answers, and would hold this viewer forever.
+        if self.closed() {
+            return PinOutcome::Cancelled;
+        }
         let opening = |dialog: &adw::AlertDialog| {
             if from_bar {
                 self.window().track_bar_dialog(dialog);
@@ -98,6 +102,9 @@ impl Viewer {
     }
 
     async fn prompt_login_and_connect(self: &Rc<Self>, user: &str, password: Option<&str>, error: Option<&str>) {
+        if self.closed() {
+            return;
+        }
         let name = self.profile().name;
         let Some(input) = login_dialog(self.window().window(), &name, user, password, error).await else {
             self.show_status(Some("Disconnected"));
