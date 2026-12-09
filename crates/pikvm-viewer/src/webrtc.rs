@@ -297,37 +297,29 @@ impl Peer {
         }
     }
 
-    /// Sets the audio transceiver of m-line `a.mline` to send (spec 5.4: before the pad, which `webrtcbin`
-    /// refuses for a `recvonly` transceiver), adds the microphone bin to `parent`, links it to `sink_<mline>`
-    /// and starts it. On failure the bin, the pad and the direction are undone.
+    /// Adds the microphone bin to `parent`, links it to a `sink_<mline>` pad for the offer's audio m-line `a.mline`
+    /// whose transceiver sends (see [`mic_sink`]) and starts it. On failure the bin, the pad and the direction are
+    /// undone.
     fn link_mic(&self, parent: &gst::Bin, a: OfferAudio) -> Result<gst::Bin> {
         use gst_webrtc::WebRTCRTPTransceiverDirection as Dir;
         let wb = &self.webrtcbin;
-        let transceiver = (0..)
-            .map_while(|i: i32| wb.emit_by_name::<Option<gst_webrtc::WebRTCRTPTransceiver>>("get-transceiver", &[&i]))
-            .find(|t| t.mlineindex() == a.mline)
-            .ok_or_else(|| anyhow!("no transceiver for the audio m-line {}", a.mline))?;
-        let before = transceiver.property::<Dir>("direction");
         let bin = audio::mic_bin(&self.audio.io, a.pt)?;
         parent.add(&bin)?;
-        let mut pad = None;
+        let mut added: Option<MicSink> = None;
         let started = (|| {
-            transceiver
-                .set_property("direction", if a.direction.device_sends() { Dir::Sendrecv } else { Dir::Sendonly });
-            let name = format!("sink_{}", a.mline);
-            let sink = wb.request_pad_simple(&name).ok_or_else(|| anyhow!("webrtcbin refused pad {name}"))?;
+            let send = if a.direction.device_sends() { Dir::Sendrecv } else { Dir::Sendonly };
+            let sink = added.insert(mic_sink(wb, a.mline, send)?);
             let src = bin.static_pad("src").ok_or_else(|| anyhow!("the microphone bin has no src pad"))?;
-            pad = Some(sink.clone());
-            src.link(&sink).map_err(|e| anyhow!("linking the microphone: {e:?}"))?;
+            src.link(&sink.pad).map_err(|e| anyhow!("linking the microphone: {e:?}"))?;
             bin.sync_state_with_parent().map_err(|_| anyhow!("couldn't start the microphone"))
         })();
         if let Err(e) = started {
             let _ = bin.set_state(gst::State::Null);
             let _ = parent.remove(&bin);
-            if let Some(pad) = pad {
-                wb.release_request_pad(&pad);
+            if let Some(sink) = added {
+                wb.release_request_pad(&sink.pad);
+                sink.transceiver.set_property("direction", sink.before);
             }
-            transceiver.set_property("direction", before);
             return Err(e);
         }
         Ok(bin)
@@ -345,6 +337,52 @@ impl Peer {
             self.webrtcbin.emit_by_name::<()>("add-ice-candidate", &[&mline, &candidate]);
         }
     }
+}
+
+/// A `webrtcbin` sink pad for an offered m-line, its transceiver, and the direction to put back on that
+/// transceiver if the pad is given up.
+struct MicSink {
+    pad: gst::Pad,
+    transceiver: gst_webrtc::WebRTCRTPTransceiver,
+    before: gst_webrtc::WebRTCRTPTransceiverDirection,
+}
+
+/// Requests `sink_<mline>` on `webrtcbin`, after the remote offer is set and before the answer is created, with the
+/// m-line's transceiver set to `send` (spec 5.4). Works on both `webrtcbin` behaviours:
+///
+/// - Newer GStreamer (1.28 does) associates a `recvonly` transceiver with every offered m-line when the remote
+///   offer is set (RFC 9429 5.10), and refuses a sink pad for a `recvonly` m-line: the direction goes first, then
+///   the pad.
+/// - GStreamer 1.24 creates no transceiver until `create-answer`: the pad goes first and brings a new transceiver
+///   locked to `mline`, which `create-answer` then picks for the m-line by its caps; its direction (`sendrecv` by
+///   default) is set through the pad's `transceiver`. Given up, it goes back to `recvonly`, the direction
+///   `create-answer` would have given a transceiver of its own.
+fn mic_sink(webrtcbin: &gst::Element, mline: u32, send: gst_webrtc::WebRTCRTPTransceiverDirection) -> Result<MicSink> {
+    use gst_webrtc::WebRTCRTPTransceiverDirection as Dir;
+    let name = format!("sink_{mline}");
+    let existing = (0..)
+        .map_while(|i: i32| {
+            webrtcbin.emit_by_name::<Option<gst_webrtc::WebRTCRTPTransceiver>>("get-transceiver", &[&i])
+        })
+        .find(|t| t.mlineindex() == mline);
+    if let Some(transceiver) = existing {
+        let before = transceiver.property::<Dir>("direction");
+        transceiver.set_property("direction", send);
+        return match webrtcbin.request_pad_simple(&name) {
+            Some(pad) => Ok(MicSink { pad, transceiver, before }),
+            None => {
+                transceiver.set_property("direction", before);
+                Err(anyhow!("webrtcbin refused pad {name}"))
+            }
+        };
+    }
+    let pad = webrtcbin.request_pad_simple(&name).ok_or_else(|| anyhow!("webrtcbin refused pad {name}"))?;
+    let Some(transceiver) = pad.property::<Option<gst_webrtc::WebRTCRTPTransceiver>>("transceiver") else {
+        webrtcbin.release_request_pad(&pad);
+        return Err(anyhow!("pad {name} has no transceiver"));
+    };
+    transceiver.set_property("direction", send);
+    Ok(MicSink { pad, transceiver, before: Dir::Recvonly })
 }
 
 /// Answers `sdp` on `webrtcbin`: sets the remote offer, adds the microphone on the offer's audio m-line when

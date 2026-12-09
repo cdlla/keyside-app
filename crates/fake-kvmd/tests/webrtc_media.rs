@@ -374,9 +374,8 @@ fn is_opus(pad: &gst::Pad) -> bool {
 
 impl Receiver {
     /// Applies the offer and returns the answer SDP. With `mic`, the viewer's order (spec 5.4, preflight A6): after
-    /// the remote offer is set, the audio m-line's transceiver gets its direction from the offer, then
-    /// `audiotestsrc ! … ! rtpopuspay pt=111` goes into a `sink_<mline>` pad requested for that m-line, then the
-    /// answer is made.
+    /// the remote offer is set, `audiotestsrc ! … ! rtpopuspay pt=111` goes into a `sink_<mline>` pad requested for
+    /// the audio m-line, whose transceiver gets a sending direction from the offer's, then the answer is made.
     fn answer_with(&self, offer_sdp: &str, mic: bool) -> String {
         if !mic {
             return self.answer(offer_sdp);
@@ -400,21 +399,30 @@ impl Receiver {
         let chain = [&src, &convert, &resample, &raw, &enc, &pay];
         self.pipeline.add_many(chain).unwrap();
         gst::Element::link_many(chain).unwrap();
-        // webrtcbin made this transceiver `recvonly` from the offer and refuses a sink pad for its m-line until
-        // the direction allows sending: the direction goes first, then the pad.
-        let transceiver = (0..)
-            .map_while(|i: i32| {
-                self.rx.emit_by_name::<Option<gst_webrtc::WebRTCRTPTransceiver>>("get-transceiver", &[&i])
-            })
-            .find(|t| t.mlineindex() == mline)
-            .expect("a transceiver for the audio m-line");
         let ours = if direction == "recvonly" {
             gst_webrtc::WebRTCRTPTransceiverDirection::Sendonly
         } else {
             gst_webrtc::WebRTCRTPTransceiverDirection::Sendrecv
         };
-        transceiver.set_property("direction", ours);
+        // As the viewer's `mic_sink`: newer webrtcbin (1.28) made a `recvonly` transceiver for the m-line when
+        // the offer was set and refuses a sink pad for it until the direction allows sending, so the direction
+        // goes first, then the pad. GStreamer 1.24 has no transceiver until `create-answer`: the pad brings one,
+        // then gets its direction.
+        let existing = (0..)
+            .map_while(|i: i32| {
+                self.rx.emit_by_name::<Option<gst_webrtc::WebRTCRTPTransceiver>>("get-transceiver", &[&i])
+            })
+            .find(|t| t.mlineindex() == mline);
+        if let Some(transceiver) = &existing {
+            transceiver.set_property("direction", ours);
+        }
         let sink = self.rx.request_pad_simple(&format!("sink_{mline}")).expect("sink_<mline> pad");
+        if existing.is_none() {
+            let transceiver = sink
+                .property::<Option<gst_webrtc::WebRTCRTPTransceiver>>("transceiver")
+                .expect("the sink_<mline> pad has a transceiver");
+            transceiver.set_property("direction", ours);
+        }
         pay.static_pad("src").unwrap().link(&sink).unwrap();
         for e in chain {
             e.sync_state_with_parent().unwrap();
