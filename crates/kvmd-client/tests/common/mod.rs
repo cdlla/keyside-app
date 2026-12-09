@@ -34,6 +34,7 @@ pub fn fast() -> Timing {
         webrtc_first_frame_timeout: ms(1000),
         webrtc_key_every: ms(250),
         live_nudge_after: ms(500),
+        streamer_reset_settle: ms(200),
     }
 }
 

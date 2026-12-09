@@ -16,6 +16,8 @@ pub struct Timing {
     /// How often a WebRTC leg asks for a keyframe between its answer and its first frame.
     pub webrtc_key_every: Duration,
     pub live_nudge_after: Duration,
+    /// After a streamer reset, how long before the same stream kind starts again.
+    pub streamer_reset_settle: Duration,
 }
 
 impl Default for Timing {
@@ -32,6 +34,7 @@ impl Default for Timing {
             webrtc_first_frame_timeout: Duration::from_secs(10),
             webrtc_key_every: Duration::from_secs(1),
             live_nudge_after: Duration::from_secs(10),
+            streamer_reset_settle: Duration::from_secs(3),
         }
     }
 }

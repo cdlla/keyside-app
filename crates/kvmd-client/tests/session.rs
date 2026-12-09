@@ -1153,3 +1153,60 @@ async fn set_mic_to_the_same_value_does_not_restart() {
     assert_eq!(rec.count(starting(StreamKind::WebRtc)), 2);
     assert_eq!(watches(&f), vec![(false, false), (false, true)]);
 }
+
+fn reset_streamer(h: &SessionHandle) -> tokio::sync::oneshot::Receiver<Result<(), kvmd_client::Error>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    h.reset_streamer(Box::new(move |r| {
+        let _ = tx.send(r);
+    }));
+    rx
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streamer_reset_restarts_same_kind_without_failure() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let config = cfg(&ep, &pin, admin());
+    let settle = config.timing.streamer_reset_settle;
+    let (h, rec, _sink) = spawn(config);
+    rec.wait_for(active(StreamKind::Direct), secs(5)).await;
+    let first = legs(&rec, StreamKind::Direct)[0];
+    let called = std::time::Instant::now();
+    let r = tokio::time::timeout(secs(5), reset_streamer(&h)).await.unwrap().unwrap();
+    assert!(r.is_ok(), "{r:?}");
+    rec.wait_for_count(starting(StreamKind::Direct), 2, secs(5)).await;
+    assert!(called.elapsed() >= settle, "restarted too early: {:?}", called.elapsed());
+    let second = legs(&rec, StreamKind::Direct)[1];
+    assert_ne!(first, second);
+    rec.wait_for_count(active(StreamKind::Direct), 2, secs(5)).await;
+    assert_eq!(rec.count(failed), 0, "{:#?}", rec.0.lock().unwrap());
+    assert_eq!(rec.count(|e| matches!(e, SessionEvent::StreamStarting { .. })), 2);
+    assert!(f.device_requests().contains(&("POST".to_string(), "/api/streamer/reset".to_string())));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streamer_reset_in_mjpeg_reconnects_mjpeg() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let config = SessionConfig {
+        timing: Timing { streamer_reset_settle: ms(500), ..common::fast() },
+        ..with_mode(&ep, &pin, StreamMode::Mjpeg)
+    };
+    let (h, rec, _sink) = spawn(config);
+    rec.wait_for(active(StreamKind::Mjpeg), secs(5)).await;
+    wait_until(|| f.mjpeg_clients() == 1, secs(5)).await;
+    let rx = reset_streamer(&h);
+    wait_until(|| f.mjpeg_clients() == 0, secs(5)).await;
+    wait_until(|| f.mjpeg_clients() == 1, secs(5)).await;
+    let r = tokio::time::timeout(secs(5), rx).await.unwrap().unwrap();
+    assert!(r.is_ok(), "{r:?}");
+    rec.wait_for_count(starting(StreamKind::Mjpeg), 2, secs(5)).await;
+    assert_eq!(rec.count(failed), 0, "{:#?}", rec.0.lock().unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streamer_reset_while_disconnected_errors() {
+    let ep = Endpoint::new("127.0.0.1", closed_port().port());
+    let (h, rec, _sink) = spawn(cfg(&ep, &Fingerprint([0; 32]), admin()));
+    rec.wait_for(|e| matches!(e, SessionEvent::Status(SessionStatus::Reconnecting { .. })), secs(3)).await;
+    let r = tokio::time::timeout(secs(1), reset_streamer(&h)).await.unwrap().unwrap();
+    assert!(matches!(r, Err(kvmd_client::Error::Unreachable(_))), "{r:?}");
+}

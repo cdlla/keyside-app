@@ -325,6 +325,23 @@ impl Video {
         }
     }
 
+    /// Stops the running leg for a streamer reset and starts the same kind again after `delay`, through the
+    /// retry slot (so `on_timer` starts it, with the mic off and the sound setting of that moment). Invariants:
+    /// - the kind is read before `stop()`, which clears a pending retry: the running leg's kind, else the pending
+    ///   retry's kind;
+    /// - not a failure: the failure count and the policy's are zeroed, no `StreamFailed` is emitted, and Auto
+    ///   keeps its kind;
+    /// - the sink's `end_leg` is called exactly once for the stopped leg, through `stop()`;
+    /// - with no leg running and no retry pending it does nothing.
+    pub async fn restart_after(&mut self, delay: Duration) {
+        let Some(kind) = self.leg.as_ref().map(|l| l.kind).or(self.retry.map(|(_, k)| k)) else { return };
+        self.stop().await;
+        self.failures = 0;
+        self.policy.reset_failures();
+        tracing::info!("stream {} restarts after a streamer reset", kind.label());
+        self.retry = Some((Instant::now() + delay, kind));
+    }
+
     /// The sound setting in `env` changed: a running WebRTC leg restarts to ask for it (keeping the mic). Other
     /// kinds carry no sound; the next WebRTC leg picks it up from `env`.
     pub async fn on_audio_change(&mut self, env: &LegEnv) {

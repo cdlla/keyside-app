@@ -198,6 +198,7 @@ enum Cmd {
     Device(DeviceCall, DeviceDone),
     Snapshot(PathBuf, SnapshotDone),
     Upload(UploadRequest, UploadProgress, oneshot::Receiver<()>, DeviceDone),
+    ResetStreamer(DeviceDone),
 }
 
 /// Answers `cmd` with `e` if it carries a `done`; drops it otherwise.
@@ -207,6 +208,7 @@ fn fail(cmd: Cmd, e: Error) {
         Cmd::Device(_, done) => done(Err(e)),
         Cmd::Snapshot(_, done) => done(Err(e)),
         Cmd::Upload(_, _, _, done) => done(Err(e)),
+        Cmd::ResetStreamer(done) => done(Err(e)),
         Cmd::Keyframe
         | Cmd::SetStream(_)
         | Cmd::WebRtc(..)
@@ -219,7 +221,7 @@ fn fail(cmd: Cmd, e: Error) {
 /// Applies a command received while no connection runs: only a stream change and the sound setting (`audio`, the
 /// session's `SessionConfig::audio`) matter then. Keyframe, WebRTC and mic commands are dropped on purpose: they
 /// belong to a leg that no longer exists, and the next connection starts with the mic off. Prints, device calls,
-/// snapshots and uploads fail at once.
+/// streamer resets, snapshots and uploads fail at once.
 fn absorb(video: &mut Video, audio: &mut bool, cmd: Cmd) {
     match cmd {
         Cmd::SetStream(mode) => video.set_mode(mode),
@@ -337,6 +339,18 @@ impl SessionHandle {
     /// `Error::Unreachable` when the session is not connected. Never blocks input or video.
     pub fn device_call(&self, call: DeviceCall, done: DeviceDone) {
         if let Err(e) = self.cmds.send(Cmd::Device(call, done)) {
+            fail(e.0, Error::Unreachable("session closed".into()));
+        }
+    }
+
+    /// Resets the device's video streamer (ustreamer), the usual fix for a black or frozen picture. The running
+    /// leg stops first and the same kind starts again after `Timing::streamer_reset_settle`; the drop is not a
+    /// failure, so Auto keeps its kind and no `StreamFailed` is emitted. The mic is off on the new leg, as on every
+    /// leg start but a restart. `done` is called exactly once: with the POST's outcome while connected (the leg
+    /// restarts either way), or at once with `Error::Unreachable` when the session is not connected. Never blocks
+    /// input.
+    pub fn reset_streamer(&self, done: DeviceDone) {
+        if let Err(e) = self.cmds.send(Cmd::ResetStreamer(done)) {
             fail(e.0, Error::Unreachable("session closed".into()));
         }
     }
@@ -729,6 +743,14 @@ impl Supervisor {
                     Cmd::Device(call, done) => {
                         let (ep, pin, token) = (ep.clone(), *pin, token.cloned());
                         tokio::spawn(async move { done(device::call(&ep, &pin, token.as_ref(), &call).await) });
+                    }
+                    Cmd::ResetStreamer(done) => {
+                        // Like the web UI: our leg stops before the POST, so the ustreamer restart isn't a failure.
+                        video.restart_after(timing.streamer_reset_settle).await;
+                        let (ep, pin, token) = (ep.clone(), *pin, token.cloned());
+                        tokio::spawn(async move {
+                            done(device::call(&ep, &pin, token.as_ref(), &DeviceCall::StreamerReset).await)
+                        });
                     }
                     Cmd::Snapshot(dest, done) => {
                         let (ep, pin, token) = (ep.clone(), *pin, token.cloned());
