@@ -78,16 +78,14 @@ impl OpenViewers {
         self.0.entries.borrow().iter().any(|e| e.name == name)
     }
 
+    /// `name`'s viewer window, if one is open.
+    pub fn window(&self, name: &str) -> Option<gtk::Window> {
+        self.0.entries.borrow().iter().find(|e| e.name == name).map(|e| e.window.clone())
+    }
+
     /// Presents `name`'s viewer window; false when none is open.
     pub fn present(&self, name: &str) -> bool {
-        let window = self.0.entries.borrow().iter().find(|e| e.name == name).map(|e| e.window.clone());
-        match window {
-            Some(w) => {
-                w.present();
-                true
-            }
-            None => false,
-        }
+        self.window(name).inspect(|w| w.present()).is_some()
     }
 
     /// Calls `f` after every add or remove; `f` returns false to be dropped (a closed PiKVMs window).
@@ -111,6 +109,27 @@ pub(crate) fn is_destroyed(window: &impl IsA<gtk::Window>) -> bool {
     let toplevels = gtk::Window::toplevels();
     let window = window.as_ref().upcast_ref::<glib::Object>();
     !(0..toplevels.n_items()).filter_map(|i| toplevels.item(i)).any(|w| w == *window)
+}
+
+/// Calls `f` once `window` is destroyed (closing a window destroys it), whoever still holds it. Holds only a weak
+/// reference to the window.
+pub(crate) fn on_destroyed(window: &impl IsA<gtk::Window>, f: impl FnOnce() + 'static) {
+    let target = window.as_ref().downgrade();
+    let f = RefCell::new(Some(f));
+    let handler: Rc<RefCell<Option<glib::SignalHandlerId>>> = Rc::default();
+    let slot = handler.clone();
+    let id = gtk::Window::toplevels().connect_items_changed(move |toplevels, _, removed, _| {
+        if removed == 0 || target.upgrade().is_some_and(|w| !is_destroyed(&w)) {
+            return;
+        }
+        if let Some(id) = slot.take() {
+            toplevels.disconnect(id);
+        }
+        if let Some(f) = f.take() {
+            f();
+        }
+    });
+    *handler.borrow_mut() = Some(id);
 }
 
 /// Checks run by `tests/gtk_widgets.rs` on the main thread.
@@ -144,7 +163,9 @@ pub mod widget_checks {
         assert!(!is_destroyed(&w));
         assert!(viewers.is_open("office-pikvm"));
         assert!(!viewers.is_open("lab-pikvm"));
-        assert!(viewers.present("office-pikvm"));
+        // `present` would show it; the lookup it uses is checked instead.
+        assert_eq!(viewers.window("office-pikvm"), Some(w.clone()));
+        assert_eq!(viewers.window("lab-pikvm"), None);
         assert!(!viewers.present("lab-pikvm"));
         assert_eq!(changes.get(), 1);
         assert_eq!(once.get(), 1);

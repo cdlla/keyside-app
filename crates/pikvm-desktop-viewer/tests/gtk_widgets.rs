@@ -16,6 +16,11 @@ const CHECKS: &[(&str, fn())] = &[
     ("pikvms_window_empty_state", chooser::pikvms_window_empty_state),
     ("pikvms_window_lists_profiles_and_opens_one", chooser::pikvms_window_lists_profiles_and_opens_one),
     ("pikvms_window_open_viewer_blocks_edit_and_remove", chooser::pikvms_window_open_viewer_blocks_edit_and_remove),
+    (
+        "pikvms_window_reused_while_a_dialog_holds_its_close",
+        chooser::pikvms_window_reused_while_a_dialog_holds_its_close,
+    ),
+    ("pikvms_window_uses_the_stored_profile", chooser::pikvms_window_uses_the_stored_profile),
     ("profile_dialog_add_validates_as_you_type", profile_dialog::profile_dialog_add_validates_as_you_type),
     (
         "profile_dialog_edit_prefills_and_shows_submit_error",

@@ -12,7 +12,7 @@ use crate::profile_edit::{add_profile, remove_profile, save_edit};
 use crate::profiles::{Profile, ProfileStore};
 use crate::secrets::SecretStore;
 use crate::ui::icons::{self, APP_ICON};
-use crate::ui::open_viewers::{OpenViewers, is_destroyed};
+use crate::ui::open_viewers::{OpenViewers, is_destroyed, on_destroyed};
 use crate::ui::profile_dialog::{DialogMode, ProfileDialog};
 
 pub const TITLE: &str = "PiKVMs";
@@ -48,24 +48,27 @@ impl ProfilesEnv {
 
 /// Presents the app's PiKVMs window (refreshed), creating it when none is open.
 pub fn present_profiles(app: &adw::Application, env: &Rc<ProfilesEnv>) {
+    shown_or_new(env, |w| w.window.set_application(Some(app))).window.present();
+}
+
+/// The app's PiKVMs window, refreshed, or a new one set up by `init` and kept in `env.shown` until it is destroyed.
+/// Not cleared on `close-request`: libadwaita may refuse a close to shut the window's open dialog instead.
+fn shown_or_new(env: &Rc<ProfilesEnv>, init: impl FnOnce(&ProfilesWindow)) -> Rc<ProfilesWindow> {
     let shown = env.shown.borrow().clone().filter(|w| !is_destroyed(&w.window));
     if let Some(w) = shown {
         w.refresh();
-        w.window.present();
-        return;
+        return w;
     }
     let w = ProfilesWindow::new(env.clone());
-    w.window.set_application(Some(app));
+    init(&w);
     *env.shown.borrow_mut() = Some(w.clone());
-    // GTK 4 emits `destroy` only after the last reference goes, and `shown` holds one; closing is what ends it.
     let weak = Rc::downgrade(env);
-    w.window.connect_close_request(move |_| {
+    on_destroyed(&w.window, move || {
         if let Some(env) = weak.upgrade() {
             drop(env.shown.take());
         }
-        glib::Propagation::Proceed
     });
-    w.window.present();
+    w
 }
 
 /// One profile's row and what it was built from.
@@ -281,17 +284,29 @@ impl ProfilesWindow {
         dialog
     }
 
-    /// The Edit PiKVM dialog for `profile`, not presented.
+    /// The Edit PiKVM dialog for `profile`, not presented. Saving applies the form to the profile as stored then, so
+    /// what a viewer wrote meanwhile (shortcuts, macros, the pin) is kept.
     pub(crate) fn edit_dialog(self: &Rc<Self>, profile: &Profile) -> Rc<ProfileDialog> {
         let env = self.env.clone();
         let weak = Rc::downgrade(self);
-        let old = profile.clone();
+        let name = profile.name.clone();
         let taken = self.names().into_iter().filter(|n| *n != profile.name).collect();
         ProfileDialog::new(DialogMode::Edit(profile.clone()), taken, move |form| {
-            if env.viewers.is_open(&old.name) {
+            if env.viewers.is_open(&name) {
                 return Err(CLOSE_FIRST.into());
             }
-            save_edit(&env.store(), &*env.secrets, &old, form).map_err(|e| format!("Couldn't save: {e:#}"))?;
+            let couldnt = |e: anyhow::Error| format!("Couldn't save: {e:#}");
+            let store = env.store();
+            match store.get(&name).map_err(couldnt)? {
+                Some(current) => {
+                    save_edit(&store, &*env.secrets, &current, form).map_err(couldnt)?;
+                }
+                None => {
+                    if let Some(w) = weak.upgrade() {
+                        w.toast(&format!("Couldn't save \"{name}\": it was removed"));
+                    }
+                }
+            }
             if let Some(w) = weak.upgrade() {
                 w.refresh();
             }
@@ -299,22 +314,36 @@ impl ProfilesWindow {
         })
     }
 
-    /// Removes `profile` after the user confirmed it; a failure shows as a toast.
+    /// Removes the stored profile named like `profile` after the user confirmed it, with the stored profile's
+    /// password. A failure shows as a toast.
     pub(crate) fn remove_confirmed(self: &Rc<Self>, profile: &Profile) {
+        let name = &profile.name;
         // The viewer saves its profile as it runs, which would bring a removed one back.
-        let result = if self.env.viewers.is_open(&profile.name) {
-            Err(anyhow::anyhow!(CLOSE_FIRST))
-        } else {
-            remove_profile(&self.env.store(), &*self.env.secrets, profile)
-        };
-        match result {
-            Ok(()) => self.refresh(),
+        if self.env.viewers.is_open(name) {
+            self.toast(&format!("Couldn't remove \"{name}\": {CLOSE_FIRST}"));
+            return;
+        }
+        let store = self.env.store();
+        let removed = store.get(name).and_then(|current| match current {
+            Some(current) => remove_profile(&store, &*self.env.secrets, &current).map(|()| true),
+            None => Ok(false),
+        });
+        match removed {
+            Ok(true) => {}
+            Ok(false) => self.toast(&format!("\"{name}\" was already removed")),
             Err(e) => {
-                let toast = adw::Toast::new(&format!("Couldn't remove \"{}\": {e:#}", profile.name));
-                toast.set_use_markup(false);
-                self.toasts.add_toast(toast);
+                self.toast(&format!("Couldn't remove \"{name}\": {e:#}"));
+                return;
             }
         }
+        self.refresh();
+    }
+
+    /// Shows `text` (not markup) as a toast.
+    fn toast(&self, text: &str) {
+        let toast = adw::Toast::new(text);
+        toast.set_use_markup(false);
+        self.toasts.add_toast(toast);
     }
 }
 
@@ -582,6 +611,78 @@ pub mod widget_checks {
         w.remove_confirmed(&office);
         assert!(env.store().list().expect("store").is_empty());
         assert_eq!(w.stack.visible_child_name().as_deref(), Some("empty"));
+        done(tag, &w);
+    }
+
+    /// Edit and Remove work from the profile as stored now, not the row's copy: a viewer may have written to it
+    /// while the dialog was up.
+    pub fn pikvms_window_uses_the_stored_profile() {
+        let tag = "stored";
+        let (env, _, secrets) = env(tag, &[profile(OFFICE), profile("lab-pikvm")]);
+        let w = window(&env);
+        let store = env.store();
+
+        // Edit: a shortcut and a pin saved after the dialog opened survive the save.
+        let d = w.edit_dialog(&profile(OFFICE));
+        d.present(&w.window);
+        let mut written = profile(OFFICE);
+        written.fingerprint = Some("ab".repeat(32));
+        written.shortcuts = vec![SavedShortcut { name: "Lock".into(), keys: vec!["MetaLeft".into(), "KeyL".into()] }];
+        store.upsert(&written).expect("scratch store");
+        d.swap.set_active(true);
+        d.submit();
+        let saved = store.get(OFFICE).expect("store").expect("the profile");
+        assert!(saved.swap_cmd_ctrl);
+        assert_eq!(saved.fingerprint, written.fingerprint);
+        assert_eq!(saved.shortcuts, written.shortcuts);
+
+        // Edit of a profile removed meanwhile: nothing is saved, the dialog closes, the rows follow the store.
+        let d = w.edit_dialog(&profile("lab-pikvm"));
+        d.present(&w.window);
+        let closed = Rc::new(Cell::new(false));
+        let flag = closed.clone();
+        d.dialog().connect_closed(move |_| flag.set(true));
+        store.remove("lab-pikvm").expect("scratch store");
+        d.swap.set_active(true);
+        d.submit();
+        assert!(closed.get());
+        assert_eq!(store.get("lab-pikvm").expect("store"), None);
+        assert_eq!(rows(&w).iter().map(|r| r.title().to_string()).collect::<Vec<_>>(), [OFFICE]);
+
+        // Remove: the stored profile's account loses its password, even though the row showed another host.
+        let mut moved = saved.clone();
+        moved.host = "pikvm-2.local".into();
+        store.upsert(&moved).expect("scratch store");
+        secrets.set("admin@pikvm-2.local:443", "pw").expect("memory store");
+        w.remove_confirmed(&profile(OFFICE));
+        assert!(store.list().expect("store").is_empty());
+        assert_eq!(secrets.get("admin@pikvm-2.local:443").expect("memory store"), None);
+        assert_eq!(w.stack.visible_child_name().as_deref(), Some("empty"));
+        // Removing it again only refreshes.
+        w.remove_confirmed(&profile(OFFICE));
+        assert!(store.list().expect("store").is_empty());
+        done(tag, &w);
+    }
+
+    /// libadwaita turns a window close into closing the window's open dialog. The PiKVMs window then stays the
+    /// app's one PiKVMs window until it is really gone.
+    pub fn pikvms_window_reused_while_a_dialog_holds_its_close() {
+        let tag = "reused";
+        let (env, _, _) = env(tag, &[profile(OFFICE)]);
+        let realize = |w: &ProfilesWindow| WidgetExt::realize(&w.window);
+        let w = shown_or_new(&env, realize);
+        w.add_dialog().present(&w.window);
+        w.window.close();
+        assert!(!is_destroyed(&w.window));
+        assert!(Rc::ptr_eq(&w, &shown_or_new(&env, realize)));
+
+        w.window.close();
+        assert!(is_destroyed(&w.window));
+        assert!(env.shown.borrow().is_none());
+        let next = shown_or_new(&env, realize);
+        assert!(!Rc::ptr_eq(&w, &next));
+        next.window.destroy();
+        assert!(env.shown.borrow().is_none());
         done(tag, &w);
     }
 
