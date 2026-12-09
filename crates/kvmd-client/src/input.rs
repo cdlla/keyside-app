@@ -1,5 +1,7 @@
 //! Input and state session over `/api/ws`.
 
+use std::time::Duration;
+
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -13,7 +15,7 @@ use crate::hid::event::{InputEvent, PING, encode};
 use crate::proto::kvmd::{KvmdEvent, parse_kvmd_binary, parse_kvmd_text};
 use crate::timing::Timing;
 use crate::tls::{Endpoint, Fingerprint};
-use crate::ws::connect_ws;
+use crate::ws::{WsStream, connect_ws};
 
 /// What the input channel carries.
 pub enum InputMsg {
@@ -29,6 +31,17 @@ pub enum InputEnd {
     Closed,
     /// A `Drain` marker was reached; everything queued before it was sent.
     Drained,
+}
+
+/// How long [`close`] waits for the server to end the connection.
+const CLOSE_WAIT: Duration = Duration::from_secs(1);
+
+/// Closes after input was sent: sends a close frame, then reads (and drops) what the server still sends until it
+/// ends the connection, for at most [`CLOSE_WAIT`]. Dropping the socket with server messages still unread makes
+/// Linux reset the connection instead of closing it, and the reset can discard input the server hasn't read yet.
+async fn close(ws: &mut WsStream) {
+    let _ = ws.send(Message::Close(None)).await;
+    let _ = tokio::time::timeout(CLOSE_WAIT, async { while let Some(Ok(_)) = ws.next().await {} }).await;
 }
 
 fn lost<E: std::fmt::Display>(e: E) -> Error {
@@ -87,14 +100,14 @@ pub async fn run_input(
                     if let Some(ev) = coalescer.flush() {
                         ws.send(Message::Binary(encode(&ev).into())).await.map_err(lost)?;
                     }
-                    let _ = ws.send(Message::Close(None)).await;
+                    close(&mut ws).await;
                     return Ok(InputEnd::Drained);
                 }
                 None => {
                     if let Some(ev) = coalescer.flush() {
                         let _ = ws.send(Message::Binary(encode(&ev).into())).await;
                     }
-                    let _ = ws.send(Message::Close(None)).await;
+                    close(&mut ws).await;
                     return Ok(InputEnd::Closed);
                 }
             },
