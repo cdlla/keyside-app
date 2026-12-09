@@ -89,7 +89,7 @@ fn legs(rec: &Recorder, kind: StreamKind) -> Vec<LegId> {
     let seen = rec.0.lock().unwrap();
     seen.iter()
         .filter_map(|e| match e {
-            SessionEvent::StreamStarting { kind: k, leg } if *k == kind => Some(*leg),
+            SessionEvent::StreamStarting { kind: k, leg, .. } if *k == kind => Some(*leg),
             _ => None,
         })
         .collect()
@@ -1209,4 +1209,126 @@ async fn streamer_reset_while_disconnected_errors() {
     rec.wait_for(|e| matches!(e, SessionEvent::Status(SessionStatus::Reconnecting { .. })), secs(3)).await;
     let r = tokio::time::timeout(secs(1), reset_streamer(&h)).await.unwrap().unwrap();
     assert!(matches!(r, Err(kvmd_client::Error::Unreachable(_))), "{r:?}");
+}
+
+/// The `mic` of leg `leg`'s `StreamStarting`.
+fn mic_of(rec: &Recorder, leg: LegId) -> bool {
+    rec.0
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|e| match e {
+            SessionEvent::StreamStarting { leg: l, mic, .. } if *l == leg => Some(*mic),
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// Number of `StreamFailed` events recorded after the `n`th `StreamStarting`.
+fn failures_after_start(rec: &Recorder, n: usize) -> usize {
+    let seen = rec.0.lock().unwrap();
+    let starts = seen.iter().enumerate().filter(|(_, e)| matches!(e, SessionEvent::StreamStarting { .. }));
+    let Some((at, _)) = starts.clone().nth(n - 1) else { panic!("no StreamStarting #{n}: {seen:#?}") };
+    seen[at..].iter().filter(|e| failed(e)).count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stream_starting_says_whether_the_leg_asks_for_the_mic() {
+    let (f, ep, pin) = common::start(av_fake(Default::default())).await;
+    let (h, rec, _sink) = spawn(unanswered(with_mode(&ep, &pin, StreamMode::WebRtc)));
+    let first = webrtc_leg(&rec, 1).await;
+    assert!(!mic_of(&rec, first));
+    sent_of(&rec, first).await;
+    h.set_mic(true);
+    let second = webrtc_leg(&rec, 2).await;
+    assert!(mic_of(&rec, second), "the set_mic(true) restart asks for the mic");
+    assert_eq!(sent_of(&rec, second).await, AvRequest { audio: false, mic: true });
+    let r = tokio::time::timeout(secs(5), reset_streamer(&h)).await.unwrap().unwrap();
+    assert!(r.is_ok(), "{r:?}");
+    let third = webrtc_leg(&rec, 3).await;
+    assert!(!mic_of(&rec, third), "a streamer reset starts the leg with the mic off");
+    assert_eq!(sent_of(&rec, third).await, AvRequest { audio: false, mic: false });
+    assert_eq!(wait_watches(&f, 3).await[2], (false, false));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streamer_reset_with_a_retry_pending_restarts_that_kind_after_the_settle() {
+    // A long back-off keeps the failure retry from firing within the test's 5 s waits: a new leg can only come
+    // from the reset re-arming the retry with the settle time.
+    let (_f, ep, pin) = common::start(av_fake(Default::default())).await;
+    let config = SessionConfig {
+        timing: Timing { backoff_unit: secs(30), webrtc_first_frame_timeout: secs(30), ..common::fast() },
+        ..with_mode(&ep, &pin, StreamMode::WebRtc)
+    };
+    let settle = config.timing.streamer_reset_settle;
+    let (h, rec, _sink) = spawn(config);
+    let first = webrtc_leg(&rec, 1).await;
+    rec.wait_for(offer_for(first), secs(5)).await;
+    h.webrtc_failed(first, "ICE failed".into());
+    rec.wait_for(failed, secs(5)).await;
+    let called = std::time::Instant::now();
+    let r = tokio::time::timeout(secs(5), reset_streamer(&h)).await.unwrap().unwrap();
+    assert!(r.is_ok(), "{r:?}");
+    webrtc_leg(&rec, 2).await;
+    assert!(called.elapsed() >= settle, "restarted too early: {:?}", called.elapsed());
+    assert_eq!(rec.count(starting(StreamKind::WebRtc)), 2);
+    assert_eq!(failures_after_start(&rec, 2), 0, "{:#?}", rec.0.lock().unwrap());
+    assert_eq!(rec.count(failed), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_stream_during_the_settle_cancels_the_restart() {
+    let (_f, ep, pin) = common::start(Default::default()).await;
+    let config = SessionConfig {
+        timing: Timing { streamer_reset_settle: ms(1500), ..common::fast() },
+        ..with_mode(&ep, &pin, StreamMode::Direct)
+    };
+    let settle = config.timing.streamer_reset_settle;
+    let (h, rec, _sink) = spawn(config);
+    rec.wait_for(active(StreamKind::Direct), secs(5)).await;
+    let rx = reset_streamer(&h);
+    // Commands run in order: the switch lands during the settle.
+    h.set_stream(StreamMode::Mjpeg);
+    let called = std::time::Instant::now();
+    rec.wait_for(active(StreamKind::Mjpeg), secs(5)).await;
+    let r = tokio::time::timeout(secs(5), rx).await.unwrap().unwrap();
+    assert!(r.is_ok(), "{r:?}");
+    // Past the settle (lower bound), no late Direct leg started.
+    while called.elapsed() < settle + ms(500) {
+        tokio::time::sleep(ms(50)).await;
+    }
+    assert_eq!(rec.count(starting(StreamKind::Direct)), 1, "{:#?}", rec.0.lock().unwrap());
+    assert_eq!(rec.count(starting(StreamKind::Mjpeg)), 1);
+    assert_eq!(rec.count(failed), 0, "{:#?}", rec.0.lock().unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_double_reset_restarts_once() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let config = SessionConfig {
+        timing: Timing { streamer_reset_settle: ms(500), ..common::fast() },
+        ..with_mode(&ep, &pin, StreamMode::Direct)
+    };
+    let settle = config.timing.streamer_reset_settle;
+    let (h, rec, _sink) = spawn(config);
+    rec.wait_for(active(StreamKind::Direct), secs(5)).await;
+    let first = reset_streamer(&h);
+    // Taken before the second reset, so the settle that counts runs from after it.
+    let called = std::time::Instant::now();
+    let second = reset_streamer(&h);
+    for rx in [first, second] {
+        let r = tokio::time::timeout(secs(5), rx).await.unwrap().unwrap();
+        assert!(r.is_ok(), "{r:?}");
+    }
+    rec.wait_for_count(active(StreamKind::Direct), 2, secs(5)).await;
+    assert!(called.elapsed() >= settle, "restarted too early: {:?}", called.elapsed());
+    // Past another settle, still only one new leg.
+    let seen = std::time::Instant::now();
+    while seen.elapsed() < settle + ms(500) {
+        tokio::time::sleep(ms(50)).await;
+    }
+    assert_eq!(rec.count(starting(StreamKind::Direct)), 2, "{:#?}", rec.0.lock().unwrap());
+    assert_eq!(rec.count(failed), 0, "{:#?}", rec.0.lock().unwrap());
+    let posts = f.device_requests().iter().filter(|r| r.1 == "/api/streamer/reset").count();
+    assert_eq!(posts, 2);
 }

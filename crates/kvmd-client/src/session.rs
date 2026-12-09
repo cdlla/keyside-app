@@ -89,9 +89,12 @@ pub enum SessionEvent {
     Hid(HidState),
     LoginSucceeded,
     /// A leg of this kind is about to start; build its video branch now and tag its frame reports with `leg`.
+    /// `mic` is whether this leg asks the device for the microphone (the session's mic flag it starts with; a
+    /// leg started afresh, after a failure, a reconnect, a stream switch or a streamer reset, starts with it off).
     StreamStarting {
         kind: StreamKind,
         leg: LegId,
+        mic: bool,
     },
     /// The leg delivered its first frame.
     StreamActive(StreamKind),

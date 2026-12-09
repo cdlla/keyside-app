@@ -122,11 +122,11 @@ The Power, Drive and GPIO menus come after Text on the bar, in the PiKVM web UI'
   - see the images on the PiKVM and remove one (asked first);
   - upload an image with Upload image….
 
-  Then **Reset drive…** ejects the image and disconnects the drive; it asks first. It is greyed out while the drive is busy or an upload is running.
+  Then **Reset drive…** disconnects the drive from the remote machine and resets the PiKVM's mass storage; it asks first. It is greyed out while the drive is busy or an upload is running.
 
   Drive is greyed out with "Storage not found" when the PiKVM's mass storage has no storage.
 - **GPIO:** the PiKVM's own GPIO view: the labels, LEDs, switches and buttons it lists, in its table layout. A switch shows the state the PiKVM reports, not your click: it changes once the PiKVM says it has. Items the PiKVM marks for confirmation ask "Are you sure you want to perform this action?" first, and items it marks to hide close the menu after the click. A control is greyed out while its channel is busy or offline.
-- **System → Reset video stream:** restarts the PiKVM's video streamer, for a black or frozen picture; video drops for a few seconds for every client. The viewer restarts its own stream in the same mode after 3 seconds. A failure shows in the bar for 5 seconds.
+- **System → Reset video stream:** restarts the PiKVM's video streamer, for a black or frozen picture; video drops for a few seconds for every client. The viewer restarts its own stream in the same mode after 3 seconds, if it was showing one. A failure shows in the bar for 5 seconds.
 - **System → Device settings…:** the PiKVM's video stream (JPEG quality, frame rate limit, resolution, H.264 bitrate and keyframe interval; changing these restarts the stream) and its keyboard and mouse (mouse mode, mouse jiggler, keyboard output, whether they are connected to the remote machine, and a reset). Only the settings the PiKVM supports are shown. These settings live on the PiKVM, not in the viewer's profile: they apply to every client, including the web UI. When the PiKVM mouse is in relative mode, a banner says so and, where the PiKVM can switch, offers "Use absolute".
 - **System → Save screenshot…:** saves the PiKVM's current frame as a JPEG. The file dialog opens in your Pictures folder (`~/Pictures` on macOS; the XDG Pictures folder, or your home folder without one, elsewhere) with a name like `<profile>-2026-12-09-140322.jpg`.
 

@@ -134,20 +134,21 @@ impl AudioState {
     pub fn on_event(&mut self, ev: &SessionEvent) -> bool {
         let ui = &mut self.ui;
         match ev {
-            SessionEvent::StreamStarting { kind, leg } => {
+            SessionEvent::StreamStarting { kind, leg, mic } => {
                 ui.webrtc_live = false;
                 ui.sent = AvRequest::default();
                 self.leg = Some(*leg);
                 self.mic_unusable = false;
+                // The session says whether this leg asks for the microphone: every restart path (a reset, a
+                // retry, a reconnect, a stream switch, a `set_audio` or `set_mic` restart) follows it, so a leg
+                // that starts with the mic off never looks like one that can't carry it.
+                self.mic_on = *mic && *kind == StreamKind::WebRtc;
                 if self.mic_restart && *kind == StreamKind::WebRtc {
                     // The restart our `set_mic` asked for: still busy until its offer.
                     self.mic_restart = false;
                 } else {
                     self.mic_restart = false;
                     ui.mic_busy = false;
-                    if *kind != StreamKind::WebRtc {
-                        self.mic_on = false;
-                    }
                 }
             }
             SessionEvent::StreamActive(StreamKind::WebRtc) => ui.webrtc_live = true,
@@ -334,8 +335,9 @@ mod tests {
         assert_eq!(off.mic, toggle(false, icons::MIC, "Send the microphone to the PiKVM"));
     }
 
-    fn starting(kind: StreamKind, n: u64) -> SessionEvent {
-        SessionEvent::StreamStarting { kind, leg: LegId::for_test(n) }
+    /// Leg `n` of `kind` starts, asking for the microphone when `mic` is set.
+    fn starting(kind: StreamKind, n: u64, mic: bool) -> SessionEvent {
+        SessionEvent::StreamStarting { kind, leg: LegId::for_test(n), mic }
     }
 
     fn offer(n: u64, mic: bool) -> SessionEvent {
@@ -351,7 +353,7 @@ mod tests {
     /// A state with WebRTC leg `n` live, sound on, the microphone `mic`.
     fn live_state(n: u64, mic: bool) -> AudioState {
         let mut s = AudioState::new(true, false);
-        s.on_event(&starting(StreamKind::WebRtc, n));
+        s.on_event(&starting(StreamKind::WebRtc, n, mic));
         s.on_event(&offer(n, mic));
         s.on_event(&SessionEvent::StreamActive(StreamKind::WebRtc));
         s
@@ -363,7 +365,7 @@ mod tests {
         assert!(s.ui.webrtc_live);
         assert_eq!(s.buttons().speaker, toggle(false, icons::SPEAKER, MUTE));
         // An offer for an old leg changes nothing.
-        s.on_event(&starting(StreamKind::WebRtc, 2));
+        s.on_event(&starting(StreamKind::WebRtc, 2, false));
         assert!(!s.ui.webrtc_live);
         s.on_event(&offer(1, true));
         assert!(!s.ui.sent.mic);
@@ -391,7 +393,7 @@ mod tests {
         let mut s = live_state(1, false);
         s.mic_sent(true);
         assert_eq!(s.buttons().mic, ButtonLook::Disabled { tooltip: MIC_STARTING });
-        s.on_event(&starting(StreamKind::WebRtc, 2));
+        s.on_event(&starting(StreamKind::WebRtc, 2, true));
         assert!(s.ui.mic_busy, "the restart we asked for keeps it busy");
         assert_eq!(s.buttons().mic, ButtonLook::Hidden, "hidden while the leg restarts (A17)");
         s.on_event(&offer(2, true));
@@ -404,7 +406,7 @@ mod tests {
     fn mic_busy_clears_on_other_leg_starts_and_failures() {
         let mut s = live_state(1, false);
         s.mic_asking();
-        s.on_event(&starting(StreamKind::WebRtc, 2));
+        s.on_event(&starting(StreamKind::WebRtc, 2, false));
         assert!(!s.ui.mic_busy, "a leg start we didn't ask for");
 
         let mut s = live_state(1, false);
@@ -415,7 +417,7 @@ mod tests {
         // A `set_mic` the session dropped (not WebRTC any more) doesn't keep it busy past the next start.
         let mut s = live_state(1, false);
         s.mic_sent(true);
-        s.on_event(&starting(StreamKind::Mjpeg, 2));
+        s.on_event(&starting(StreamKind::Mjpeg, 2, false));
         assert!(!s.ui.mic_busy);
         s.on_event(&SessionEvent::StreamActive(StreamKind::Mjpeg));
         assert!(!s.ui.mic_busy);
@@ -436,7 +438,7 @@ mod tests {
 
         let mut s = live_state(1, false);
         s.mic_asking();
-        s.on_event(&starting(StreamKind::WebRtc, 2));
+        s.on_event(&starting(StreamKind::WebRtc, 2, false));
         s.on_event(&offer(2, false));
         s.on_event(&SessionEvent::StreamActive(StreamKind::WebRtc));
         assert!(!s.mic_answer(true), "the leg it was asked on is gone");
@@ -496,30 +498,49 @@ mod tests {
     fn mic_hidden_when_the_offer_cant_carry_it() {
         let mut s = live_state(1, false);
         s.mic_sent(true);
-        s.on_event(&starting(StreamKind::WebRtc, 2));
+        s.on_event(&starting(StreamKind::WebRtc, 2, true));
         // The device has a mic, but this leg's offer came without an audio section, so `sent.mic` is false.
         s.on_event(&offer(2, false));
         s.on_event(&SessionEvent::StreamActive(StreamKind::WebRtc));
         assert!(!s.ui.mic_busy);
         assert_eq!(s.buttons().mic, ButtonLook::Hidden, "no click that the session would drop");
         // A leg started afresh offers it again.
-        s.on_event(&starting(StreamKind::WebRtc, 3));
+        s.on_event(&starting(StreamKind::WebRtc, 3, false));
         s.on_event(&offer(3, false));
         s.on_event(&SessionEvent::StreamActive(StreamKind::WebRtc));
         assert_eq!(s.buttons().mic, toggle(false, icons::MIC, MIC_SEND));
     }
 
     #[test]
+    fn mic_stays_usable_after_a_streamer_reset() {
+        // Mic on in WebRTC, then System -> Reset video stream: the session starts the new leg with the mic off.
+        let mut s = live_state(1, true);
+        assert_eq!(s.buttons().mic, toggle(true, icons::MIC, MIC_STOP));
+        assert!(!s.on_event(&starting(StreamKind::WebRtc, 2, false)));
+        assert!(!s.on_event(&offer(2, false)), "nothing to turn off: the leg didn't ask for the mic");
+        s.on_event(&SessionEvent::StreamActive(StreamKind::WebRtc));
+        assert_eq!(s.buttons().mic, toggle(false, icons::MIC, MIC_SEND), "visible and off, not hidden");
+        // A mic fault from the old leg is not this leg's.
+        assert_eq!(s.fault(&PipelineFault::Mic("late".into())), FaultAction::Ignore);
+        // The same for an audio-change restart that keeps the mic: it says so, and the mic stays on.
+        let mut s = live_state(1, true);
+        s.on_event(&starting(StreamKind::WebRtc, 2, true));
+        s.on_event(&offer(2, true));
+        s.on_event(&SessionEvent::StreamActive(StreamKind::WebRtc));
+        assert_eq!(s.buttons().mic, toggle(true, icons::MIC, MIC_STOP));
+    }
+
+    #[test]
     fn mic_flag_is_released_when_the_offer_cant_carry_it() {
         let mut s = live_state(1, false);
         s.mic_sent(true);
-        assert!(!s.on_event(&starting(StreamKind::WebRtc, 2)));
+        assert!(!s.on_event(&starting(StreamKind::WebRtc, 2, true)));
         assert!(s.on_event(&offer(2, false)), "the session must turn its mic flag off");
         s.mic_sent(false);
         s.on_event(&SessionEvent::StreamActive(StreamKind::WebRtc));
         assert_eq!(s.buttons().mic, ButtonLook::Hidden);
         // The restart that `set_mic(false)` causes: busy until its offer, which asks for nothing.
-        s.on_event(&starting(StreamKind::WebRtc, 3));
+        s.on_event(&starting(StreamKind::WebRtc, 3, false));
         assert!(s.ui.mic_busy);
         assert!(!s.on_event(&offer(3, false)));
         s.on_event(&SessionEvent::StreamActive(StreamKind::WebRtc));
@@ -527,7 +548,7 @@ mod tests {
         // Offers that carry the mic, or that weren't asked for it, need nothing.
         let mut s = live_state(1, false);
         s.mic_sent(true);
-        s.on_event(&starting(StreamKind::WebRtc, 2));
+        s.on_event(&starting(StreamKind::WebRtc, 2, true));
         assert!(!s.on_event(&offer(2, true)));
         let mut s = live_state(1, false);
         assert!(!s.on_event(&offer(1, false)));

@@ -406,7 +406,7 @@ impl Video {
     fn start_with_mic(&mut self, kind: StreamKind, env: &LegEnv) {
         let id = LegId::next();
         self.sink.begin_leg(kind, id);
-        (self.emit)(SessionEvent::StreamStarting { kind, leg: id });
+        (self.emit)(SessionEvent::StreamStarting { kind, leg: id, mic: self.mic });
         self.leg = Some(Leg::spawn(id, kind, env, self.mic, &self.sink, &self.emit, &self.offer_wake));
     }
 

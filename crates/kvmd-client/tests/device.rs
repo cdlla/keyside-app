@@ -219,7 +219,7 @@ async fn device_call_errors_map() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn msd_reset_ejects_and_maps_errors() {
+async fn msd_reset_disconnects_and_maps_errors() {
     let (fake, h, rec) = start(Default::default()).await;
     for c in [
         DeviceCall::MsdSetParams(MsdParams { image: Some("static.img".into()), ..Default::default() }),
@@ -235,8 +235,9 @@ async fn msd_reset_ejects_and_maps_errors() {
     assert_eq!(fake.device_requests().last().cloned(), Some(("POST".to_string(), "/api/msd/reset".to_string())));
     rec.wait_from(
         mark,
-        |e| matches!(e, SessionEvent::Msd(m) if m.drive.as_ref().is_some_and(|d| d.image.is_none() && !d.connected)),
-        secs(2),
+        // Like kvmd, the selected image stays; only the connection goes.
+        |e| matches!(e, SessionEvent::Msd(m) if m.drive.as_ref().is_some_and(|d| d.image.is_some() && !d.connected)),
+        secs(5),
     )
     .await;
     // "Reset during an upload gives Busy" is covered deterministically by the fake's `msd_reset` unit test.

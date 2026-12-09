@@ -398,12 +398,12 @@ impl Viewer {
                 self.refresh_device();
             }
             UiMsg::Session(_, SessionEvent::LoginSucceeded) => self.login_succeeded(),
-            UiMsg::Session(_, SessionEvent::StreamStarting { kind, leg }) => {
+            UiMsg::Session(_, SessionEvent::StreamStarting { kind, leg, mic }) => {
                 // The pipeline already switched its branch, on the session's thread, before this event.
                 info!("starting {} ({leg:?})", kind.label());
                 self.stream.borrow_mut().on_starting(kind);
                 self.refresh_stream_ui();
-                self.on_audio_event(&SessionEvent::StreamStarting { kind, leg });
+                self.on_audio_event(&SessionEvent::StreamStarting { kind, leg, mic });
             }
             UiMsg::Session(_, SessionEvent::StreamActive(kind)) => {
                 self.stream.borrow_mut().on_active(kind);

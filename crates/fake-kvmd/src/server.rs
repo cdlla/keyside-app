@@ -231,7 +231,7 @@ async fn hid_print(
     RawQuery(query): RawQuery,
     body: Bytes,
 ) -> Response {
-    if sh.auth.is_some() && !sh.cookie_valid(&headers) {
+    if !sh.authorized(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let text = String::from_utf8_lossy(&body).into_owned();

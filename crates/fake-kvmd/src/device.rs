@@ -423,14 +423,12 @@ impl DeviceModel {
         Ok(())
     }
 
-    /// kvmd's `/api/msd/reset`: refused during an upload, else the drive is disconnected and emptied.
+    /// kvmd's `/api/msd/reset`: refused during an upload, else the drive is disconnected. Like kvmd's reported
+    /// state, the selected image and the CD-ROM and read-write flags are kept (kvmd clears only the gadget's).
     fn msd_reset(&mut self) -> Res {
         let msd = self.msd_mut()?;
         msd.check_idle()?;
-        msd.image = None;
         msd.connected = false;
-        msd.cdrom = false;
-        msd.rw = false;
         Ok(())
     }
 
@@ -992,15 +990,19 @@ mod tests {
     }
 
     #[test]
-    fn msd_reset_clears_the_drive_and_is_busy_during_an_upload() {
+    fn msd_reset_disconnects_the_drive_and_is_busy_during_an_upload() {
         let mut m = model();
         assert_eq!(m.handle("/api/msd/set_params", "image=static.img&cdrom=0&rw=1").0, 200);
         assert_eq!(m.handle("/api/msd/set_connected", "connected=1").0, 200);
+        let image = m.msd_drive()["image"].clone();
+        assert_ne!(image, Value::Null);
         assert_eq!(m.handle("/api/msd/reset", "").0, 200);
         let drive = m.msd_drive();
-        assert_eq!(drive["image"], Value::Null);
         assert_eq!(drive["connected"], false);
-        assert_eq!((drive["cdrom"].clone(), drive["rw"].clone()), (json!(false), json!(false)));
+        assert_eq!(drive["image"], image, "the selected image stays, as kvmd reports it");
+        assert_eq!((drive["cdrom"].clone(), drive["rw"].clone()), (json!(false), json!(true)));
+        assert_eq!(m.handle("/api/msd/set_connected", "connected=1").0, 200, "Connect works again");
+        assert_eq!(m.handle("/api/msd/set_connected", "connected=0").0, 200);
         assert_eq!(m.handle("/api/streamer/reset", "").0, 200);
 
         let t = m.write_begin("image=new.img", Some("10")).ok().unwrap();

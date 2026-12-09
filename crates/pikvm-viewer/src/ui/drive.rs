@@ -77,7 +77,7 @@ const DISCONNECT_COPY: (&str, &str, &str) =
 /// The reset question: heading, body and the accept button.
 const RESET_COPY: (&str, &str, &str) = (
     "Reset the drive?",
-    "The image is ejected and the drive is disconnected from the remote machine, which may lose data it hasn't written yet.",
+    "The drive is disconnected from the remote machine, which may lose data it hasn't written yet.",
     "Reset",
 );
 
@@ -626,7 +626,7 @@ mod tests {
             RESET_COPY,
             (
                 "Reset the drive?",
-                "The image is ejected and the drive is disconnected from the remote machine, which may lose data it hasn't written yet.",
+                "The drive is disconnected from the remote machine, which may lose data it hasn't written yet.",
                 "Reset"
             )
         );
