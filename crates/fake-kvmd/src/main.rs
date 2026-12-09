@@ -27,6 +27,18 @@ struct Args {
     /// Report the mouse as relative instead of absolute.
     #[arg(long)]
     relative_mouse: bool,
+    /// No ATX board (kvmd's `disabled` ATX plugin).
+    #[arg(long)]
+    no_atx: bool,
+    /// No mass storage drive (kvmd's `disabled` MSD plugin).
+    #[arg(long)]
+    no_msd: bool,
+    /// No user GPIO configured.
+    #[arg(long)]
+    no_gpio: bool,
+    /// A minimal kvmd-compatible device: no ATX, MSD or GPIO events, and 404 on their routes.
+    #[arg(long)]
+    minimal: bool,
     /// Serve real WebRTC media on `/janus/ws` (GStreamer `webrtcbin`).
     #[cfg(feature = "webrtc")]
     #[arg(long)]
@@ -42,13 +54,17 @@ async fn main() -> anyhow::Result<()> {
         auth: Some(FakeAuth { user: args.user, password: args.password, totp: args.totp }),
         clip: args.clip.unwrap_or_else(|| testdata("clip-240p.h264")),
         mouse_absolute: !args.relative_mouse,
+        atx: !args.no_atx,
+        msd: !args.no_msd,
+        gpio: !args.no_gpio,
+        device_events: !args.minimal,
         #[cfg(feature = "webrtc")]
         webrtc_media: args.webrtc,
         ..Default::default()
     };
     let fake = FakeKvmd::start(opts).await?;
     println!("listening=https://{} fingerprint={}", fake.addr(), fake.fingerprint_colon_hex());
-    let (mut printed, mut prints_seen) = (0, 0);
+    let (mut printed, mut prints_seen, mut devices_seen) = (0, 0, 0);
     loop {
         let msgs = fake.input_messages();
         for m in &msgs[printed..] {
@@ -61,6 +77,12 @@ async fn main() -> anyhow::Result<()> {
             println!("print {} chars", text.chars().count());
         }
         prints_seen = prints.len();
+        // Paths and queries only (image names may show); never request bodies.
+        let devices = fake.device_requests();
+        for (method, path) in &devices[devices_seen..] {
+            println!("device {method} {path}");
+        }
+        devices_seen = devices.len();
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }

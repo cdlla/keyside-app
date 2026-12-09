@@ -13,7 +13,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{RawQuery, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum_server::Handle;
@@ -22,6 +22,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use sha2::{Digest, Sha256};
 
 use crate::annexb::{AccessUnit, split_access_units};
+use crate::device::DeviceModel;
 use crate::janus::{self, JanusOptions, JanusState};
 
 /// Credentials the fake accepts. The login password is `password` followed by `totp` (if any).
@@ -53,7 +54,7 @@ pub struct FakeOptions {
     /// Whether the video source is online. Default true.
     pub source_online: bool,
     /// Delay before the `/api/ws` upgrade is answered (a slow handshake). Default zero.
-    pub ws_delay: std::time::Duration,
+    pub ws_delay: Duration,
     /// Whether `/streamer/stream` parts carry `Content-Length`. Default true.
     pub mjpeg_content_length: bool,
     /// Whether `/api/ws` `streamer` events report `features.h264`. Default true.
@@ -65,6 +66,20 @@ pub struct FakeOptions {
     /// Serve real WebRTC media (the clip, through GStreamer `webrtcbin`) instead of the canned offer. Needs the
     /// `webrtc` cargo feature and is ignored without it. Default false.
     pub webrtc_media: bool,
+    /// Whether ATX is present; false is kvmd's `disabled` ATX plugin. Default true.
+    pub atx: bool,
+    /// Whether MSD is present; false is kvmd's `disabled` MSD plugin. Default true.
+    pub msd: bool,
+    /// Whether user GPIO is configured; false gives an empty scheme and view. Default true.
+    pub gpio: bool,
+    /// False: a minimal kvmd-compatible device that sends no `atx`/`msd`/`gpio` events and answers 404 on their
+    /// routes. Default true.
+    pub device_events: bool,
+    /// HID `connected`: `None` (JSON null) is an HID that can't be connected or disconnected, like OTG. Default
+    /// `None`.
+    pub hid_connected: Option<bool>,
+    /// Sleep after each received `/api/msd/write` body chunk. Default zero.
+    pub msd_write_delay: Duration,
 }
 
 impl Default for FakeOptions {
@@ -85,6 +100,12 @@ impl Default for FakeOptions {
             janus: JanusOptions::default(),
             offer_sdp: None,
             webrtc_media: false,
+            atx: true,
+            msd: true,
+            gpio: true,
+            device_events: true,
+            hid_connected: None,
+            msd_write_delay: Duration::ZERO,
         }
     }
 }
@@ -105,33 +126,35 @@ struct Shared {
     drop_tx: tokio::sync::broadcast::Sender<()>,
     input_msgs: Mutex<Vec<Vec<u8>>>,
     print_requests: Mutex<Vec<(String, String)>>,
-    mouse_absolute: AtomicBool,
-    source_online: AtomicBool,
+    /// ATX, MSD, GPIO, HID and streamer state, including the mouse mode and source state.
+    device: Mutex<DeviceModel>,
+    device_requests: Mutex<Vec<(String, String)>>,
     ws_delay: std::time::Duration,
     jpegs: Vec<Vec<u8>>,
     mjpeg_content_length: bool,
     mjpeg_clients: AtomicUsize,
     state_tx: tokio::sync::broadcast::Sender<String>,
-    features_h264: bool,
     janus: JanusState,
     /// When set, no video frames are sent on any stream.
     video_paused: Arc<AtomicBool>,
 }
 
 impl Shared {
-    fn hid_event(&self) -> String {
-        format!(
-            r#"{{"event_type":"hid","event":{{"online":true,"busy":false,"keyboard":{{"online":true,"leds":{{"caps":false,"scroll":false,"num":false}}}},"mouse":{{"online":true,"absolute":{}}}}}}}"#,
-            self.mouse_absolute.load(Ordering::SeqCst)
-        )
+    /// Runs `f` on the device model, then broadcasts the full event of every subsystem whose state changed.
+    fn with_device<R>(&self, f: impl FnOnce(&mut DeviceModel) -> R) -> R {
+        let mut m = self.device.lock().unwrap();
+        let before = m.events();
+        let r = f(&mut m);
+        for (old, new) in before.iter().zip(m.events()) {
+            if *old != new {
+                let _ = self.state_tx.send(new);
+            }
+        }
+        r
     }
 
-    fn streamer_event(&self) -> String {
-        format!(
-            r#"{{"event_type":"streamer","event":{{"streamer":{{"source":{{"online":{}}}}},"features":{{"h264":{}}}}}}}"#,
-            self.source_online.load(Ordering::SeqCst),
-            self.features_h264
-        )
+    fn authorized(&self, headers: &HeaderMap) -> bool {
+        self.auth.is_none() || self.cookie_valid(headers)
     }
 
     fn new_token(&self) -> String {
@@ -201,6 +224,42 @@ async fn hid_print(
     (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], r#"{"ok":true,"result":{}}"#).into_response()
 }
 
+fn json_reply(status: u16, body: &serde_json::Value) -> Response {
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, [(header::CONTENT_TYPE, "application/json")], body.to_string()).into_response()
+}
+
+fn record_device_request(sh: &Shared, method: &Method, uri: &Uri) {
+    let pq = uri.path_and_query().map_or_else(|| uri.path().to_string(), |p| p.as_str().to_string());
+    sh.device_requests.lock().unwrap().push((method.to_string(), pq));
+}
+
+/// Every ATX, MSD, GPIO, HID-settings and streamer-settings action. Each takes only query parameters.
+async fn device_route(State(sh): State<Arc<Shared>>, method: Method, uri: Uri, headers: HeaderMap) -> Response {
+    record_device_request(&sh, &method, &uri);
+    if !sh.device.lock().unwrap().has_route(uri.path()) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if !sh.authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let (status, body) = sh.with_device(|m| m.handle(uri.path(), uri.query().unwrap_or("")));
+    json_reply(status, &body)
+}
+
+/// The current frame (the first test JPEG), or 503 while the source is offline.
+async fn snapshot(State(sh): State<Arc<Shared>>, method: Method, uri: Uri, headers: HeaderMap) -> Response {
+    record_device_request(&sh, &method, &uri);
+    if !sh.authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if !sh.device.lock().unwrap().source_online {
+        let body = serde_json::json!({"ok": false, "result": {"error": "UnavailableError", "error_msg": "Service Unavailable"}});
+        return json_reply(503, &body);
+    }
+    ([(header::CONTENT_TYPE, "image/jpeg")], sh.jpegs[0].clone()).into_response()
+}
+
 struct StreamGuard(Option<Arc<Shared>>);
 
 impl Drop for StreamGuard {
@@ -238,7 +297,8 @@ async fn ws_events(
     ws.on_upgrade(move |mut socket: WebSocket| async move {
         let _guard = guard;
         let hello = r#"{"event_type":"loop","event":{"version":{"major":4,"minor":242}}}"#;
-        for text in [hello.to_string(), sh.hid_event(), sh.streamer_event()] {
+        let state = sh.device.lock().unwrap().events();
+        for text in std::iter::once(hello.to_string()).chain(state) {
             if socket.send(Message::text(text)).await.is_err() {
                 return;
             }
@@ -487,14 +547,13 @@ impl FakeKvmd {
             drop_tx: tokio::sync::broadcast::channel(1).0,
             input_msgs: Mutex::new(Vec::new()),
             print_requests: Mutex::new(Vec::new()),
-            mouse_absolute: AtomicBool::new(opts.mouse_absolute),
-            source_online: AtomicBool::new(opts.source_online),
+            device: Mutex::new(DeviceModel::new(&opts)),
+            device_requests: Mutex::new(Vec::new()),
             ws_delay: opts.ws_delay,
             jpegs: load_jpegs()?,
             mjpeg_content_length: opts.mjpeg_content_length,
             mjpeg_clients: AtomicUsize::new(0),
             state_tx: tokio::sync::broadcast::channel(16).0,
-            features_h264: opts.features_h264,
             janus: JanusState {
                 opts: opts.janus.clone(),
                 offer_sdp: opts.offer_sdp.clone(),
@@ -507,6 +566,18 @@ impl FakeKvmd {
             .route("/api/auth/check", get(check))
             .route("/api/auth/login", post(login))
             .route("/api/hid/print", post(hid_print))
+            .route("/api/atx/power", post(device_route))
+            .route("/api/atx/click", post(device_route))
+            .route("/api/msd/set_params", post(device_route))
+            .route("/api/msd/set_connected", post(device_route))
+            .route("/api/msd/remove", post(device_route))
+            .route("/api/gpio/switch", post(device_route))
+            .route("/api/gpio/pulse", post(device_route))
+            .route("/api/hid/set_params", post(device_route))
+            .route("/api/hid/set_connected", post(device_route))
+            .route("/api/hid/reset", post(device_route))
+            .route("/api/streamer/set_params", post(device_route))
+            .route("/api/streamer/snapshot", get(snapshot))
             .route("/api/ws", get(ws_events))
             .route("/api/media/ws", get(ws_media))
             .route("/streamer/stream", get(mjpeg_stream))
@@ -593,7 +664,7 @@ impl FakeKvmd {
 
     /// Changes the video source state and broadcasts `streamer` and `hid` events.
     pub fn set_source_online(&self, online: bool) {
-        self.shared.source_online.store(online, Ordering::SeqCst);
+        self.shared.device.lock().unwrap().source_online = online;
         self.broadcast_state();
     }
 
@@ -604,13 +675,63 @@ impl FakeKvmd {
 
     /// Changes the mouse mode and broadcasts `streamer` and `hid` events.
     pub fn set_mouse_absolute(&self, absolute: bool) {
-        self.shared.mouse_absolute.store(absolute, Ordering::SeqCst);
+        self.shared.device.lock().unwrap().mouse_absolute = absolute;
         self.broadcast_state();
     }
 
     fn broadcast_state(&self) {
-        let _ = self.shared.state_tx.send(self.shared.streamer_event());
-        let _ = self.shared.state_tx.send(self.shared.hid_event());
+        let m = self.shared.device.lock().unwrap();
+        let _ = self.shared.state_tx.send(m.streamer_event());
+        let _ = self.shared.state_tx.send(m.hid_event());
+    }
+
+    /// `(method, path and query)` of every device request (ATX, MSD, GPIO, HID settings, streamer settings,
+    /// snapshot) received so far, including refused ones.
+    pub fn device_requests(&self) -> Vec<(String, String)> {
+        self.shared.device_requests.lock().unwrap().clone()
+    }
+
+    /// Broadcasts `json` as is on every open `/api/ws`, for partial-diff tests.
+    pub fn send_event(&self, json: &str) {
+        let _ = self.shared.state_tx.send(json.to_string());
+    }
+
+    /// Sets the ATX power and HDD LEDs, as the host would, and broadcasts `atx` if they changed.
+    pub fn set_atx_leds(&self, power: bool, hdd: bool) {
+        self.shared.with_device(|m| m.set_atx_leds(power, hdd));
+    }
+
+    /// Marks ATX busy (another operation running): clicks then fail with 409.
+    pub fn set_atx_busy(&self, busy: bool) {
+        self.shared.with_device(|m| m.set_atx_busy(busy));
+    }
+
+    pub fn atx_power_led(&self) -> bool {
+        self.shared.device.lock().unwrap().atx_power_led()
+    }
+
+    /// The `msd` state's `drive` object (`Null` when MSD is disabled).
+    pub fn msd_drive(&self) -> serde_json::Value {
+        self.shared.device.lock().unwrap().msd_drive()
+    }
+
+    /// Names of the images in MSD storage, sorted.
+    pub fn msd_images(&self) -> Vec<String> {
+        self.shared.device.lock().unwrap().msd_images()
+    }
+
+    /// State of a GPIO output channel; `None` for an unknown channel.
+    pub fn gpio_output(&self, channel: &str) -> Option<bool> {
+        self.shared.device.lock().unwrap().gpio_output(channel)
+    }
+
+    pub fn jiggler_active(&self) -> bool {
+        self.shared.device.lock().unwrap().jiggler_active()
+    }
+
+    /// The `streamer` state's `params` object.
+    pub fn streamer_params(&self) -> serde_json::Value {
+        self.shared.device.lock().unwrap().streamer_params()
     }
 
     /// Closes every open `/api/ws` and `/api/media/ws` socket.

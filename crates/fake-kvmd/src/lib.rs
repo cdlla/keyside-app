@@ -1,6 +1,7 @@
 //! Fake PiKVM kvmd server used as an independent cross-check in tests.
 
 pub mod annexb;
+mod device;
 pub mod janus;
 #[cfg(feature = "webrtc")]
 mod webrtc;
