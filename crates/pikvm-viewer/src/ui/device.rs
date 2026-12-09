@@ -188,7 +188,9 @@ pub enum UploadProblem {
         free: u64,
     },
     DriveConnected,
-    /// An upload (this app's or another client's) or another storage operation is running.
+    /// An upload (this app's or another client's) is running.
+    OtherUpload,
+    /// kvmd is busy with another storage operation (connecting the drive, say).
     Busy,
     /// `/api/ws` is down ("Not connected") or kvmd can't see its storage ("Storage not found").
     Unavailable(&'static str),
@@ -205,7 +207,8 @@ impl UploadProblem {
                 glib::format_size(*free)
             ),
             UploadProblem::DriveConnected => "Disconnect the drive before uploading".into(),
-            UploadProblem::Busy => OTHER_UPLOAD.into(),
+            UploadProblem::OtherUpload => OTHER_UPLOAD.into(),
+            UploadProblem::Busy => "The drive is busy. Try again shortly.".into(),
             UploadProblem::Unavailable(reason) => (*reason).into(),
         }
     }
@@ -241,7 +244,11 @@ pub fn upload_check(
     let Some(storage) = m.storage.as_ref().filter(|_| m.online) else {
         return Err(UploadProblem::Unavailable(STORAGE_NOT_FOUND));
     };
-    if uploading_here || storage.uploading.is_some() || m.busy {
+    // kvmd reports `busy` for the whole of an upload: an upload is told apart first.
+    if uploading_here || storage.uploading.is_some() {
+        return Err(UploadProblem::OtherUpload);
+    }
+    if m.busy {
         return Err(UploadProblem::Busy);
     }
     if m.drive.as_ref().is_some_and(|d| d.connected) {
@@ -632,8 +639,11 @@ mod tests {
         let mut other = msd_fixture();
         uploading(&mut other, "other.iso", 1000, 10);
         other.busy = true;
-        assert_eq!(upload_check(&other, true, false, "new.iso", 1), Err(UploadProblem::Busy));
-        assert_eq!(upload_check(&m, true, true, "new.iso", 1), Err(UploadProblem::Busy), "this app's upload");
+        assert_eq!(upload_check(&other, true, false, "new.iso", 1), Err(UploadProblem::OtherUpload));
+        assert_eq!(upload_check(&m, true, true, "new.iso", 1), Err(UploadProblem::OtherUpload), "this app's upload");
+        let mut busy = msd_fixture();
+        busy.busy = true;
+        assert_eq!(upload_check(&busy, true, false, "new.iso", 1), Err(UploadProblem::Busy), "busy, no upload");
 
         assert_eq!(upload_check(&m, false, false, "new.iso", 1), Err(UploadProblem::Unavailable(NOT_CONNECTED)));
         let mut offline = msd_fixture();
@@ -663,7 +673,8 @@ mod tests {
             "Not enough space on the PiKVM: 2.0\u{a0}MB needed, 1.0\u{a0}kB free."
         );
         assert_eq!(UploadProblem::DriveConnected.message(), "Disconnect the drive before uploading");
-        assert_eq!(UploadProblem::Busy.message(), "Another upload is in progress");
+        assert_eq!(UploadProblem::OtherUpload.message(), "Another upload is in progress");
+        assert_eq!(UploadProblem::Busy.message(), "The drive is busy. Try again shortly.");
         assert_eq!(UploadProblem::Unavailable(NOT_CONNECTED).message(), "Not connected");
     }
 
