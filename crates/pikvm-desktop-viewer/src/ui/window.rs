@@ -367,15 +367,20 @@ fn device_section() -> gio::Menu {
     section
 }
 
-/// The System menu's last section: "PiKVMs…" (app.profiles) above "Quit" (app.quit).
-fn app_section() -> gio::Menu {
+/// The System menu's last section: "Edit PiKVM…" (app.edit-profile, for profile `name`), "PiKVMs…" (app.profiles),
+/// then "Quit" (app.quit).
+fn app_section(name: &str) -> gio::Menu {
     let section = gio::Menu::new();
+    let edit = gio::MenuItem::new(Some("Edit PiKVM…"), None);
+    edit.set_action_and_target_value(Some("app.edit-profile"), Some(&name.to_variant()));
+    section.append_item(&edit);
     section.append(Some("PiKVMs…"), Some("app.profiles"));
     section.append(Some("Quit"), Some("app.quit"));
     section
 }
 
 impl ViewerWindow {
+    /// `title` is the profile's name, which the System menu's Edit PiKVM… names.
     pub fn new(
         app: &adw::Application,
         title: &str,
@@ -401,7 +406,7 @@ impl ViewerWindow {
         session_section.append(Some("Reconnect"), Some("win.reconnect"));
         session_section.append(Some("Trust new certificate…"), Some("win.trust-certificate"));
         system_menu.append_section(None, &session_section);
-        system_menu.append_section(None, &app_section());
+        system_menu.append_section(None, &app_section(title));
         let bar = CommandBar::new(title, &system_menu);
 
         let picture = gtk::Picture::for_paintable(paintable);
@@ -766,13 +771,20 @@ mod tests {
 
     #[test]
     fn app_section_items() {
-        let m = app_section();
+        let m = app_section("R&D <lab>");
         let attr = |i, name| m.item_attribute_value(i, name, None).and_then(|v| v.get::<String>());
         let got: Vec<_> = (0..m.n_items())
-            .map(|i| (attr(i, gio::MENU_ATTRIBUTE_LABEL).unwrap(), attr(i, gio::MENU_ATTRIBUTE_ACTION).unwrap()))
+            .map(|i| {
+                let label = attr(i, gio::MENU_ATTRIBUTE_LABEL).unwrap();
+                (label, attr(i, gio::MENU_ATTRIBUTE_ACTION).unwrap(), attr(i, gio::MENU_ATTRIBUTE_TARGET))
+            })
             .collect();
-        let want = [("PiKVMs…", "app.profiles"), ("Quit", "app.quit")];
-        assert_eq!(got, want.map(|(a, b)| (a.to_owned(), b.to_owned())));
+        let want = [
+            ("Edit PiKVM…", "app.edit-profile", Some("R&D <lab>")),
+            ("PiKVMs…", "app.profiles", None),
+            ("Quit", "app.quit", None),
+        ];
+        assert_eq!(got, want.map(|(a, b, c)| (a.to_owned(), b.to_owned(), c.map(str::to_owned))));
     }
 
     #[test]

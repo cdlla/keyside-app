@@ -15,7 +15,7 @@ const CHECKS: &[(&str, fn())] = &[
     ("pikvms_window_add_edit_and_remove", chooser::pikvms_window_add_edit_and_remove),
     ("pikvms_window_empty_state", chooser::pikvms_window_empty_state),
     ("pikvms_window_lists_profiles_and_opens_one", chooser::pikvms_window_lists_profiles_and_opens_one),
-    ("pikvms_window_open_viewer_blocks_edit_and_remove", chooser::pikvms_window_open_viewer_blocks_edit_and_remove),
+    ("pikvms_window_edit_closes_the_open_viewer", chooser::pikvms_window_edit_closes_the_open_viewer),
     (
         "pikvms_window_reused_while_a_dialog_holds_its_close",
         chooser::pikvms_window_reused_while_a_dialog_holds_its_close,

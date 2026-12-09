@@ -13,7 +13,7 @@ use pikvm_desktop_viewer::cli::{Command, Launch, launch_for, parse_args, unknown
 use pikvm_desktop_viewer::profiles::{Profile, ProfileStore, migrate_legacy_config_dir};
 use pikvm_desktop_viewer::runtime::start_runtime;
 use pikvm_desktop_viewer::secrets::{KeyringStore, MemoryStore, SecretStore};
-use pikvm_desktop_viewer::ui::chooser::{ProfilesEnv, present_profiles};
+use pikvm_desktop_viewer::ui::chooser::{ProfilesEnv, edit_profile, present_profiles};
 use pikvm_desktop_viewer::ui::icons;
 use pikvm_desktop_viewer::ui::open_viewers::{OpenViewers, close_windows};
 use pikvm_desktop_viewer::ui::viewer::Viewer;
@@ -191,6 +191,22 @@ fn main() -> ExitCode {
         });
         app.add_action(&action);
     }
+    // A viewer's System → Edit PiKVM…, for the profile named by the target.
+    let edit = gio::SimpleAction::new("edit-profile", Some(gtk::glib::VariantTy::STRING));
+    {
+        let (weak, env) = (app.downgrade(), env.clone());
+        edit.connect_activate(move |_, target| {
+            let Some(name) = target.and_then(|t| t.get::<String>()) else { return };
+            let (weak, env) = (weak.clone(), env.clone());
+            // Once the menu is done: this closes the window the menu belongs to.
+            gtk::glib::idle_add_local_once(move || {
+                if let Some(app) = weak.upgrade() {
+                    edit_profile(&app, &env, &name);
+                }
+            });
+        });
+    }
+    app.add_action(&edit);
     // GTK's macOS backend binds Cmd+Q to `app.quit` and Cmd+, to `app.preferences` at startup, which would steal the
     // keys from the remote. The menu items stay.
     app.connect_startup(|app| {

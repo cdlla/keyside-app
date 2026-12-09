@@ -12,13 +12,15 @@ use crate::profile_edit::{add_profile, remove_profile, save_edit};
 use crate::profiles::{Profile, ProfileStore};
 use crate::secrets::SecretStore;
 use crate::ui::icons::{self, APP_ICON};
-use crate::ui::open_viewers::{OpenViewers, is_destroyed, on_destroyed};
+use crate::ui::open_viewers::{OpenViewers, close_with_dialogs, is_destroyed, on_destroyed};
 use crate::ui::profile_dialog::{DialogMode, ProfileDialog};
 
 pub const TITLE: &str = "PiKVMs";
 const ADD_LABEL: &str = "Add PiKVM…";
-/// Why Edit and Remove are unavailable while the profile's viewer is open.
+/// Why Remove is unavailable while the profile's viewer is open.
 const CLOSE_FIRST: &str = "Close its window first";
+/// What Edit does while the profile's viewer is open.
+const EDIT_CLOSES: &str = "Closes its viewer window";
 const REMOVE_BODY: &str = "Its saved password, shortcuts and macros are deleted too.";
 
 /// What the PiKVMs window works with: the profile store, the keyring, the open viewers and how to open one.
@@ -49,6 +51,15 @@ impl ProfilesEnv {
 /// Presents the app's PiKVMs window (refreshed), creating it when none is open.
 pub fn present_profiles(app: &adw::Application, env: &Rc<ProfilesEnv>) {
     shown_or_new(env, |w| w.window.set_application(Some(app))).window.present();
+}
+
+/// Edit… on `name`, from the PiKVMs window or a viewer's System menu: presents the PiKVMs window, closes the profile's
+/// viewer if it is open, then opens the Edit dialog. See `ProfilesWindow::edit`.
+pub fn edit_profile(app: &adw::Application, env: &Rc<ProfilesEnv>, name: &str) {
+    let w = shown_or_new(env, |w| w.window.set_application(Some(app)));
+    // Shown before the viewer closes, so the app always has a window and doesn't quit.
+    w.window.present();
+    w.edit(name);
 }
 
 /// The app's PiKVMs window, refreshed, or a new one set up by `init` and kept in `env.shown` until it is destroyed.
@@ -198,11 +209,15 @@ impl ProfilesWindow {
         let actions = gio::SimpleActionGroup::new();
         let edit = gio::SimpleAction::new("edit", None);
         let weak = Rc::downgrade(self);
-        let p = profile.clone();
+        let name = profile.name.clone();
         edit.connect_activate(move |_, _| {
-            if let Some(w) = weak.upgrade() {
-                w.edit_dialog(&p).present(&w.window);
-            }
+            // Once the menu is done: closing the viewer rebuilds the rows, this one and its menu included.
+            let (weak, name) = (weak.clone(), name.clone());
+            glib::idle_add_local_once(move || {
+                if let Some(w) = weak.upgrade() {
+                    w.edit(&name);
+                }
+            });
         });
         let remove = gio::SimpleAction::new("remove", None);
         let weak = Rc::downgrade(self);
@@ -221,17 +236,18 @@ impl ProfilesWindow {
                 }
             });
         });
+        // Edit closes the viewer first; Remove waits for the user to close it.
+        remove.set_enabled(!open);
         for action in [&edit, &remove] {
-            action.set_enabled(!open);
             actions.add_action(action);
         }
         row.insert_action_group("row", Some(&actions));
 
         let menu = gio::Menu::new();
-        for (label, action) in [("Edit…", "row.edit"), ("Remove…", "row.remove")] {
+        for (label, action, hint) in [("Edit…", "row.edit", EDIT_CLOSES), ("Remove…", "row.remove", CLOSE_FIRST)] {
             let item = gio::MenuItem::new(Some(label), Some(action));
             if open {
-                item.set_attribute_value("tooltip", Some(&CLOSE_FIRST.to_variant()));
+                item.set_attribute_value("tooltip", Some(&hint.to_variant()));
             }
             menu.append_item(&item);
         }
@@ -285,14 +301,51 @@ impl ProfilesWindow {
         dialog
     }
 
+    /// Edit… on `name`. An open viewer of it is closed first, through its own close handling, so it writes nothing
+    /// more; Save then opens it again. The dialog shows the profile as stored once the viewer has gone. Returns the
+    /// presented dialog, or None: the viewer stayed open (it asks first during an upload), or the profile is gone or
+    /// the store can't be read (a toast or the error page says so).
+    pub(crate) fn edit(self: &Rc<Self>, name: &str) -> Option<Rc<ProfileDialog>> {
+        let reconnect = match self.env.viewers.window(name) {
+            Some(viewer) => {
+                close_with_dialogs(&viewer);
+                if self.env.viewers.is_open(name) {
+                    return None;
+                }
+                true
+            }
+            None => false,
+        };
+        match self.env.store().get(name) {
+            Ok(Some(profile)) => {
+                let dialog = self.edit_dialog(&profile, reconnect);
+                dialog.present(&self.window);
+                Some(dialog)
+            }
+            Ok(None) => {
+                self.toast(&format!("\"{name}\" was removed"));
+                self.refresh();
+                None
+            }
+            Err(_) => {
+                // Shows the error page.
+                self.refresh();
+                None
+            }
+        }
+    }
+
     /// The Edit PiKVM dialog for `profile`, not presented. Saving applies the form to the profile as stored then, so
-    /// what a viewer wrote meanwhile (shortcuts, macros, the pin) is kept.
-    pub(crate) fn edit_dialog(self: &Rc<Self>, profile: &Profile) -> Rc<ProfileDialog> {
+    /// what a viewer wrote meanwhile (shortcuts, macros, the pin) is kept. With `reconnect` (Edit closed the
+    /// profile's viewer), a save opens the saved PiKVM, then closes this window once the dialog has closed.
+    pub(crate) fn edit_dialog(self: &Rc<Self>, profile: &Profile, reconnect: bool) -> Rc<ProfileDialog> {
         let env = self.env.clone();
         let weak = Rc::downgrade(self);
         let name = profile.name.clone();
         let taken = self.names().into_iter().filter(|n| *n != profile.name).collect();
-        ProfileDialog::new(DialogMode::Edit(profile.clone()), taken, move |form| {
+        let reopened = Rc::new(Cell::new(false));
+        let flag = reopened.clone();
+        let dialog = ProfileDialog::new(DialogMode::Edit(profile.clone()), taken, move |form| {
             if env.viewers.is_open(&name) {
                 return Err(CLOSE_FIRST.into());
             }
@@ -300,7 +353,11 @@ impl ProfilesWindow {
             let store = env.store();
             match store.get(&name).map_err(couldnt)? {
                 Some(current) => {
-                    save_edit(&store, &*env.secrets, &current, form).map_err(couldnt)?;
+                    let saved = save_edit(&store, &*env.secrets, &current, form).map_err(couldnt)?;
+                    if reconnect {
+                        (env.open)(saved);
+                        flag.set(true);
+                    }
                 }
                 None => {
                     if let Some(w) = weak.upgrade() {
@@ -312,7 +369,16 @@ impl ProfilesWindow {
                 w.refresh();
             }
             Ok(())
-        })
+        });
+        let weak = Rc::downgrade(self);
+        dialog.dialog().connect_closed(move |_| {
+            if reopened.get()
+                && let Some(w) = weak.upgrade()
+            {
+                w.window.close();
+            }
+        });
+        dialog
     }
 
     /// Removes the stored profile named like `profile` after the user confirmed it, with the stored profile's
@@ -528,44 +594,107 @@ pub mod widget_checks {
         done(tag, &w);
     }
 
-    pub fn pikvms_window_open_viewer_blocks_edit_and_remove() {
+    /// A stand-in viewer window for `name`: realized (GTK only closes a realized window) but never shown, with a
+    /// dialog open, as a viewer's login or trust prompt may be. Closing it writes `host` to the stored profile, as a
+    /// viewer's write-back on close would.
+    fn fake_viewer(env: &Rc<ProfilesEnv>, name: &str, host: &str) -> adw::ApplicationWindow {
+        let fake: adw::ApplicationWindow = glib::Object::new();
+        WidgetExt::realize(&fake);
+        remove_alert(name).present(Some(&fake));
+        env.viewers.add(name, &fake, Rc::new(()));
+        let (store, name, host) = (env.store(), name.to_owned(), host.to_owned());
+        fake.connect_close_request(move |_| {
+            if let Ok(Some(mut p)) = store.get(&name) {
+                p.host = host.clone();
+                store.upsert(&p).expect("scratch store");
+            }
+            glib::Propagation::Proceed
+        });
+        fake
+    }
+
+    /// Edit… on a PiKVM whose viewer is open closes the viewer first, with the PiKVMs window already up, then edits
+    /// the profile as stored after the viewer's close. Save opens the viewer again; Cancel doesn't. Remove stays
+    /// refused while the viewer is open.
+    pub fn pikvms_window_edit_closes_the_open_viewer() {
         let tag = "open";
         let (env, opened, _) = env(tag, &[profile(OFFICE)]);
-        let w = window(&env);
-        // An Edit dialog opened before the viewer.
-        let d = w.edit_dialog(&profile(OFFICE));
-        d.present(&w.window);
+        let realize = |w: &ProfilesWindow| WidgetExt::realize(&w.window);
+        let w = shown_or_new(&env, realize);
 
-        // A viewer window that is never shown.
-        let fake = gtk::Window::new();
-        env.viewers.add(OFFICE, &fake, Rc::new(()));
-        let row = &rows(&w)[0];
-        assert_eq!(actions_enabled(&w, 0), [false, false]);
-        let hint = Some(CLOSE_FIRST.to_owned());
+        let fake = fake_viewer(&env, OFFICE, "pikvm-3.local");
+        assert_eq!(actions_enabled(&w, 0), [true, false]);
         assert_eq!(
-            menu_items(row),
-            [("Edit…".into(), "row.edit".into(), hint.clone()), ("Remove…".into(), "row.remove".into(), hint)]
+            menu_items(&rows(&w)[0]),
+            [
+                ("Edit…".into(), "row.edit".into(), Some(EDIT_CLOSES.to_owned())),
+                ("Remove…".into(), "row.remove".into(), Some(CLOSE_FIRST.to_owned()))
+            ]
         );
-
-        // Saving and removing are refused while the viewer is open; the profile stays as it was.
-        d.address.set_text("pikvm-2.local");
-        d.submit();
-        assert_eq!(d.errors.text(), CLOSE_FIRST);
-        d.dialog().close();
+        // Remove is refused while the viewer is open; the profile stays.
         w.remove_confirmed(&profile(OFFICE));
         assert_eq!(env.store().list().expect("store"), [profile(OFFICE)]);
 
-        fake.destroy();
+        // When the viewer goes, the PiKVMs window is up (the app keeps a window) and the dialog isn't open yet.
+        let seen = Rc::new(Cell::new(None));
+        let (flag, pikvms) = (seen.clone(), w.window.downgrade());
+        on_destroyed(&fake, move || {
+            let pikvms = pikvms.upgrade().expect("the PiKVMs window");
+            flag.set(Some((!is_destroyed(&pikvms), pikvms.visible_dialog().is_none())));
+        });
+        // Through the row's action, which runs once the menu is done.
+        w.rows.borrow()[0].actions.activate_action("edit", None);
+        while glib::MainContext::default().iteration(false) {}
+        assert!(is_destroyed(&fake));
+        assert_eq!(seen.get(), Some((true, true)));
         assert!(!env.viewers.is_open(OFFICE));
-        let row = &rows(&w)[0];
+        let d = w.window.visible_dialog().expect("the Edit dialog");
+        // The dialog shows the profile as the viewer left it.
+        let shown: Vec<String> = find::<adw::EntryRow>(d.upcast_ref()).iter().map(|r| r.text().to_string()).collect();
+        assert!(shown.contains(&"pikvm-3.local".to_owned()), "{shown:?}");
+        // Cancel: no viewer, and the PiKVMs window stays.
+        d.close();
+        assert!(opened.borrow().is_empty());
+        assert!(!is_destroyed(&w.window));
         assert_eq!(actions_enabled(&w, 0), [true, true]);
-        assert!(menu_items(row).iter().all(|(_, _, tooltip)| tooltip.is_none()));
+        assert!(menu_items(&rows(&w)[0]).iter().all(|(_, _, tooltip)| tooltip.is_none()));
+
+        // Save: the viewer opens again with the saved profile, and the PiKVMs window closes.
+        let fake = fake_viewer(&env, OFFICE, "pikvm-3.local");
+        let d = w.edit(OFFICE).expect("the Edit dialog");
+        assert!(is_destroyed(&fake));
+        d.address.set_text("pikvm-2.local");
+        d.submit();
+        assert_eq!(env.store().get(OFFICE).expect("store").expect("the profile").host, "pikvm-2.local");
+        assert_eq!(*opened.borrow(), [OFFICE]);
+        assert!(is_destroyed(&w.window));
+
+        // A viewer that refuses to close (it asks first during an upload): no dialog, and it stays open.
+        let w = shown_or_new(&env, realize);
+        let stays = fake_viewer(&env, OFFICE, "pikvm-2.local");
+        stays.connect_close_request(|_| glib::Propagation::Stop);
+        assert!(w.edit(OFFICE).is_none());
+        assert!(env.viewers.is_open(OFFICE));
+        assert!(w.window.visible_dialog().is_none());
+        stays.destroy();
+
+        // A viewer that opens again while the dialog is up: saving is refused, as before.
+        let d = w.edit(OFFICE).expect("the Edit dialog");
+        let again = gtk::Window::new();
+        env.viewers.add(OFFICE, &again, Rc::new(()));
+        d.address.set_text("pikvm-4.local");
+        d.submit();
+        assert_eq!(d.errors.text(), CLOSE_FIRST);
+        assert_eq!(env.store().get(OFFICE).expect("store").expect("the profile").host, "pikvm-2.local");
+        d.dialog().close();
+        again.destroy();
+        assert_eq!(*opened.borrow(), [OFFICE]);
 
         // Activating presents the open viewer instead of opening another, then closes the PiKVMs window.
         let viewer = gtk::Window::new();
         env.viewers.add(OFFICE, &viewer, Rc::new(()));
         rows(&w)[0].upcast_ref::<gtk::ListBoxRow>().activate();
-        assert!(opened.borrow().is_empty());
+        assert_eq!(*opened.borrow(), [OFFICE]);
         assert!(is_destroyed(&w.window));
         viewer.destroy();
         done(tag, &w);
@@ -581,7 +710,7 @@ pub mod widget_checks {
         let w = window(&env);
 
         // Edit: a new host clears the pin and forgets the old password; the shortcut stays.
-        let d = w.edit_dialog(&office);
+        let d = w.edit_dialog(&office, false);
         d.present(&w.window);
         d.address.set_text("pikvm-2.local");
         d.submit();
@@ -624,7 +753,7 @@ pub mod widget_checks {
         let store = env.store();
 
         // Edit: a shortcut and a pin saved after the dialog opened survive the save.
-        let d = w.edit_dialog(&profile(OFFICE));
+        let d = w.edit_dialog(&profile(OFFICE), false);
         d.present(&w.window);
         let mut written = profile(OFFICE);
         written.fingerprint = Some("ab".repeat(32));
@@ -638,7 +767,7 @@ pub mod widget_checks {
         assert_eq!(saved.shortcuts, written.shortcuts);
 
         // Edit of a profile removed meanwhile: nothing is saved, the dialog closes, the rows follow the store.
-        let d = w.edit_dialog(&profile("lab-pikvm"));
+        let d = w.edit_dialog(&profile("lab-pikvm"), false);
         d.present(&w.window);
         let closed = Rc::new(Cell::new(false));
         let flag = closed.clone();
