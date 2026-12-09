@@ -114,7 +114,7 @@ fn parse_port(s: &str) -> Result<u16, &'static str> {
 }
 
 /// Checks every field. `taken` holds the names of the *other* profiles (Edit passes every name except the one being
-/// edited). A port in the address wins over `form.port`.
+/// edited). A port in the address wins over `form.port`; without one, `form.port` must not be 0.
 pub fn check_form(form: &ProfileForm, taken: &[String]) -> Result<ValidForm, FormErrors> {
     let name = form.name.trim();
     let user = form.user.trim();
@@ -125,6 +125,10 @@ pub fn check_form(form: &ProfileForm, taken: &[String]) -> Result<ValidForm, For
         errors.name = Some(NAME_TAKEN);
     }
     let address = match parse_address(&form.address) {
+        Ok((_, None)) if form.port == 0 => {
+            errors.address = Some(ADDRESS_PORT);
+            None
+        }
         Ok(a) => Some(a),
         Err(e) => {
             errors.address = Some(e);
@@ -391,6 +395,15 @@ mod tests {
             Err(FormErrors { name: Some(NAME_EMPTY), address: Some(ADDRESS_EMPTY), user: Some(USER_EMPTY) })
         );
         assert_eq!(check_form(&form("x", "pikvm.local", "ad min"), &[]).unwrap_err().user, Some(USER_SPACE));
+    }
+
+    #[test]
+    fn check_form_rejects_port_zero_unless_the_address_has_a_port() {
+        let mut f = form("office-pikvm", "pikvm.local", "admin");
+        f.port = 0;
+        assert_eq!(check_form(&f, &[]).unwrap_err().address, Some(ADDRESS_PORT));
+        f.address = "pikvm.local:8443".into();
+        assert_eq!(check_form(&f, &[]).unwrap().port, 8443);
     }
 
     #[test]

@@ -11,6 +11,7 @@ pub mod icons;
 pub mod input;
 pub mod keys;
 pub mod power;
+pub mod profile_dialog;
 pub mod screenshot;
 pub mod settings;
 pub mod status;

@@ -36,7 +36,8 @@ const NEEDS_JPEG: &str = "needs GStreamer JPEG plugins";
 pub(crate) const NEEDS_OPUS: &str = "needs GStreamer Opus plugins";
 const PLAY_SOUND: &str = "Play sound (WebRTC)";
 
-const STREAM_MODES: [StreamMode; 4] = [StreamMode::Auto, StreamMode::Direct, StreamMode::WebRtc, StreamMode::Mjpeg];
+pub(crate) const STREAM_MODES: [StreamMode; 4] =
+    [StreamMode::Auto, StreamMode::Direct, StreamMode::WebRtc, StreamMode::Mjpeg];
 
 pub struct ViewerWindow {
     window: adw::ApplicationWindow,

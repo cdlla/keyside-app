@@ -3,6 +3,7 @@
 use fake_kvmd::skip::{Need, skip};
 use pikvm_desktop_viewer::ui::bar::widget_checks;
 use pikvm_desktop_viewer::ui::chooser::widget_checks as chooser;
+use pikvm_desktop_viewer::ui::profile_dialog::widget_checks as profile_dialog;
 
 const CHECKS: &[(&str, fn())] = &[
     ("bar_builds_and_shows_activity", widget_checks::bar_builds_and_shows_activity),
@@ -11,6 +12,11 @@ const CHECKS: &[(&str, fn())] = &[
     ("bundled_icons_resolve", pikvm_desktop_viewer::ui::icons::check_bundled_icons_resolve),
     ("chooser_lists_profiles_and_opens_one", chooser::chooser_lists_profiles_and_opens_one),
     ("no_profiles_page_builds", chooser::no_profiles_page_builds),
+    ("profile_dialog_add_validates_as_you_type", profile_dialog::profile_dialog_add_validates_as_you_type),
+    (
+        "profile_dialog_edit_prefills_and_shows_submit_error",
+        profile_dialog::profile_dialog_edit_prefills_and_shows_submit_error,
+    ),
     ("text_menu_layouts_fill", pikvm_desktop_viewer::ui::text::widget_checks::text_menu_layouts_fill),
 ];
 
