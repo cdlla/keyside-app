@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::Parser;
-use fake_kvmd::{FakeAuth, FakeKvmd, FakeOptions, describe_input, testdata};
+use fake_kvmd::{FakeAuth, FakeKvmd, FakeOptions, JanusOptions, describe_input, testdata};
 
 #[derive(Parser)]
 #[command(about = "Fake PiKVM kvmd server")]
@@ -48,6 +48,12 @@ struct Args {
     /// Never send kvmd's `loop` event on `/api/ws`.
     #[arg(long)]
     no_loop: bool,
+    /// Report `features.audio` on `/janus/ws` and offer an Opus track (a 440 Hz tone with `--webrtc`).
+    #[arg(long)]
+    audio: bool,
+    /// Report `features.mic` on `/janus/ws` and accept the client's microphone (counted, never played).
+    #[arg(long)]
+    mic: bool,
     /// Serve real WebRTC media on `/janus/ws` (GStreamer `webrtcbin`).
     #[cfg(feature = "webrtc")]
     #[arg(long)]
@@ -70,6 +76,7 @@ async fn main() -> anyhow::Result<()> {
         msd_write_delay: Duration::from_millis(args.msd_write_delay_ms),
         streamer_resolution: args.resolution,
         ws_loop: !args.no_loop,
+        janus: JanusOptions { audio: args.audio, mic: args.mic, ..Default::default() },
         #[cfg(feature = "webrtc")]
         webrtc_media: args.webrtc,
         ..Default::default()

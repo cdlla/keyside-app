@@ -28,9 +28,9 @@ const STUN: &str = "stun:stun.l.google.com:19302";
 pub struct JanusOptions {
     /// Answer `attach` with a Janus-level error.
     pub fail_attach: bool,
-    /// Report `features.audio` and add an Opus m-line to the canned offer.
+    /// Report `features.audio` and add an Opus m-line to the offer (with real media, a 440 Hz tone).
     pub audio: bool,
-    /// Report `features.mic` and accept a mic in the offer's audio section.
+    /// Report `features.mic` and accept a mic in the offer's audio section (with real media, decoded and counted).
     pub mic: bool,
     /// Acknowledge `watch` but never send the offer.
     pub stall_watch: bool,
@@ -45,6 +45,8 @@ pub(crate) struct MediaSource {
     pub fps: u32,
     /// The server-wide "static screen" switch.
     pub paused: Arc<AtomicBool>,
+    /// Microphone buffers decoded from clients, across all sockets.
+    pub mic_buffers: Arc<AtomicUsize>,
 }
 
 /// What a sending pipeline reports back to its socket.
@@ -350,7 +352,7 @@ fn plugin_request(st: &JanusState, c: &mut Conn, req: &Value, tx: &str, (s, h): 
             #[cfg(feature = "webrtc")]
             if let Some(media) = &st.media {
                 c.stop_media();
-                match crate::webrtc::Sender::start(media, c.events.clone()) {
+                match crate::webrtc::Sender::start(media, (audio, mic), c.events.clone()) {
                     // The offer arrives as an event once `webrtcbin` has made it.
                     Ok(sender) => {
                         c.rtc = Some(sender);

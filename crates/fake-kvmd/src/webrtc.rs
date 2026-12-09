@@ -1,9 +1,11 @@
 //! Real WebRTC media for the fake Janus: the clip's access units through GStreamer `webrtcbin`.
 //!
-//! `appsrc ! h264parse ! rtph264pay ! capsfilter ! webrtcbin`. The offer and the local ICE candidates are
-//! reported as [`RtcEvent`]s; the Janus layer turns them into signalling frames.
+//! `appsrc ! h264parse ! rtph264pay ! capsfilter ! webrtcbin`, plus, when the watch asked for sound, an Opus tone
+//! (`audiotestsrc ! … ! opusenc ! rtpopuspay`). A client's microphone arrives on a `webrtcbin` src pad and is decoded
+//! into a `fakesink` whose buffers are counted. No audio device is ever opened. The offer and the local ICE
+//! candidates are reported as [`RtcEvent`]s; the Janus layer turns them into signalling frames.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Once};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -13,6 +15,74 @@ use gst::prelude::*;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::janus::{MediaSource, RtcEvent};
+
+/// Opus RTP caps as ustreamer's sdp.c offers them: payload 111, 48 kHz.
+fn opus_rtp_caps() -> gst::Caps {
+    gst::Caps::builder("application/x-rtp")
+        .field("media", "audio")
+        .field("encoding-name", "OPUS")
+        .field("clock-rate", 48000i32)
+        .field("payload", 111i32)
+        .build()
+}
+
+fn make(factory: &str) -> anyhow::Result<gst::Element> {
+    gst::ElementFactory::make(factory).build().with_context(|| format!("GStreamer element `{factory}` is missing"))
+}
+
+/// Adds `audiotestsrc ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! opusenc ! rtpopuspay
+/// ! <opus caps>` to `pipeline` and returns its last element.
+fn add_tone(pipeline: &gst::Pipeline) -> anyhow::Result<gst::Element> {
+    let src = gst::ElementFactory::make("audiotestsrc")
+        .property("is-live", true)
+        .property_from_str("wave", "sine")
+        .property("freq", 440f64)
+        .build()
+        .context("GStreamer element `audiotestsrc` is missing")?;
+    let raw = gst::ElementFactory::make("capsfilter")
+        .property("caps", gst::Caps::builder("audio/x-raw").field("rate", 48000i32).field("channels", 2i32).build())
+        .build()?;
+    let pay = gst::ElementFactory::make("rtpopuspay")
+        .property("pt", 111u32)
+        .build()
+        .context("GStreamer element `rtpopuspay` is missing")?;
+    let rtp_caps = gst::ElementFactory::make("capsfilter").property("caps", opus_rtp_caps()).build()?;
+    let chain = [src, make("audioconvert")?, make("audioresample")?, raw, make("opusenc")?, pay, rtp_caps.clone()];
+    pipeline.add_many(&chain)?;
+    gst::Element::link_many(&chain)?;
+    Ok(rtp_caps)
+}
+
+/// Adds `rtpopusdepay ! opusdec ! fakesink sync=false` to `pipeline`, counting the buffers that reach the sink in
+/// `count`, and returns the depayloader.
+fn add_mic_counter(pipeline: &gst::Pipeline, count: Arc<AtomicUsize>) -> anyhow::Result<gst::Element> {
+    let sink = gst::ElementFactory::make("fakesink").property("sync", false).build()?;
+    sink.static_pad("sink").ok_or_else(|| anyhow!("fakesink has no sink pad"))?.add_probe(
+        gst::PadProbeType::BUFFER,
+        move |_, _| {
+            count.fetch_add(1, Ordering::SeqCst);
+            gst::PadProbeReturn::Ok
+        },
+    );
+    let chain = [make("rtpopusdepay")?, make("opusdec")?, sink];
+    pipeline.add_many(&chain)?;
+    let started = gst::Element::link_many(&chain)
+        .map_err(anyhow::Error::from)
+        .and_then(|()| chain.iter().try_for_each(|e| e.sync_state_with_parent().map_err(anyhow::Error::from)));
+    if let Err(e) = started {
+        let _ = pipeline.remove_many(&chain);
+        return Err(e);
+    }
+    Ok(chain[0].clone())
+}
+
+/// Whether a `webrtcbin` src pad carries Opus.
+fn is_opus(pad: &gst::Pad) -> bool {
+    let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
+    caps.structure(0)
+        .and_then(|s| s.get::<String>("encoding-name").ok())
+        .is_some_and(|n| n.eq_ignore_ascii_case("OPUS"))
+}
 
 fn init() -> anyhow::Result<()> {
     static ONCE: Once = Once::new();
@@ -44,14 +114,15 @@ pub(crate) struct Sender {
 }
 
 impl Sender {
-    /// Builds the pipeline, starts pushing the clip and asks `webrtcbin` for an offer.
-    pub(crate) fn start(media: &MediaSource, events: UnboundedSender<RtcEvent>) -> anyhow::Result<Sender> {
+    /// Builds the pipeline, starts pushing the clip and asks `webrtcbin` for an offer. `(audio, mic)` is what the
+    /// watch asked for, ANDed with the fake's options: `audio` adds the Opus tone (`sendrecv` with `mic`, else
+    /// `sendonly`); `mic` alone adds a `recvonly` Opus transceiver. The video m-line comes first.
+    pub(crate) fn start(
+        media: &MediaSource,
+        (audio, mic): (bool, bool),
+        events: UnboundedSender<RtcEvent>,
+    ) -> anyhow::Result<Sender> {
         init()?;
-        let make = |factory: &str| {
-            gst::ElementFactory::make(factory)
-                .build()
-                .with_context(|| format!("GStreamer element `{factory}` is missing"))
-        };
         let appsrc = gst_app::AppSrc::builder()
             .is_live(true)
             .format(gst::Format::Time)
@@ -93,6 +164,40 @@ impl Sender {
         rtp_caps.static_pad("src").ok_or_else(|| anyhow!("no src pad"))?.link(&sink)?;
         if let Some(t) = sink.property::<Option<gst_webrtc::WebRTCRTPTransceiver>>("transceiver") {
             t.set_property("direction", gst_webrtc::WebRTCRTPTransceiverDirection::Sendonly);
+        }
+
+        use gst_webrtc::WebRTCRTPTransceiverDirection as Dir;
+        if audio {
+            let tone = add_tone(&pipeline)?;
+            let sink =
+                webrtcbin.request_pad_simple("sink_%u").ok_or_else(|| anyhow!("webrtcbin has no audio sink pad"))?;
+            tone.static_pad("src").ok_or_else(|| anyhow!("no src pad"))?.link(&sink)?;
+            let t = sink
+                .property::<Option<gst_webrtc::WebRTCRTPTransceiver>>("transceiver")
+                .ok_or_else(|| anyhow!("the audio sink pad has no transceiver"))?;
+            t.set_property("direction", if mic { Dir::Sendrecv } else { Dir::Sendonly });
+        } else if mic {
+            // `encoding-params` makes the rtpmap `OPUS/48000/2`, as in ustreamer's offer and the canned one.
+            let mut caps = opus_rtp_caps();
+            if let Some(s) = caps.make_mut().structure_mut(0) {
+                s.set("encoding-params", "2");
+            }
+            webrtcbin.emit_by_name::<gst_webrtc::WebRTCRTPTransceiver>("add-transceiver", &[&Dir::Recvonly, &caps]);
+        }
+        if mic {
+            let (weak, count) = (pipeline.downgrade(), media.mic_buffers.clone());
+            webrtcbin.connect_pad_added(move |_, pad| {
+                let Some(pipeline) = weak.upgrade() else { return };
+                if pad.direction() != gst::PadDirection::Src || pad.is_linked() || !is_opus(pad) {
+                    return;
+                }
+                // A late pad on a stopping pipeline, or a missing decoder: the mic just goes uncounted.
+                if let Ok(depay) = add_mic_counter(&pipeline, count.clone())
+                    && let Some(sink) = depay.static_pad("sink")
+                {
+                    let _ = pad.link(&sink);
+                }
+            });
         }
 
         let tx = events.clone();
@@ -194,5 +299,37 @@ impl Drop for Sender {
             let _ = t.join();
         }
         let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::skip::{Need, skip};
+
+    /// UDP-free: the tone branch's RTP, fed straight into the mic branch, is decoded and counted.
+    #[test]
+    fn mic_counter_counts_the_tone() {
+        init().unwrap();
+        let elements =
+            ["audiotestsrc", "audioconvert", "audioresample", "opusenc", "rtpopuspay", "rtpopusdepay", "opusdec"];
+        for f in elements {
+            if gst::ElementFactory::find(f).is_none() {
+                skip("mic_counter_counts_the_tone", Need::GstElements, &format!("GStreamer element `{f}` is missing"));
+                return;
+            }
+        }
+        let pipeline = gst::Pipeline::new();
+        let count = Arc::new(AtomicUsize::new(0));
+        let tone = add_tone(&pipeline).unwrap();
+        let depay = add_mic_counter(&pipeline, count.clone()).unwrap();
+        tone.link(&depay).unwrap();
+        pipeline.set_state(gst::State::Playing).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while count.load(Ordering::SeqCst) < 10 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        pipeline.set_state(gst::State::Null).unwrap();
+        assert!(count.load(Ordering::SeqCst) >= 10, "only {} buffers", count.load(Ordering::SeqCst));
     }
 }

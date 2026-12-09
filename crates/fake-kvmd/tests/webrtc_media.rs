@@ -163,7 +163,7 @@ fn msg(h: &Handles, tx: &str, body: Value) -> Value {
     json!({"janus":"message","session_id":h.s,"handle_id":h.h,"transaction":tx,"body":body})
 }
 
-/// A `webrtcbin ! rtph264depay ! h264parse ! fakesink` receiver counting the buffers that reach the sink.
+/// A `webrtcbin ! rtph264depay ! h264parse ! fakesink` receiver counting the video buffers that reach the sink.
 struct Receiver {
     pipeline: gst::Pipeline,
     rx: gst::Element,
@@ -190,7 +190,7 @@ impl Receiver {
         });
         let depay_sink = depay.static_pad("sink").unwrap();
         rx.connect_pad_added(move |_, pad| {
-            if pad.direction() == gst::PadDirection::Src && !depay_sink.is_linked() {
+            if pad.direction() == gst::PadDirection::Src && media_of(pad) == "video" && !depay_sink.is_linked() {
                 pad.link(&depay_sink).unwrap();
             }
         });
@@ -303,4 +303,333 @@ async fn receiver_gets_h264_buffers_over_webrtc() {
     }
     assert!(server_candidates > 0, "no trickled candidates from the server");
     assert!(completed, "no completed marker from the server");
+}
+
+/// Audio samples a receiver decoded: how many, and the caps of the first.
+#[derive(Default)]
+struct AudioSeen {
+    samples: AtomicUsize,
+    first_caps: std::sync::Mutex<Option<gst::Caps>>,
+}
+
+/// A receiver with an Opus branch: an audio pad goes to `rtpopusdepay ! opusdec ! appsink`, the video pad to the
+/// H.264 chain of [`Receiver::new`].
+fn receiver_with_audio() -> (Receiver, Arc<AudioSeen>) {
+    let receiver = Receiver::new();
+    let seen = Arc::new(AudioSeen::default());
+    let (weak, s) = (receiver.pipeline.downgrade(), seen.clone());
+    // `Receiver::new`'s handler takes the video pad; this one takes Opus pads.
+    receiver.rx.connect_pad_added(move |_, pad| {
+        let Some(pipeline) = weak.upgrade() else { return };
+        if pad.direction() != gst::PadDirection::Src || pad.is_linked() || !is_opus(pad) {
+            return;
+        }
+        let depay = gst::ElementFactory::make("rtpopusdepay").build().unwrap();
+        let dec = gst::ElementFactory::make("opusdec").build().unwrap();
+        let sink = gst_app::AppSink::builder().sync(false).build();
+        let s = s.clone();
+        sink.set_callbacks(
+            gst_app::AppSinkCallbacks::builder()
+                .new_sample(move |sink| {
+                    let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    let mut first = s.first_caps.lock().unwrap();
+                    if first.is_none() {
+                        *first = sample.caps_owned();
+                    }
+                    s.samples.fetch_add(1, Ordering::SeqCst);
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+        pipeline.add_many([&depay, &dec, sink.upcast_ref()]).unwrap();
+        gst::Element::link_many([&depay, &dec, sink.upcast_ref()]).unwrap();
+        for e in [&depay, &dec, sink.upcast_ref()] {
+            e.sync_state_with_parent().unwrap();
+        }
+        pad.link(&depay.static_pad("sink").unwrap()).unwrap();
+    });
+    (receiver, seen)
+}
+
+fn rtp_field(pad: &gst::Pad, field: &str) -> String {
+    let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
+    caps.structure(0).and_then(|s| s.get::<String>(field).ok()).unwrap_or_default()
+}
+
+/// The `media` field of an RTP pad's caps (`video`, `audio`).
+fn media_of(pad: &gst::Pad) -> String {
+    rtp_field(pad, "media")
+}
+
+fn is_opus(pad: &gst::Pad) -> bool {
+    rtp_field(pad, "encoding-name").eq_ignore_ascii_case("OPUS")
+}
+
+impl Receiver {
+    /// Applies the offer and returns the answer SDP. With `mic`, the viewer's order (spec 5.4, preflight A6): after
+    /// the remote offer is set, the audio m-line's transceiver gets its direction from the offer, then
+    /// `audiotestsrc ! … ! rtpopuspay pt=111` goes into a `sink_<mline>` pad requested for that m-line, then the
+    /// answer is made.
+    fn answer_with(&self, offer_sdp: &str, mic: bool) -> String {
+        if !mic {
+            return self.answer(offer_sdp);
+        }
+        let sdp = gst_sdp::SDPMessage::parse_buffer(offer_sdp.as_bytes()).unwrap();
+        let offer = gst_webrtc::WebRTCSessionDescription::new(gst_webrtc::WebRTCSDPType::Offer, sdp);
+        let p = gst::Promise::new();
+        self.rx.emit_by_name::<()>("set-remote-description", &[&offer, &p]);
+        p.wait();
+
+        let (mline, direction) = audio_section(offer_sdp).expect("the offer has an audio section");
+        let src = gst::ElementFactory::make("audiotestsrc").property("is-live", true).build().unwrap();
+        let convert = gst::ElementFactory::make("audioconvert").build().unwrap();
+        let resample = gst::ElementFactory::make("audioresample").build().unwrap();
+        let raw = gst::ElementFactory::make("capsfilter")
+            .property("caps", gst::Caps::builder("audio/x-raw").field("rate", 48000i32).field("channels", 1i32).build())
+            .build()
+            .unwrap();
+        let enc = gst::ElementFactory::make("opusenc").build().unwrap();
+        let pay = gst::ElementFactory::make("rtpopuspay").property("pt", 111u32).build().unwrap();
+        let chain = [&src, &convert, &resample, &raw, &enc, &pay];
+        self.pipeline.add_many(chain).unwrap();
+        gst::Element::link_many(chain).unwrap();
+        // webrtcbin made this transceiver `recvonly` from the offer and refuses a sink pad for its m-line until
+        // the direction allows sending: the direction goes first, then the pad.
+        let transceiver = (0..)
+            .map_while(|i: i32| {
+                self.rx.emit_by_name::<Option<gst_webrtc::WebRTCRTPTransceiver>>("get-transceiver", &[&i])
+            })
+            .find(|t| t.mlineindex() == mline)
+            .expect("a transceiver for the audio m-line");
+        let ours = if direction == "recvonly" {
+            gst_webrtc::WebRTCRTPTransceiverDirection::Sendonly
+        } else {
+            gst_webrtc::WebRTCRTPTransceiverDirection::Sendrecv
+        };
+        transceiver.set_property("direction", ours);
+        let sink = self.rx.request_pad_simple(&format!("sink_{mline}")).expect("sink_<mline> pad");
+        pay.static_pad("src").unwrap().link(&sink).unwrap();
+        for e in chain {
+            e.sync_state_with_parent().unwrap();
+        }
+
+        let p = gst::Promise::new();
+        self.rx.emit_by_name::<()>("create-answer", &[&None::<gst::Structure>, &p]);
+        p.wait();
+        let reply = p.get_reply().unwrap();
+        let answer = reply.get::<gst_webrtc::WebRTCSessionDescription>("answer").unwrap();
+        self.rx.emit_by_name::<()>("set-local-description", &[&answer, &None::<gst::Promise>]);
+        answer.sdp().to_string()
+    }
+}
+
+/// The audio m-line's index and its direction attribute (`sendrecv` when absent, RFC 4566).
+fn audio_section(sdp: &str) -> Option<(u32, String)> {
+    let sections: Vec<&str> = sdp.split("\r\nm=").skip(1).collect();
+    let (i, section) = sections.iter().enumerate().find(|(_, s)| s.starts_with("audio "))?;
+    let direction = section
+        .lines()
+        .filter_map(|l| l.strip_prefix("a="))
+        .find(|a| ["sendrecv", "sendonly", "recvonly", "inactive"].contains(a))
+        .unwrap_or("sendrecv");
+    Some((i as u32, direction.to_string()))
+}
+
+/// The text of the audio m-line's section.
+fn audio_text(sdp: &str) -> String {
+    sdp.split("\r\nm=").find(|s| s.starts_with("audio ")).unwrap_or_default().to_string()
+}
+
+/// True, after printing the skip line, when a GStreamer element the audio tests need is missing.
+fn skip_without_audio_elements(test: &str) -> bool {
+    gst::init().unwrap();
+    let elements = [
+        "webrtcbin",
+        "nicesrc",
+        "rtph264depay",
+        "h264parse",
+        "opusenc",
+        "opusdec",
+        "rtpopuspay",
+        "rtpopusdepay",
+        "audiotestsrc",
+        "audioconvert",
+        "audioresample",
+    ];
+    for f in elements {
+        if gst::ElementFactory::find(f).is_none() {
+            skip(test, Need::GstElements, &format!("GStreamer element `{f}` is missing"));
+            return true;
+        }
+    }
+    false
+}
+
+fn fake_opts(audio: bool, mic: bool, webrtc_media: bool) -> FakeOptions {
+    FakeOptions {
+        janus: fake_kvmd::JanusOptions { audio, mic, ..Default::default() },
+        webrtc_media,
+        ..Default::default()
+    }
+}
+
+/// Logs in, opens a Janus handle, watches with `params` and returns the socket, the handles and the offer SDP.
+async fn watch(fake: &FakeKvmd, params: Value) -> (Ws, Handles, String) {
+    let cookie = login(fake).await;
+    let mut ws = connect(fake, Some(&cookie), true).await.unwrap();
+    let h = open(&mut ws).await;
+    send(&mut ws, msg(&h, "w", json!({"request":"watch","params":params}))).await;
+    assert_eq!(recv(&mut ws).await["janus"], "ack");
+    let ev = recv(&mut ws).await;
+    assert_eq!(ev["plugindata"]["data"]["result"]["status"], "started", "{ev}");
+    assert_eq!(ev["jsep"]["type"], "offer");
+    let offer = ev["jsep"]["sdp"].as_str().unwrap().to_string();
+    (ws, h, offer)
+}
+
+/// Sends `start` with the answer, then trades candidates with the fake until `done` holds; panics after 10 s with
+/// `what()`.
+async fn run_until(
+    ws: &mut Ws,
+    h: &Handles,
+    receiver: &mut Receiver,
+    answer: &str,
+    done: impl Fn() -> bool,
+    what: impl Fn() -> String,
+) {
+    let mut start = msg(h, "s", json!({"request":"start"}));
+    start["jsep"] = json!({"type":"answer","sdp":answer});
+    send(ws, start).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "{}", what());
+        tokio::select! {
+            Some((mline, cand)) = receiver.candidates.recv() => {
+                if !cand.is_empty() {
+                    send(ws, json!({"janus":"trickle","session_id":h.s,"handle_id":h.h,"transaction":"c",
+                        "candidate":{"candidate":cand,"sdpMid":mline.to_string(),"sdpMLineIndex":mline}})).await;
+                }
+            }
+            v = recv(ws) => {
+                let c = &v["candidate"];
+                if v["janus"] == "trickle" && c["completed"] != true {
+                    let mline = c["sdpMLineIndex"].as_u64().unwrap() as u32;
+                    receiver.rx.emit_by_name::<()>("add-ice-candidate", &[&mline, &c["candidate"].as_str().unwrap()]);
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+    }
+}
+
+/// UDP-free: the real offer's audio section has the canned offer's direction for every watch, and carries Opus 111
+/// stereo after the video m-line.
+#[tokio::test(flavor = "multi_thread")]
+async fn real_offer_audio_matches_canned() {
+    if skip_without_audio_elements("real_offer_audio_matches_canned") {
+        return;
+    }
+    // (fake audio, fake mic, watch audio, watch mic) -> expected direction of the audio section.
+    let cases = [
+        ((true, true, true, true), Some("sendrecv")),
+        ((true, true, true, false), Some("sendonly")),
+        ((true, true, false, true), Some("recvonly")),
+        ((true, false, true, true), Some("sendonly")),
+        ((false, true, true, true), Some("recvonly")),
+        ((true, true, false, false), None),
+        ((false, false, true, true), None),
+    ];
+    for ((fa, fm, wa, wm), want) in cases {
+        let params = json!({"audio": wa, "mic": wm, "camera": false});
+        let mut directions = Vec::new();
+        for real in [true, false] {
+            let fake = FakeKvmd::start(fake_opts(fa, fm, real)).await.unwrap();
+            let (_ws, _h, offer) = watch(&fake, params.clone()).await;
+            assert!(offer.contains("\r\nm=video "), "{offer}");
+            if real {
+                if want.is_some() {
+                    let audio = audio_text(&offer);
+                    assert!(audio.contains("OPUS/48000/2"), "case {:?}: {audio}", (fa, fm, wa, wm));
+                    // Bundled after video: port 0 with `a=bundle-only`.
+                    assert!(audio.contains(" UDP/TLS/RTP/SAVPF 111\r\n"), "{audio}");
+                    assert!(offer.find("m=video").unwrap() < offer.find("m=audio").unwrap(), "{offer}");
+                }
+                assert!(!offer.contains("a=candidate"), "the offer carries no candidates: {offer}");
+            }
+            directions.push(audio_section(&offer).map(|(_, d)| d));
+        }
+        let want = want.map(str::to_string);
+        assert_eq!(directions, vec![want.clone(), want], "case {:?}", (fa, fm, wa, wm));
+    }
+}
+
+/// UDP-free (preflight A6): a mic pad requested after the remote offer is set takes the offer's audio m-line, so
+/// the answer sends on it: `sendrecv` against a `sendrecv` offer, `sendonly` against `recvonly`. The fake accepts
+/// the answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn mic_pad_after_remote_offer_answers_on_the_audio_line() {
+    if skip_without_audio_elements("mic_pad_after_remote_offer_answers_on_the_audio_line") {
+        return;
+    }
+    for ((fa, fm), offered, answered) in
+        [((true, true), "sendrecv", "sendrecv"), ((false, true), "recvonly", "sendonly")]
+    {
+        let fake = FakeKvmd::start(fake_opts(fa, fm, true)).await.unwrap();
+        let (mut ws, h, offer) = watch(&fake, json!({"audio": fa, "mic": fm, "camera": false})).await;
+        assert_eq!(audio_section(&offer).map(|(_, d)| d).as_deref(), Some(offered), "{offer}");
+        let receiver = Receiver::new();
+        let answer = receiver.answer_with(&offer, true);
+        let (mline, direction) = audio_section(&answer).expect("the answer has an audio section");
+        assert_eq!((mline, direction.as_str()), (1, answered), "{answer}");
+        assert!(audio_text(&answer).contains("OPUS/48000"), "{answer}");
+        let mut start = msg(&h, "s", json!({"request":"start"}));
+        start["jsep"] = json!({"type":"answer","sdp":answer});
+        send(&mut ws, start).await;
+        assert_eq!(recv(&mut ws).await["janus"], "ack");
+        assert_eq!(recv(&mut ws).await["plugindata"]["data"]["result"]["status"], "started");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn receiver_gets_opus_audio_over_webrtc() {
+    if skip_without_audio_elements("receiver_gets_opus_audio_over_webrtc") {
+        return;
+    }
+    if fake_kvmd::netcheck::skip_without_self_udp("receiver_gets_opus_audio_over_webrtc") {
+        return;
+    }
+    let fake = FakeKvmd::start(fake_opts(true, false, true)).await.unwrap();
+    let (mut ws, h, offer) = watch(&fake, json!({"audio": true, "mic": false, "camera": false})).await;
+    let (mut receiver, seen) = receiver_with_audio();
+    let answer = receiver.answer(&offer);
+    let samples = || seen.samples.load(Ordering::SeqCst);
+    run_until(&mut ws, &h, &mut receiver, &answer, || samples() >= 10, || format!("only {} audio samples", samples()))
+        .await;
+    let caps = seen.first_caps.lock().unwrap().clone().expect("the first sample has caps");
+    let s = caps.structure(0).unwrap();
+    assert_eq!(s.get::<i32>("rate").unwrap(), 48000, "{caps}");
+    assert_eq!(s.get::<i32>("channels").unwrap(), 2, "{caps}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fake_counts_mic_buffers() {
+    if skip_without_audio_elements("fake_counts_mic_buffers") {
+        return;
+    }
+    if fake_kvmd::netcheck::skip_without_self_udp("fake_counts_mic_buffers") {
+        return;
+    }
+    let fake = FakeKvmd::start(fake_opts(false, true, true)).await.unwrap();
+    let (mut ws, h, offer) = watch(&fake, json!({"audio": false, "mic": true, "camera": false})).await;
+    let mut receiver = Receiver::new();
+    let answer = receiver.answer_with(&offer, true);
+    run_until(
+        &mut ws,
+        &h,
+        &mut receiver,
+        &answer,
+        || fake.mic_buffers() >= 10,
+        || format!("the fake counted {} mic buffers", fake.mic_buffers()),
+    )
+    .await;
 }

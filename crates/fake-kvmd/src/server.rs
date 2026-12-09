@@ -617,6 +617,7 @@ impl FakeKvmd {
             aus: Arc::new(aus.clone()),
             fps: opts.fps.max(1),
             paused: video_paused.clone(),
+            mic_buffers: Arc::default(),
         });
         let shared = Arc::new(Shared {
             auth: opts.auth.clone(),
@@ -730,6 +731,11 @@ impl FakeKvmd {
     /// Number of `key_required` plugin requests received on `/janus/ws`.
     pub fn janus_key_requests(&self) -> usize {
         self.shared.janus.key_requests.load(Ordering::SeqCst)
+    }
+
+    /// Number of microphone buffers the real WebRTC sender decoded from clients (the `webrtc` feature).
+    pub fn mic_buffers(&self) -> usize {
+        self.shared.janus.media.as_ref().map_or(0, |m| m.mic_buffers.load(Ordering::SeqCst))
     }
 
     /// Sends Janus's unsolicited `hangup` for the current handle on every open `/janus/ws` socket.
