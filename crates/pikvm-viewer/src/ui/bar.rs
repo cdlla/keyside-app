@@ -455,6 +455,10 @@ impl CommandBar {
         let items = self.device_items.borrow();
         let buttons = [(&self.power, &POWER_LOOK), (&self.drive, &DRIVE_LOOK), (&self.gpio, &GPIO_LOOK)];
         for ((button, look), state) in buttons.into_iter().zip(items.iter()) {
+            if *state == ItemState::Hidden {
+                // Close an open menu first: `any_open` then doesn't depend on GTK closing it on unmap.
+                button.popdown();
+            }
             button.set_visible(*state != ItemState::Hidden);
             button.set_sensitive(*state == ItemState::Enabled);
             let tooltip = match state {
