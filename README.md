@@ -6,14 +6,13 @@ Free and open source. If it saves you time, you can [buy me a coffee](https://bu
 
 ## Screenshots
 
-<!-- OWNER-TODO: screenshot -->
-![The viewer showing a remote desktop with the command bar](docs/screenshots/viewer.png)
+![The viewer showing a remote desktop, with the command bar at the top](docs/screenshots/viewer.png)
 
-<!-- OWNER-TODO: screenshot -->
 ![The Keys menu open on the command bar](docs/screenshots/command-bar.png)
 
-<!-- OWNER-TODO: screenshot -->
-![The Power, Drive and GPIO menus](docs/screenshots/device-controls.png)
+![The Mass storage dialog listing the images on the PiKVM](docs/screenshots/device-controls.png)
+
+The screenshots show a made-up desktop served by the test server; [`docs/screenshots/README.md`](docs/screenshots/README.md) says how to regenerate them.
 
 ## Install
 

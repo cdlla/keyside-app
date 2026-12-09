@@ -307,6 +307,22 @@ async fn fake_snapshot_jpeg_or_503() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn fake_mjpeg_image_is_the_snapshot() {
+    let image = fake_kvmd::testdata("mjpeg/frame-03.jpg");
+    let d = Dev::start(FakeOptions { mjpeg_image: Some(image.clone()), ..Default::default() }).await;
+    let (status, body) = d.request(Method::GET, "/api/streamer/snapshot", true).await;
+    assert_eq!(status, 200);
+    assert_eq!(body, std::fs::read(image).unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fake_set_msd_images_replaces_the_list() {
+    let d = Dev::start(Default::default()).await;
+    d.fake.set_msd_images(&[("b.iso", 10), ("a.img", 20)]);
+    assert_eq!(d.fake.msd_images(), ["a.img", "b.iso"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn fake_device_routes_need_cookie() {
     let d = Dev::start(Default::default()).await;
     for path in [

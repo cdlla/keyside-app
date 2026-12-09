@@ -43,22 +43,20 @@
     <color type="primary" scheme_preference="light">#eceff1</color>
     <color type="primary" scheme_preference="dark">#263238</color>
   </branding>
-  <!-- OWNER-TODO: screenshots (Flathub requires at least one)
   <screenshots>
     <screenshot type="default">
-      <caption>The viewer with the command bar</caption>
-      <image>https://raw.githubusercontent.com/cdlla/pikvm-viewer/main/docs/screenshots/viewer.png</image>
+      <caption>The viewer showing a remote desktop, with the command bar at the top</caption>
+      <image type="source" width="2560" height="1600">https://raw.githubusercontent.com/cdlla/pikvm-viewer/main/docs/screenshots/viewer.png</image>
     </screenshot>
     <screenshot>
-      <caption>The command bar</caption>
-      <image>https://raw.githubusercontent.com/cdlla/pikvm-viewer/main/docs/screenshots/command-bar.png</image>
+      <caption>The Keys menu: key combinations to send to the remote machine</caption>
+      <image type="source" width="2560" height="1600">https://raw.githubusercontent.com/cdlla/pikvm-viewer/main/docs/screenshots/command-bar.png</image>
     </screenshot>
     <screenshot>
-      <caption>Device controls</caption>
-      <image>https://raw.githubusercontent.com/cdlla/pikvm-viewer/main/docs/screenshots/device-controls.png</image>
+      <caption>The Mass storage dialog: the PiKVM's virtual drive and its images</caption>
+      <image type="source" width="2560" height="1600">https://raw.githubusercontent.com/cdlla/pikvm-viewer/main/docs/screenshots/device-controls.png</image>
     </screenshot>
   </screenshots>
-  -->
   <releases>
     <release version="0.1.0" date="2026-12-09">
       <description>

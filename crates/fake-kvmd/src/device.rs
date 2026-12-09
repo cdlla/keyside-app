@@ -783,6 +783,20 @@ impl DeviceModel {
 
     // ------------------------------------------------------------------ Simulation and inspection
 
+    pub(crate) fn set_msd_images(&mut self, images: &[(&str, u64)]) {
+        let Some(msd) = &mut self.msd else { return };
+        msd.images = images
+            .iter()
+            .map(|&(name, size)| {
+                let writable = !name.to_lowercase().ends_with(".iso");
+                (name.to_string(), Image { size, writable, removable: true, complete: true })
+            })
+            .collect();
+        if msd.image.as_ref().is_some_and(|n| !msd.images.contains_key(n)) {
+            (msd.image, msd.connected) = (None, false);
+        }
+    }
+
     pub(crate) fn set_atx_leds(&mut self, power: bool, hdd: bool) {
         (self.atx.power, self.atx.hdd) = (power, hdd);
     }

@@ -15,6 +15,9 @@ struct Args {
     /// H.264 clip to serve.
     #[arg(long)]
     clip: Option<PathBuf>,
+    /// A JPEG to serve as a static screen on the MJPEG stream and the snapshot, instead of the test frames.
+    #[arg(long)]
+    mjpeg_image: Option<PathBuf>,
     #[arg(long, default_value = "admin")]
     user: String,
     #[arg(long, default_value = "admin")]
@@ -68,6 +71,7 @@ async fn main() -> anyhow::Result<()> {
         cert_dir: Some(args.cert_dir),
         auth: Some(FakeAuth { user: args.user, password: args.password, totp: args.totp }),
         clip: args.clip.unwrap_or_else(|| testdata("clip-240p.h264")),
+        mjpeg_image: args.mjpeg_image,
         mouse_absolute: !args.relative_mouse,
         atx: !args.no_atx,
         msd: !args.no_msd,

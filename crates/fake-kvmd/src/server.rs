@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use anyhow::Context;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::DefaultBodyLimit;
@@ -58,6 +59,9 @@ pub struct FakeOptions {
     pub ws_delay: Duration,
     /// Whether `/streamer/stream` parts carry `Content-Length`. Default true.
     pub mjpeg_content_length: bool,
+    /// A JPEG served as the only frame of `/streamer/stream` and `/api/streamer/snapshot` (a static screen).
+    /// `None`: the test frames in `testdata/mjpeg/`.
+    pub mjpeg_image: Option<PathBuf>,
     /// Whether `/api/ws` `streamer` events report `features.h264`. Default true.
     pub features_h264: bool,
     /// Fake Janus switches.
@@ -106,6 +110,7 @@ impl Default for FakeOptions {
             source_online: true,
             ws_delay: std::time::Duration::ZERO,
             mjpeg_content_length: true,
+            mjpeg_image: None,
             features_h264: true,
             janus: JanusOptions::default(),
             offer_sdp: None,
@@ -354,7 +359,7 @@ async fn msd_write(
     json_reply(200, &guard.end())
 }
 
-/// The current frame (the first test JPEG), or 503 while the source is offline.
+/// The current frame (the first test JPEG, or the `mjpeg_image`), or 503 while the source is offline.
 async fn snapshot(State(sh): State<Arc<Shared>>, method: Method, uri: Uri, headers: HeaderMap) -> Response {
     record_device_request(&sh, &method, &uri);
     if !sh.authorized(&headers) {
@@ -660,7 +665,10 @@ impl FakeKvmd {
             device_requests: Mutex::new(Vec::new()),
             ws_delay: opts.ws_delay,
             ws_loop: opts.ws_loop,
-            jpegs: load_jpegs()?,
+            jpegs: match &opts.mjpeg_image {
+                Some(path) => vec![std::fs::read(path).with_context(|| format!("reading {}", path.display()))?],
+                None => load_jpegs()?,
+            },
             mjpeg_content_length: opts.mjpeg_content_length,
             mjpeg_clients: AtomicUsize::new(0),
             state_tx: tokio::sync::broadcast::channel(16).0,
@@ -814,6 +822,12 @@ impl FakeKvmd {
     /// Broadcasts `json` as is on every open `/api/ws`, for partial-diff tests.
     pub fn send_event(&self, json: &str) {
         let _ = self.shared.state_tx.send(json.to_string());
+    }
+
+    /// Replaces the images on the mass storage drive with complete, removable ones of the given names and sizes
+    /// (an `.iso` is read-only, like kvmd's), and broadcasts `msd`. Ejects the drive's image if it is gone.
+    pub fn set_msd_images(&self, images: &[(&str, u64)]) {
+        self.shared.with_device(|m| m.set_msd_images(images));
     }
 
     /// Sets the ATX power and HDD LEDs, as the host would, and broadcasts `atx` if they changed.
