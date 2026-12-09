@@ -684,6 +684,8 @@ impl Supervisor {
                     Cmd::Keyframe => video.keyframe(),
                     Cmd::SetStream(mode) => video.set_stream(mode, &env).await,
                     Cmd::WebRtc(leg, msg) => video.webrtc(leg, msg),
+                    // Same value: no restart, so no blink.
+                    Cmd::SetAudio(on) if on == env.audio => tracing::debug!("sound unchanged"),
                     Cmd::SetAudio(on) => {
                         tracing::info!("sound {}", if on { "on" } else { "off" });
                         self.cfg.audio = on;

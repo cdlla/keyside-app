@@ -330,10 +330,15 @@ impl Video {
         self.restart(env).await;
     }
 
-    /// Turns the microphone on or off by restarting the running WebRTC leg; ignored on other kinds.
+    /// Turns the microphone on or off by restarting the running WebRTC leg; ignored on other kinds, and when the
+    /// mic is already `on` (no restart, so no blink).
     pub async fn set_mic(&mut self, on: bool, env: &LegEnv) {
         if !self.on_webrtc() {
             tracing::debug!("mic ignored: not WebRTC");
+            return;
+        }
+        if self.mic == on {
+            tracing::debug!("mic unchanged");
             return;
         }
         self.mic = on;

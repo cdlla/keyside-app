@@ -999,14 +999,44 @@ async fn restart_is_not_a_failure() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mic_is_cleared_by_a_retry() {
-    // `fast()` fails an unanswered WebRTC leg after 1 s; fixed WebRTC then retries the same kind.
+    // The viewer's peer gives up on the mic leg; fixed WebRTC then retries the same kind after the back-off.
     let (f, ep, pin) = common::start(av_fake(Default::default())).await;
-    let (h, rec, _sink) = spawn(with_mode(&ep, &pin, StreamMode::WebRtc));
+    let (h, rec, _sink) = spawn(unanswered(with_mode(&ep, &pin, StreamMode::WebRtc)));
     rec.wait_for(offer_for(webrtc_leg(&rec, 1).await), secs(5)).await;
     h.set_mic(true);
     let second = webrtc_leg(&rec, 2).await;
     assert_eq!(sent_of(&rec, second).await, AvRequest { audio: false, mic: true });
+    h.webrtc_failed(second, "ICE failed".into());
     rec.wait_for(failed, secs(5)).await;
     webrtc_leg(&rec, 3).await;
     assert_eq!(wait_watches(&f, 3).await[1..], [(false, true), (false, false)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_audio_to_the_same_value_does_not_restart() {
+    let (f, ep, pin) = common::start(av_fake(Default::default())).await;
+    let (h, rec, _sink) = spawn(unanswered(with_mode(&ep, &pin, StreamMode::WebRtc)));
+    sent_of(&rec, webrtc_leg(&rec, 1).await).await;
+    h.set_audio(false);
+    // Commands run in order: once the `true` restart is seen, the `false` before it was handled.
+    h.set_audio(true);
+    sent_of(&rec, webrtc_leg(&rec, 2).await).await;
+    h.set_audio(true);
+    tokio::time::sleep(ms(300)).await;
+    assert_eq!(rec.count(starting(StreamKind::WebRtc)), 2);
+    assert_eq!(watches(&f), vec![(false, false), (true, false)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_mic_to_the_same_value_does_not_restart() {
+    let (f, ep, pin) = common::start(av_fake(Default::default())).await;
+    let (h, rec, _sink) = spawn(unanswered(with_mode(&ep, &pin, StreamMode::WebRtc)));
+    sent_of(&rec, webrtc_leg(&rec, 1).await).await;
+    h.set_mic(false);
+    h.set_mic(true);
+    sent_of(&rec, webrtc_leg(&rec, 2).await).await;
+    h.set_mic(true);
+    tokio::time::sleep(ms(300)).await;
+    assert_eq!(rec.count(starting(StreamKind::WebRtc)), 2);
+    assert_eq!(watches(&f), vec![(false, false), (false, true)]);
 }
