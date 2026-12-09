@@ -1,0 +1,46 @@
+id: io.github.pikvm_viewer.PikvmViewer
+runtime: org.gnome.Platform
+runtime-version: '49'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: pikvm-viewer
+finish-args:
+  - --share=network
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --talk-name=org.freedesktop.secrets
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+modules:
+  - name: libnice
+    buildsystem: meson
+    config-opts:
+      - -Dgstreamer=enabled
+      - -Dgupnp=disabled
+      - -Dexamples=disabled
+      - -Dtests=disabled
+      - -Dintrospection=disabled
+    sources:
+      - type: archive
+        url: https://libnice.freedesktop.org/releases/libnice-0.1.22.tar.gz
+        # computed locally 2026-12-09 from the URL above; verify upstream before submission
+        sha256: a5f724cf09eae50c41a7517141d89da4a61ec9eaca32da4a0073faed5417ad7e
+  - name: pikvm-viewer
+    buildsystem: simple
+    build-options:
+      env:
+        CARGO_HOME: /run/build/pikvm-viewer/cargo
+    build-commands:
+      - cargo --offline fetch --manifest-path Cargo.toml --verbose
+      - cargo --offline build --release -p pikvm-viewer
+      - install -Dm755 target/release/pikvm-viewer /app/bin/pikvm-viewer
+      - install -Dm644 data/io.github.pikvm_viewer.PikvmViewer.desktop /app/share/applications/io.github.pikvm_viewer.PikvmViewer.desktop
+      - install -Dm644 data/io.github.pikvm_viewer.PikvmViewer.metainfo.xml /app/share/metainfo/io.github.pikvm_viewer.PikvmViewer.metainfo.xml
+      - install -Dm644 crates/pikvm-viewer/resources/icons/scalable/apps/io.github.pikvm_viewer.PikvmViewer.svg /app/share/icons/hicolor/scalable/apps/io.github.pikvm_viewer.PikvmViewer.svg
+    sources:
+      - type: dir
+        path: ../..
+      - cargo-sources.json

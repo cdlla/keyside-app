@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.pikvm_viewer.PikvmViewer</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <name>PiKVM Viewer</name>
+  <summary>View and control computers through a PiKVM</summary>
+  <description>
+    <p>
+      PiKVM Viewer is a native viewer for PiKVM. It shows the H.264 video
+      stream and sends keyboard and mouse input to the remote computer
+      without a browser.
+    </p>
+    <p>
+      It offers three stream modes and a set of device controls:
+    </p>
+    <ul>
+      <li>Direct H.264, WebRTC and MJPEG streams</li>
+      <li>A command bar with key combinations, macros and paste-as-typing</li>
+      <li>Power, mass-storage and GPIO controls</li>
+      <li>Pinned certificates, with passwords kept in the system keyring</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.pikvm_viewer.PikvmViewer.desktop</launchable>
+  <developer id="OWNER-TODO">
+    <name>pikvm-viewer contributors</name>
+  </developer>
+  <url type="homepage">https://github.com/OWNER-TODO/pikvm-viewer</url>
+  <url type="vcs-browser">https://github.com/OWNER-TODO/pikvm-viewer</url>
+  <url type="bugtracker">https://github.com/OWNER-TODO/pikvm-viewer/issues</url>
+  <content_rating type="oars-1.1"/>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+    <control>touch</control>
+  </supports>
+  <branding>
+    <color type="primary" scheme_preference="light">#eceff1</color>
+    <color type="primary" scheme_preference="dark">#263238</color>
+  </branding>
+  <!-- OWNER-TODO: screenshots (Flathub requires at least one)
+  <screenshots>
+    <screenshot type="default">
+      <caption>The viewer with the command bar</caption>
+      <image>https://raw.githubusercontent.com/OWNER-TODO/pikvm-viewer/main/docs/screenshots/viewer.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>The command bar</caption>
+      <image>https://raw.githubusercontent.com/OWNER-TODO/pikvm-viewer/main/docs/screenshots/command-bar.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Device controls</caption>
+      <image>https://raw.githubusercontent.com/OWNER-TODO/pikvm-viewer/main/docs/screenshots/device-controls.png</image>
+    </screenshot>
+  </screenshots>
+  -->
+  <releases>
+    <release version="0.1.0" date="2026-12-09">
+      <description>
+        <p>First public preview.</p>
+      </description>
+    </release>
+  </releases>
+</component>

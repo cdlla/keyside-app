@@ -1,0 +1,33 @@
+# Flatpak packaging
+
+Manifest: `io.github.pikvm_viewer.PikvmViewer.yml`. It builds against the GNOME 49 runtime, with the Rust SDK extension, and builds libnice itself (the runtime lacks `nicesrc` and `nicesink`, which WebRTC needs).
+
+## Prerequisites
+
+Install these yourself; nothing here installs them:
+
+- `flatpak` and `flatpak-builder`
+- the GNOME 49 platform and SDK, and the Rust extension:
+  `flatpak install flathub org.gnome.Platform//49 org.gnome.Sdk//49 org.freedesktop.Sdk.Extension.rust-stable//49`
+- Python 3 with `aiohttp` and `tomlkit`, for the cargo sources generator
+
+## Build and run
+
+From the repository root:
+
+```sh
+./packaging/flatpak/update-cargo-sources.sh
+flatpak-builder --user --install --force-clean packaging/flatpak/build-dir packaging/flatpak/io.github.pikvm_viewer.PikvmViewer.yml
+flatpak run io.github.pikvm_viewer.PikvmViewer --add work --host HOST --user USER
+flatpak run io.github.pikvm_viewer.PikvmViewer
+```
+
+`update-cargo-sources.sh` downloads `flatpak-cargo-generator.py` at a pinned commit and writes `cargo-sources.json` from `Cargo.lock`. That file is generated and gitignored; regenerate it whenever `Cargo.lock` changes.
+
+Inside the sandbox the profiles live in the Flatpak's own config directory, so add them with `flatpak run ... --add` as above.
+
+## Notes
+
+- H.264 decoding: the runtime decodes H.264 through the `openh264` extension (downloaded from Cisco at install time) or the `ffmpeg-full` extension. The viewer falls back from `avdec_h264` to `openh264dec`. Which one your runtime provides is not confirmed.
+- Bumping the runtime: change `runtime-version` (and the `sdk-extensions` branch to match), rebuild, and check that libnice is still needed.
+- The libnice `sha256` was computed locally; verify it against upstream before submitting to Flathub.
