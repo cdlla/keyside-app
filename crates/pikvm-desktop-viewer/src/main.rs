@@ -15,7 +15,7 @@ use pikvm_desktop_viewer::runtime::start_runtime;
 use pikvm_desktop_viewer::secrets::{KeyringStore, MemoryStore, SecretStore};
 use pikvm_desktop_viewer::ui::chooser::{ProfilesEnv, present_profiles};
 use pikvm_desktop_viewer::ui::icons;
-use pikvm_desktop_viewer::ui::open_viewers::OpenViewers;
+use pikvm_desktop_viewer::ui::open_viewers::{OpenViewers, close_windows};
 use pikvm_desktop_viewer::ui::viewer::Viewer;
 use pikvm_desktop_viewer::video;
 
@@ -169,9 +169,7 @@ fn main() -> ExitCode {
             if windows.is_empty() {
                 app.quit();
             }
-            for w in windows {
-                w.close();
-            }
+            close_windows(&windows);
         });
     }
     app.add_action(&quit);

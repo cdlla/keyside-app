@@ -687,6 +687,23 @@ pub mod widget_checks {
         done(tag, &w);
     }
 
+    /// Quit closes a window even while it shows a dialog, which libadwaita would close instead of the window.
+    pub fn quit_closes_windows_with_dialogs_open() {
+        let tag = "quit";
+        let (env, _, _) = env(tag, &[profile(OFFICE)]);
+        let w = window(&env);
+        w.add_dialog().present(&w.window);
+        remove_alert(OFFICE).present(Some(&w.window));
+        let plain = adw::Window::new();
+        WidgetExt::realize(&plain);
+        remove_alert(OFFICE).present(Some(&plain));
+        crate::ui::open_viewers::close_windows(&[w.window.clone().upcast(), plain.clone().upcast()]);
+        assert!(is_destroyed(&w.window));
+        assert!(is_destroyed(&plain));
+        assert!(w.window.visible_dialog().is_none());
+        done(tag, &w);
+    }
+
     pub fn remove_alert_copy() {
         let a = remove_alert("R&D <lab>");
         assert_eq!(a.heading().as_deref(), Some("Remove \"R&D <lab>\"?"));

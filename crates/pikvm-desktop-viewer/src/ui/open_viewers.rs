@@ -5,7 +5,7 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
-use gtk::prelude::*;
+use adw::prelude::*;
 use gtk::{gio, glib};
 
 struct Entry {
@@ -130,6 +130,37 @@ pub(crate) fn on_destroyed(window: &impl IsA<gtk::Window>, f: impl FnOnce() + 's
         }
     });
     *handler.borrow_mut() = Some(id);
+}
+
+/// Closes `windows` as Quit does. Each window's own close handling still runs, and may keep it open (a viewer asks
+/// first during an upload).
+pub fn close_windows(windows: &[gtk::Window]) {
+    for w in windows {
+        close_with_dialogs(w);
+    }
+}
+
+/// Closes `window` after force-closing its open dialogs: libadwaita turns a window close into closing its dialog.
+pub fn close_with_dialogs(window: &gtk::Window) {
+    let visible = || {
+        if let Some(w) = window.downcast_ref::<adw::ApplicationWindow>() {
+            w.visible_dialog()
+        } else if let Some(w) = window.downcast_ref::<adw::Window>() {
+            w.visible_dialog()
+        } else {
+            None
+        }
+    };
+    let mut last: Option<adw::Dialog> = None;
+    while let Some(d) = visible() {
+        // A dialog still shown after its force close would loop forever.
+        if last.as_ref() == Some(&d) {
+            break;
+        }
+        d.force_close();
+        last = Some(d);
+    }
+    window.close();
 }
 
 /// Checks run by `tests/gtk_widgets.rs` on the main thread.
