@@ -151,6 +151,7 @@ pub type DeviceDone = Box<dyn FnOnce(Result<(), Error>) + Send>;
 pub type SnapshotDone = Box<dyn FnOnce(Result<u64, Error>) + Send>;
 
 /// Cancels an upload started with `SessionHandle::upload_image` when `cancel()`ed or dropped.
+#[must_use = "dropping an UploadCancel cancels the upload"]
 pub struct UploadCancel(Option<oneshot::Sender<()>>);
 
 impl UploadCancel {

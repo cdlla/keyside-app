@@ -167,6 +167,7 @@ async fn upload_large_sparse_file_streams_intact() {
     let calls = progress.calls();
     assert!(calls.iter().any(|&(_, total)| total == SIZE), "{calls:?}");
     assert_eq!(calls.last(), Some(&(SIZE, SIZE)));
+    assert_eq!(calls.iter().filter(|&&c| c == (SIZE, SIZE)).count(), 1, "{calls:?}");
     assert!(calls.iter().all(|&(sent, total)| sent <= total), "{calls:?}");
 
     // `activate=1` selected it.
@@ -243,10 +244,26 @@ async fn upload_file_shrinking_fails() {
     progress.wait_first().await;
     std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(MIB).unwrap();
     let r = outcome(rx, secs(10)).await;
-    assert!(r.is_err(), "{r:?}");
+    assert!(matches!(&r, Err(Error::LocalFile(m)) if m == "the file changed while uploading"), "{r:?}");
     wait_until(|| fake.uploads().first().is_some_and(|u| u.removed), secs(5)).await;
     assert!(!fake.msd_images().contains(&"shrinking.img".to_string()));
     remove_scratch(&path);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_unreadable_file_reports_the_read_error() {
+    let (_fake, h, _rec) = start(Default::default()).await;
+    // A directory opens, has a size, and fails every read.
+    let path = sparse_file("unreadable", 16);
+    let dir = path.parent().unwrap().to_path_buf();
+    let (_cancel, rx) = upload(&h, dir.clone(), "dir.img", &Progress::default());
+    let r = outcome(rx, secs(5)).await;
+    remove_scratch(&path);
+    assert!(matches!(&r, Err(Error::LocalFile(m)) if !m.is_empty()), "{r:?}");
+
+    let (_cancel, rx) = upload(&h, dir.join("missing.img"), "missing.img", &Progress::default());
+    let r = outcome(rx, secs(5)).await;
+    assert!(matches!(&r, Err(Error::LocalFile(_))), "{r:?}");
 }
 
 fn closed_port() -> u16 {

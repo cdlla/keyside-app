@@ -1,5 +1,6 @@
 //! Minimal HTTPS/1.1 request over a pinned TLS connection.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -116,7 +117,8 @@ pub async fn https_stream(
 }
 
 /// `POST` of a streamed `body` of exactly `len` bytes on a fresh connection, with `Content-Length: len`.
-/// Connecting is bounded by `EXCHANGE_TIMEOUT`; once the whole body is sent, the reply by `reply_timeout`.
+/// Connecting is bounded by `EXCHANGE_TIMEOUT`; once the whole body is sent, the reply by `reply_timeout`. An error
+/// from `body` fails the upload with `Error::LocalFile` carrying its message.
 pub async fn https_upload<S>(
     ep: &Endpoint,
     pin: &Fingerprint,
@@ -154,13 +156,21 @@ where
     if len == 0 {
         fire();
     }
+    // hyper reports a body error only as "error from user's Body stream"; its message is kept here.
+    let body_error: Arc<Mutex<Option<String>>> = Arc::default();
+    let seen_error = body_error.clone();
     let mut count = 0u64;
     let body = body.map(move |item| {
-        if let Some(data) = item.as_ref().ok().and_then(|f| f.data_ref()) {
-            count += data.len() as u64;
-            if count >= len {
-                fire();
+        match &item {
+            Ok(f) => {
+                if let Some(data) = f.data_ref() {
+                    count += data.len() as u64;
+                    if count >= len {
+                        fire();
+                    }
+                }
             }
+            Err(e) => *seen_error.lock().unwrap() = Some(e.to_string()),
         }
         item
     });
@@ -188,7 +198,10 @@ where
             Some(r) => r,
             None => response.await,
         }
-        .map_err(|e| Error::Unreachable(e.to_string()))?;
+        .map_err(|e| match body_error.lock().unwrap().take() {
+            Some(msg) => Error::LocalFile(msg),
+            None => Error::Unreachable(e.to_string()),
+        })?;
         read_reply(resp, true).await
     };
     timeout(reply_timeout, reply).await.map_err(|_| Error::Unreachable("timed out".into()))?

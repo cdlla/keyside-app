@@ -389,8 +389,8 @@ pub fn file_body(
 }
 
 /// Uploads `req.path` as `req.name` through `/api/msd/write`, streaming it from disk. `progress` gets the bytes
-/// handed to the connection at most every `UPLOAD_PROGRESS_EVERY` while they change, and `(size, size)` once on
-/// success. A message on `cancel` (or its sender being dropped) drops the connection, so kvmd removes the
+/// handed to the connection at most every `UPLOAD_PROGRESS_EVERY` while they change, and ends with `(size, size)`
+/// once on success. A file that can't be read, or ends before its size at open, fails with `Error::LocalFile`. A message on `cancel` (or its sender being dropped) drops the connection, so kvmd removes the
 /// partial image, and returns `Error::Cancelled`.
 pub async fn upload(
     ep: &Endpoint,
@@ -400,7 +400,7 @@ pub async fn upload(
     progress: UploadProgress,
     cancel: oneshot::Receiver<()>,
 ) -> Result<(), Error> {
-    let io = |e: std::io::Error| Error::Protocol(format!("{}: {e}", req.path.display()));
+    let io = |e: std::io::Error| Error::LocalFile(e.to_string());
     let file = tokio::fs::File::open(&req.path).await.map_err(io)?;
     let size = file.metadata().await.map_err(io)?.len();
     let sent = Arc::new(AtomicU64::new(0));
@@ -442,7 +442,9 @@ pub async fn upload(
     };
     match reply.status {
         200 => {
-            progress(size, size);
+            if reported != size {
+                progress(size, size);
+            }
             Ok(())
         }
         status => Err(reply_error(status, &reply.body)),

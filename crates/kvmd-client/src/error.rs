@@ -27,4 +27,7 @@ pub enum Error {
     Unavailable,
     #[error("cancelled")]
     Cancelled,
+    /// A local file could not be read, or changed while it was being sent.
+    #[error("{0}")]
+    LocalFile(String),
 }
