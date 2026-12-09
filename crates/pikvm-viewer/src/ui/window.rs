@@ -17,6 +17,15 @@ use crate::ui::viewer::BarUse;
 /// Spec section 6 copy.
 const RELATIVE_MOUSE_BANNER: &str = "The PiKVM mouse is in relative mode. Switch it to absolute mode in the PiKVM web UI (System menu) to control the pointer.";
 
+/// The relative-mouse banner's text and button label: with a button when the mouse can be switched to `usb`.
+pub fn relative_mouse_banner(can_switch: bool) -> (&'static str, Option<&'static str>) {
+    if can_switch {
+        ("The PiKVM mouse is in relative mode, so the pointer can't follow yours.", Some("Use absolute"))
+    } else {
+        (RELATIVE_MOUSE_BANNER, None)
+    }
+}
+
 const CSS: &str = ".video-area { background: black; }\n\
     .status-card { background: rgba(0, 0, 0, 0.75); color: white; border-radius: 12px; padding: 16px 24px; }";
 
@@ -556,9 +565,17 @@ impl ViewerWindow {
         }
     }
 
-    /// Shows or hides the relative-mouse banner.
-    pub fn set_relative_mouse_banner(&self, on: bool) {
+    /// Shows or hides the relative-mouse banner; with a "Use absolute" button when `can_switch`.
+    pub fn set_relative_mouse_banner(&self, on: bool, can_switch: bool) {
+        let (title, button) = relative_mouse_banner(can_switch);
+        self.banner.set_title(title);
+        self.banner.set_button_label(button);
         self.banner.set_revealed(on);
+    }
+
+    /// Calls `f` when the relative-mouse banner's "Use absolute" button is pressed.
+    pub fn on_use_absolute(&self, f: impl Fn() + 'static) {
+        self.banner.connect_button_clicked(move |_| f());
     }
 
     /// Calls `f` with the mode picked in the Stream menu. The radio state doesn't change until `set_stream_state`.
@@ -683,6 +700,21 @@ impl ViewerWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_mouse_banner_copy() {
+        assert_eq!(
+            relative_mouse_banner(true),
+            ("The PiKVM mouse is in relative mode, so the pointer can't follow yours.", Some("Use absolute"))
+        );
+        assert_eq!(
+            relative_mouse_banner(false),
+            (
+                "The PiKVM mouse is in relative mode. Switch it to absolute mode in the PiKVM web UI (System menu) to control the pointer.",
+                None
+            )
+        );
+    }
 
     #[test]
     fn at_edge_per_position() {

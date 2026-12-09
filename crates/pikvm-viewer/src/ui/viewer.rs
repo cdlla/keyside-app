@@ -2,7 +2,7 @@
 
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +10,7 @@ use adw::prelude::*;
 use gtk::gdk;
 use gtk::{gio, glib};
 use kvmd_client::auth::{Credentials, Password};
-use kvmd_client::device::DeviceCall;
+use kvmd_client::device::{DeviceCall, HidParams};
 use kvmd_client::hid::event::InputEvent;
 use kvmd_client::hid::tracker::PressedTracker;
 use kvmd_client::proto::kvmd::HidState;
@@ -23,6 +23,7 @@ use crate::profiles::{Profile, ProfileStore};
 use crate::secrets::SecretStore;
 use crate::ui::device::{DeviceSnapshot, device_error, device_view};
 use crate::ui::keys::{Playback, playable_schedule};
+use crate::ui::settings::SettingsDialog;
 use crate::ui::status::StreamUiState;
 use crate::ui::window::ViewerWindow;
 use crate::video::{SinkMode, VideoPipeline, local_support};
@@ -195,6 +196,8 @@ pub struct Viewer {
     device_listeners: RefCell<Vec<DeviceListener>>,
     /// System → Device settings…, enabled while there are settings to show.
     device_settings: gio::SimpleAction,
+    /// The open Device settings dialog, refreshed with the device state; dead while it is closed.
+    pub(crate) settings_dialog: RefCell<Weak<SettingsDialog>>,
     /// Held keys and buttons; shared with the input controllers.
     pub(crate) tracker: Rc<RefCell<PressedTracker>>,
     bar_use: Cell<BarUse>,
@@ -268,6 +271,7 @@ impl Viewer {
             last_device_call: Cell::new(0),
             device_listeners: RefCell::default(),
             device_settings: gio::SimpleAction::new("device-settings", None),
+            settings_dialog: RefCell::new(Weak::new()),
             tracker: Rc::new(RefCell::new(PressedTracker::new())),
             bar_use: Cell::new(BarUse::default()),
             playback: RefCell::default(),
@@ -322,6 +326,15 @@ impl Viewer {
                 v.choose_stream(StreamMode::Auto);
             }
         });
+        let weak = Rc::downgrade(&viewer);
+        viewer.win.on_use_absolute(move || {
+            if let Some(v) = weak.upgrade() {
+                let call =
+                    DeviceCall::HidSetParams(HidParams { mouse_output: Some("usb".into()), ..HidParams::default() });
+                let failed = report(call.describe());
+                v.device_call(call, failed);
+            }
+        });
 
         let reconnect = gtk::gio::SimpleAction::new("reconnect", None);
         let weak = Rc::downgrade(&viewer);
@@ -349,9 +362,14 @@ impl Viewer {
             glib::Propagation::Proceed
         });
 
-        // Filled in by the Device settings dialog (Task 8); disabled until there are settings to show.
+        // Disabled until there are settings to show.
         viewer.device_settings.set_enabled(false);
-        viewer.device_settings.connect_activate(|_, _| debug!("device settings: not implemented yet"));
+        let weak = Rc::downgrade(&viewer);
+        viewer.device_settings.connect_activate(move |_, _| {
+            if let Some(v) = weak.upgrade() {
+                crate::ui::settings::open(&v);
+            }
+        });
         viewer.win.window().add_action(&viewer.device_settings);
 
         // Filled in by the screenshot (Task 9).
@@ -385,7 +403,8 @@ impl Viewer {
                 }
             }
             UiMsg::Session(_, SessionEvent::Hid(hid)) => {
-                self.win.set_relative_mouse_banner(!hid.mouse_absolute);
+                let can_switch = hid.mouse_outputs.available.iter().any(|o| o == "usb");
+                self.win.set_relative_mouse_banner(!hid.mouse_absolute, can_switch);
                 self.device.borrow_mut().hid = Some(hid);
                 self.refresh_device();
             }
@@ -525,7 +544,7 @@ impl Viewer {
         *self.device.borrow_mut() = DeviceSnapshot::default();
         self.refresh_device();
         self.tracker.borrow_mut().clear();
-        self.win.set_relative_mouse_banner(false);
+        self.win.set_relative_mouse_banner(false, false);
         let generation = self.generation.get();
         *self.creds.borrow_mut() = Some(creds.clone());
         let cfg = SessionConfig {
@@ -769,6 +788,10 @@ impl Viewer {
         self.win.bar().set_device_items(&view);
         for f in self.device_listeners.borrow().iter() {
             f(self);
+        }
+        let dialog = self.settings_dialog.borrow().upgrade();
+        if let Some(d) = dialog {
+            d.refresh(self);
         }
     }
 

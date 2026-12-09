@@ -6,6 +6,7 @@ pub mod dialogs;
 pub mod input;
 pub mod keys;
 pub mod power;
+pub mod settings;
 pub mod status;
 pub mod text;
 pub mod viewer;
