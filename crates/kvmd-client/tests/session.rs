@@ -835,9 +835,18 @@ async fn webrtc_key_requests_repeat_until_live() {
 
 /// Calls `print_text` and returns the receiver for the result passed to `done`.
 fn print(h: &SessionHandle, text: &str) -> tokio::sync::oneshot::Receiver<Result<(), kvmd_client::Error>> {
+    print_with(h, text, None)
+}
+
+fn print_with(
+    h: &SessionHandle,
+    text: &str,
+    keymap: Option<&str>,
+) -> tokio::sync::oneshot::Receiver<Result<(), kvmd_client::Error>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     h.print_text(
         text.to_string(),
+        keymap.map(str::to_string),
         Box::new(move |r| {
             let _ = tx.send(r);
         }),
@@ -853,6 +862,44 @@ async fn print_text_posts_body_with_cookie() {
     let r = tokio::time::timeout(secs(2), print(&h, "héllo\nworld")).await.unwrap().unwrap();
     assert!(r.is_ok(), "{r:?}");
     assert_eq!(f.print_requests(), vec![("limit=0".to_string(), "héllo\nworld".to_string())]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keymaps_event_reaches_the_session() {
+    let (_f, ep, pin) = common::start(Default::default()).await;
+    let (_h, rec, _sink) = spawn(cfg(&ep, &pin, admin()));
+    rec.wait_for(live, secs(5)).await;
+    rec.wait_for(
+        |e| {
+            matches!(e, SessionEvent::Keymaps(k)
+                if k.default == "en-us" && k.available == ["de", "en-us", "fr"])
+        },
+        secs(2),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn print_text_sends_keymap() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let (h, rec, _sink) = spawn(cfg(&ep, &pin, admin()));
+    rec.wait_for(live, secs(5)).await;
+    let r = tokio::time::timeout(secs(2), print_with(&h, "hallo", Some("de"))).await.unwrap().unwrap();
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(f.print_requests(), vec![("limit=0&keymap=de".to_string(), "hallo".to_string())]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn print_text_bad_keymap_is_refused() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let (h, rec, _sink) = spawn(cfg(&ep, &pin, admin()));
+    rec.wait_for(live, secs(5)).await;
+    let r = tokio::time::timeout(secs(2), print_with(&h, "x", Some("xx"))).await.unwrap().unwrap();
+    assert!(
+        matches!(&r, Err(kvmd_client::Error::Refused(m)) if m == "The argument 'xx' is not a valid keymap"),
+        "{r:?}"
+    );
+    assert_eq!(f.print_requests().len(), 1, "the raw query is still recorded");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -373,6 +373,8 @@ impl Viewer {
                 self.device.borrow_mut().msd = Some(msd);
                 self.refresh_device();
             }
+            // Task 3 keeps the layouts for the Text menu.
+            UiMsg::Session(_, SessionEvent::Keymaps(_)) => {}
             UiMsg::Session(_, SessionEvent::Gpio(gpio)) => {
                 self.device.borrow_mut().gpio = Some(gpio);
                 self.refresh_device();

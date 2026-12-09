@@ -110,7 +110,9 @@ pub enum DeviceCall {
     HidSetParams(HidParams),
     HidSetConnected(bool),
     HidReset,
+    StreamerReset,
     MsdSetParams(MsdParams),
+    MsdReset,
     MsdSetConnected(bool),
     MsdRemove(String),
     GpioSwitch { channel: String, state: bool },
@@ -154,6 +156,8 @@ impl DeviceCall {
             ),
             DeviceCall::HidSetConnected(c) => with_query("/api/hid/set_connected", &[("connected", Some(flag(*c)))]),
             DeviceCall::HidReset => "/api/hid/reset".to_owned(),
+            DeviceCall::StreamerReset => "/api/streamer/reset".to_owned(),
+            DeviceCall::MsdReset => "/api/msd/reset".to_owned(),
             DeviceCall::MsdSetParams(p) => with_query(
                 "/api/msd/set_params",
                 &[("image", p.image.clone()), ("cdrom", p.cdrom.map(flag)), ("rw", p.rw.map(flag))],
@@ -170,7 +174,10 @@ impl DeviceCall {
     /// How long the whole exchange may take.
     pub fn timeout(&self) -> Duration {
         match self {
-            DeviceCall::MsdSetParams(_) | DeviceCall::MsdSetConnected(_) | DeviceCall::MsdRemove(_) => MSD_CALL_TIMEOUT,
+            DeviceCall::MsdSetParams(_)
+            | DeviceCall::MsdSetConnected(_)
+            | DeviceCall::MsdRemove(_)
+            | DeviceCall::MsdReset => MSD_CALL_TIMEOUT,
             _ => EXCHANGE_TIMEOUT,
         }
     }
@@ -189,6 +196,8 @@ impl DeviceCall {
                 "change the setting"
             }
             DeviceCall::HidReset => "reset keyboard and mouse",
+            DeviceCall::StreamerReset => "reset the video stream",
+            DeviceCall::MsdReset => "reset the drive",
             DeviceCall::MsdSetParams(_) => "change the drive",
             DeviceCall::MsdSetConnected(true) => "connect the drive",
             DeviceCall::MsdSetConnected(false) => "disconnect the drive",
@@ -525,6 +534,8 @@ mod tests {
             ),
             (DeviceCall::HidSetConnected(false), "/api/hid/set_connected?connected=0"),
             (DeviceCall::HidReset, "/api/hid/reset"),
+            (DeviceCall::StreamerReset, "/api/streamer/reset"),
+            (DeviceCall::MsdReset, "/api/msd/reset"),
             (
                 DeviceCall::MsdSetParams(MsdParams {
                     image: Some("my disk+1.iso".into()),
@@ -577,6 +588,7 @@ mod tests {
             DeviceCall::MsdSetParams(MsdParams::default()),
             DeviceCall::MsdSetConnected(true),
             DeviceCall::MsdRemove("a.iso".into()),
+            DeviceCall::MsdReset,
         ];
         for c in msd {
             assert_eq!(c.timeout(), Duration::from_secs(30), "{c:?}");
@@ -588,6 +600,7 @@ mod tests {
             DeviceCall::HidSetParams(HidParams::default()),
             DeviceCall::HidSetConnected(true),
             DeviceCall::HidReset,
+            DeviceCall::StreamerReset,
             DeviceCall::GpioSwitch { channel: "x".into(), state: false },
             DeviceCall::GpioPulse { channel: "x".into() },
         ];
@@ -607,6 +620,8 @@ mod tests {
         assert_eq!(DeviceCall::AtxClick(AtxButton::Reset).describe(), "reset");
         assert_eq!(DeviceCall::HidSetConnected(false).describe(), "change the setting");
         assert_eq!(DeviceCall::HidReset.describe(), "reset keyboard and mouse");
+        assert_eq!(DeviceCall::StreamerReset.describe(), "reset the video stream");
+        assert_eq!(DeviceCall::MsdReset.describe(), "reset the drive");
         assert_eq!(DeviceCall::MsdSetParams(MsdParams::default()).describe(), "change the drive");
         assert_eq!(DeviceCall::MsdSetConnected(true).describe(), "connect the drive");
         assert_eq!(DeviceCall::MsdSetConnected(false).describe(), "disconnect the drive");

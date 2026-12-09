@@ -212,6 +212,7 @@ struct Params {
 
 pub(crate) struct DeviceModel {
     device_events: bool,
+    keymaps: bool,
     pub(crate) mouse_absolute: bool,
     pub(crate) source_online: bool,
     atx: Atx,
@@ -228,6 +229,10 @@ pub(crate) struct DeviceModel {
     /// Every accepted `/api/msd/write`, in order.
     uploads: Vec<FakeUpload>,
 }
+
+/// The layouts of a device with `FakeOptions::keymaps`.
+const KEYMAPS: [&str; 3] = ["de", "en-us", "fr"];
+const KEYMAP_DEFAULT: &str = "en-us";
 
 const OK: &str = r#"{"ok":true,"result":{}}"#;
 
@@ -258,6 +263,7 @@ impl DeviceModel {
         };
         DeviceModel {
             device_events: opts.device_events,
+            keymaps: opts.keymaps,
             mouse_absolute: opts.mouse_absolute,
             source_online: opts.source_online,
             atx: Atx { enabled: opts.atx, busy: false, power: false, hdd: false },
@@ -306,7 +312,8 @@ impl DeviceModel {
             "/api/gpio/pulse" => self.gpio_pulse(get("channel"), get("delay"), get("wait")),
             "/api/hid/set_params" => self.hid_set_params(get("keyboard_output"), get("mouse_output"), get("jiggler")),
             "/api/hid/set_connected" => self.hid_set_connected(get("connected")),
-            "/api/hid/reset" => Ok(()),
+            "/api/hid/reset" | "/api/streamer/reset" => Ok(()),
+            "/api/msd/reset" => self.msd_reset(),
             "/api/streamer/set_params" => self.streamer_set_params(&get),
             _ => return (404, Value::Null),
         };
@@ -413,6 +420,17 @@ impl DeviceModel {
             ));
         }
         msd.connected = connected;
+        Ok(())
+    }
+
+    /// kvmd's `/api/msd/reset`: refused during an upload, else the drive is disconnected and emptied.
+    fn msd_reset(&mut self) -> Res {
+        let msd = self.msd_mut()?;
+        msd.check_idle()?;
+        msd.image = None;
+        msd.connected = false;
+        msd.cdrom = false;
+        msd.rw = false;
         Ok(())
     }
 
@@ -622,7 +640,32 @@ impl DeviceModel {
                 event("msd", self.msd_state()),
             ]);
         }
+        // Last, so `with_device` can compare events by position. Independent of `device_events`.
+        if self.keymaps {
+            out.push(event("hid_keymaps", self.keymaps_state()));
+        }
         out
+    }
+
+    fn keymaps_state(&self) -> Value {
+        json!({"keymaps": {"default": KEYMAP_DEFAULT, "available": KEYMAPS}})
+    }
+
+    /// The body of `GET /api/hid/keymaps`; `None` (answered 404) on a device without layouts.
+    pub(crate) fn keymaps_reply(&self) -> Option<Value> {
+        self.keymaps.then(|| json!({"ok": true, "result": self.keymaps_state()}))
+    }
+
+    /// kvmd's check of print's `keymap`: the status and reply of a refusal. A device without layouts accepts
+    /// anything, as an older kvmd would not know the parameter.
+    pub(crate) fn check_keymap(&self, keymap: Option<&str>) -> Option<(u16, Value)> {
+        let name = keymap?;
+        if !self.keymaps || KEYMAPS.contains(&name) {
+            return None;
+        }
+        let f =
+            Fail { status: 400, error: "ValidatorError", msg: format!("The argument '{name}' is not a valid keymap") };
+        Some((f.status, fail_json(&f)))
     }
 
     pub(crate) fn hid_event(&self) -> String {
@@ -915,9 +958,57 @@ mod tests {
 
     #[test]
     fn minimal_device_lacks_device_routes() {
-        let m = DeviceModel::new(&FakeOptions { device_events: false, ..Default::default() });
+        let m = DeviceModel::new(&FakeOptions { device_events: false, keymaps: false, ..Default::default() });
         assert!(!m.has_route("/api/msd/remove"));
+        assert!(!m.has_route("/api/msd/reset"));
         assert!(m.has_route("/api/hid/reset"));
+        assert!(m.has_route("/api/streamer/reset"));
         assert_eq!(m.events().len(), 2);
+        let m = DeviceModel::new(&FakeOptions { device_events: false, ..Default::default() });
+        assert_eq!(m.events().len(), 3, "hid_keymaps does not depend on device_events");
+    }
+
+    #[test]
+    fn keymaps_route_and_event() {
+        let m = model();
+        assert_eq!(
+            m.keymaps_reply().unwrap(),
+            json!({"ok": true, "result": {"keymaps": {"default": "en-us", "available": ["de", "en-us", "fr"]}}})
+        );
+        let ev: Value = serde_json::from_str(m.events().last().unwrap()).unwrap();
+        assert_eq!(ev["event_type"], "hid_keymaps");
+        assert_eq!(ev["event"], json!({"keymaps": {"default": "en-us", "available": ["de", "en-us", "fr"]}}));
+        assert!(m.check_keymap(None).is_none());
+        assert!(m.check_keymap(Some("de")).is_none());
+        let (status, body) = m.check_keymap(Some("xx")).unwrap();
+        assert_eq!(status, 400);
+        assert_eq!(body["result"]["error"], "ValidatorError");
+        assert_eq!(body["result"]["error_msg"], "The argument 'xx' is not a valid keymap");
+
+        let m = DeviceModel::new(&FakeOptions { keymaps: false, ..Default::default() });
+        assert!(m.keymaps_reply().is_none());
+        assert!(m.events().iter().all(|e| !e.contains("hid_keymaps")));
+        assert!(m.check_keymap(Some("xx")).is_none());
+    }
+
+    #[test]
+    fn msd_reset_clears_the_drive_and_is_busy_during_an_upload() {
+        let mut m = model();
+        assert_eq!(m.handle("/api/msd/set_params", "image=static.img&cdrom=0&rw=1").0, 200);
+        assert_eq!(m.handle("/api/msd/set_connected", "connected=1").0, 200);
+        assert_eq!(m.handle("/api/msd/reset", "").0, 200);
+        let drive = m.msd_drive();
+        assert_eq!(drive["image"], Value::Null);
+        assert_eq!(drive["connected"], false);
+        assert_eq!((drive["cdrom"].clone(), drive["rw"].clone()), (json!(false), json!(false)));
+        assert_eq!(m.handle("/api/streamer/reset", "").0, 200);
+
+        let t = m.write_begin("image=new.img", Some("10")).ok().unwrap();
+        let (status, reply) = m.handle("/api/msd/reset", "");
+        assert_eq!((status, reply["result"]["error"].clone()), (409, json!("MsdIsBusyError")));
+        m.msd_write_end(&t, 10, [0; 32]);
+
+        let mut off = DeviceModel::new(&FakeOptions { msd: false, ..Default::default() });
+        assert_eq!(off.handle("/api/msd/reset", "").1["result"]["error_msg"], "MSD is disabled");
     }
 }

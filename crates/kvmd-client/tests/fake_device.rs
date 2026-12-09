@@ -261,8 +261,8 @@ async fn fake_gpio_switch_and_pulse() {
 async fn fake_state_changes_broadcast_full_events() {
     let d = Dev::start(Default::default()).await;
     let mut ws = connect_ws(&d.ep, &d.pin, "/api/ws?stream=0", Some(&d.token)).await.unwrap();
-    // Skip the initial burst (loop, hid, streamer, gpio, atx, msd).
-    for _ in 0..6 {
+    // Skip the initial burst (loop, hid, streamer, gpio, atx, msd, hid_keymaps).
+    for _ in 0..7 {
         ws.next().await.unwrap().unwrap();
     }
     d.fake.set_atx_leds(true, true);

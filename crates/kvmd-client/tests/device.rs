@@ -9,7 +9,7 @@ use std::time::Duration;
 use common::{ReportingSink, admin, ms, secs};
 use fake_kvmd::{FakeKvmd, FakeOptions};
 use kvmd_client::Error;
-use kvmd_client::device::{AtxButton, DeviceCall, PowerAction};
+use kvmd_client::device::{AtxButton, DeviceCall, MsdParams, PowerAction};
 use kvmd_client::proto::device::StreamerParams;
 use kvmd_client::session::{SessionConfig, SessionEvent, SessionHandle, SessionStatus, spawn_session};
 use kvmd_client::stream::{LocalSupport, StreamMode};
@@ -216,6 +216,42 @@ async fn device_call_errors_map() {
     fake.set_atx_busy(true);
     let r = call_ok(&h, DeviceCall::AtxClick(AtxButton::Reset)).await;
     assert!(matches!(r, Err(Error::Busy)), "{r:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn msd_reset_ejects_and_maps_errors() {
+    let (fake, h, rec) = start(Default::default()).await;
+    for c in [
+        DeviceCall::MsdSetParams(MsdParams { image: Some("static.img".into()), ..Default::default() }),
+        DeviceCall::MsdSetConnected(true),
+    ] {
+        let r = call_ok(&h, c).await;
+        assert!(r.is_ok(), "{r:?}");
+    }
+    assert_eq!(fake.msd_drive()["connected"], true);
+    let mark = rec.len();
+    let r = call_ok(&h, DeviceCall::MsdReset).await;
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(fake.device_requests().last().cloned(), Some(("POST".to_string(), "/api/msd/reset".to_string())));
+    rec.wait_from(
+        mark,
+        |e| matches!(e, SessionEvent::Msd(m) if m.drive.as_ref().is_some_and(|d| d.image.is_none() && !d.connected)),
+        secs(2),
+    )
+    .await;
+    // "Reset during an upload gives Busy" is covered deterministically by the fake's `msd_reset` unit test.
+
+    let (_fake, h, _rec) = start(FakeOptions { msd: false, ..Default::default() }).await;
+    let r = call_ok(&h, DeviceCall::MsdReset).await;
+    assert!(matches!(&r, Err(Error::Refused(m)) if m == "MSD is disabled"), "{r:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn streamer_reset_is_recorded() {
+    let (fake, h, _rec) = start(Default::default()).await;
+    let r = call_ok(&h, DeviceCall::StreamerReset).await;
+    assert!(r.is_ok(), "{r:?}");
+    assert!(fake.device_requests().contains(&("POST".to_string(), "/api/streamer/reset".to_string())));
 }
 
 #[tokio::test(flavor = "multi_thread")]

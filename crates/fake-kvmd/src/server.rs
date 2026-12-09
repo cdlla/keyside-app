@@ -76,6 +76,9 @@ pub struct FakeOptions {
     /// False: a minimal kvmd-compatible device that sends no `atx`/`msd`/`gpio` events and answers 404 on their
     /// routes. Default true.
     pub device_events: bool,
+    /// Whether the device has keyboard layouts: `GET /api/hid/keymaps`, the `hid_keymaps` event and `keymap`
+    /// validation on print. False is a kvmd-compatible device without them. Default true.
+    pub keymaps: bool,
     /// HID `connected`: `None` (JSON null) is an HID that can't be connected or disconnected, like OTG. Default
     /// `None`.
     pub hid_connected: Option<bool>,
@@ -111,6 +114,7 @@ impl Default for FakeOptions {
             msd: true,
             gpio: true,
             device_events: true,
+            keymaps: true,
             hid_connected: None,
             msd_write_delay: Duration::ZERO,
             ws_loop: true,
@@ -231,8 +235,25 @@ async fn hid_print(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let text = String::from_utf8_lossy(&body).into_owned();
-    sh.print_requests.lock().unwrap().push((query.unwrap_or_default(), text));
+    let query = query.unwrap_or_default();
+    // Recorded first: a refused keymap still shows what was asked for.
+    sh.print_requests.lock().unwrap().push((query.clone(), text));
+    let keymap = form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == "keymap").map(|(_, v)| v.into_owned());
+    if let Some(fail) = sh.device.lock().unwrap().check_keymap(keymap.as_deref()) {
+        return json_reply(fail.0, &fail.1);
+    }
     (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], r#"{"ok":true,"result":{}}"#).into_response()
+}
+
+/// `GET /api/hid/keymaps`.
+async fn hid_keymaps(State(sh): State<Arc<Shared>>, headers: HeaderMap) -> Response {
+    if !sh.authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    match sh.device.lock().unwrap().keymaps_reply() {
+        Some(body) => json_reply(200, &body),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 fn json_reply(status: u16, body: &serde_json::Value) -> Response {
@@ -667,6 +688,9 @@ impl FakeKvmd {
             .route("/api/hid/set_params", post(device_route))
             .route("/api/hid/set_connected", post(device_route))
             .route("/api/hid/reset", post(device_route))
+            .route("/api/hid/keymaps", get(hid_keymaps))
+            .route("/api/streamer/reset", post(device_route))
+            .route("/api/msd/reset", post(device_route))
             .route("/api/streamer/set_params", post(device_route))
             .route("/api/streamer/snapshot", get(snapshot))
             .route("/api/ws", get(ws_events))

@@ -185,6 +185,7 @@ impl Viewer {
         let tx = self.tx.clone();
         s.print_text(
             text,
+            None,
             Box::new(move |result| {
                 let _ = tx.send_blocking(UiMsg::Printed(result));
             }),

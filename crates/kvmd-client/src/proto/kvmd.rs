@@ -20,10 +20,20 @@ pub enum KvmdEvent {
     Msd(Value),
     /// Raw `gpio` event (full or partial).
     Gpio(Value),
+    /// The device's keyboard layouts (`hid_keymaps`).
+    HidKeymaps(Keymaps),
     /// Reply to a JSON ping.
     Pong,
     /// Anything not recognised.
     Unknown,
+}
+
+/// The keyboard layouts `/api/hid/print` accepts: the device default and every available name.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Keymaps {
+    pub default: String,
+    pub available: Vec<String>,
 }
 
 /// Fields of a `hid` event that are present in the message.
@@ -148,6 +158,10 @@ pub fn parse_kvmd_text(text: &str) -> Result<KvmdEvent, ProtoError> {
         "atx" => KvmdEvent::Atx(event.cloned().unwrap_or(Value::Null)),
         "msd" => KvmdEvent::Msd(event.cloned().unwrap_or(Value::Null)),
         "gpio" => KvmdEvent::Gpio(event.cloned().unwrap_or(Value::Null)),
+        "hid_keymaps" => event
+            .and_then(|e| e.get("keymaps"))
+            .and_then(|k| Keymaps::deserialize(k).ok())
+            .map_or(KvmdEvent::Unknown, KvmdEvent::HidKeymaps),
         "pong" => KvmdEvent::Pong,
         _ => KvmdEvent::Unknown,
     })
@@ -199,6 +213,17 @@ fn opt_parsed<T: serde::de::DeserializeOwned>(event: Option<&Value>, pointer: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_hid_keymaps() {
+        let ok = r#"{"event_type":"hid_keymaps","event":{"keymaps":{"default":"en-us","available":["de","en-us"]}}}"#;
+        assert_eq!(
+            parse_kvmd_text(ok).unwrap(),
+            KvmdEvent::HidKeymaps(Keymaps { default: "en-us".into(), available: vec!["de".into(), "en-us".into()] })
+        );
+        let bad = r#"{"event_type":"hid_keymaps","event":{"keymaps":5}}"#;
+        assert_eq!(parse_kvmd_text(bad).unwrap(), KvmdEvent::Unknown);
+    }
 
     #[test]
     fn parses_state_events() {

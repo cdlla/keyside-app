@@ -17,14 +17,14 @@ pub use self::video::FrameReporter;
 use self::video::{Frames, LegEnv, SharedSink, Video};
 use crate::Error;
 use crate::auth::{AuthToken, Credentials, login};
-use crate::device::{self, DeviceCall, UploadProgress, UploadRequest};
+use crate::device::{self, DeviceCall, UploadProgress, UploadRequest, query_escape, reply_error};
 use crate::hid::event::InputEvent;
 use crate::http::https_request;
 use crate::input::{InputEnd, InputMsg, run_input};
 use crate::janus::{AvFeatures, AvRequest, WebRtcCtl};
 use crate::media::FrameSink;
 use crate::proto::device::{AtxState, GpioState, MsdState, StreamerSettings};
-use crate::proto::kvmd::{HidState, KvmdEvent};
+use crate::proto::kvmd::{HidState, Keymaps, KvmdEvent};
 use crate::stream::{LocalSupport, StreamKind, StreamMode, StreamPolicy};
 use crate::timing::Timing;
 use crate::tls::{Endpoint, Fingerprint};
@@ -119,6 +119,8 @@ pub enum SessionEvent {
     /// `/api/ws` is up (true, after its first `loop` or device-state event) or the connection ended (false).
     /// Device calls are only worth offering while online.
     DeviceOnline(bool),
+    /// The device's keyboard layouts, after every `hid_keymaps` event.
+    Keymaps(Keymaps),
     /// Merged ATX state, after every `atx` event.
     Atx(AtxState),
     /// Merged mass-storage state, after every `msd` event.
@@ -192,7 +194,7 @@ enum Cmd {
     WebRtcFailed(LegId, String),
     SetAudio(bool),
     SetMic(bool),
-    PrintText(String, PrintDone),
+    PrintText(String, Option<String>, PrintDone),
     Device(DeviceCall, DeviceDone),
     Snapshot(PathBuf, SnapshotDone),
     Upload(UploadRequest, UploadProgress, oneshot::Receiver<()>, DeviceDone),
@@ -201,7 +203,7 @@ enum Cmd {
 /// Answers `cmd` with `e` if it carries a `done`; drops it otherwise.
 fn fail(cmd: Cmd, e: Error) {
     match cmd {
-        Cmd::PrintText(_, done) => done(Err(e)),
+        Cmd::PrintText(_, _, done) => done(Err(e)),
         Cmd::Device(_, done) => done(Err(e)),
         Cmd::Snapshot(_, done) => done(Err(e)),
         Cmd::Upload(_, _, _, done) => done(Err(e)),
@@ -230,17 +232,31 @@ fn absorb(video: &mut Video, audio: &mut bool, cmd: Cmd) {
 }
 
 /// Types `text` on the remote machine through `/api/hid/print`. The text is never logged above debug level.
-async fn print_text(ep: Endpoint, pin: Fingerprint, token: Option<AuthToken>, text: String) -> Result<(), Error> {
+async fn print_text(
+    ep: Endpoint,
+    pin: Fingerprint,
+    token: Option<AuthToken>,
+    text: String,
+    keymap: Option<String>,
+) -> Result<(), Error> {
     let cookie = token.map(|t| t.cookie_header());
     let mut headers = vec![("Content-Type", "text/plain; charset=utf-8")];
     if let Some(c) = &cookie {
         headers.push(("Cookie", c));
     }
-    let reply = https_request(&ep, &pin, Method::POST, "/api/hid/print?limit=0", &headers, text.into_bytes()).await?;
+    let path = print_path(keymap.as_deref());
+    let reply = https_request(&ep, &pin, Method::POST, &path, &headers, text.into_bytes()).await?;
     match reply.status {
         200 => Ok(()),
-        401 | 403 => Err(Error::AuthRequired),
-        status => Err(Error::Protocol(format!("print: HTTP {status}"))),
+        status => Err(reply_error(status, &reply.body)),
+    }
+}
+
+/// The `/api/hid/print` path: unlimited length, plus the layout when one is chosen.
+pub fn print_path(keymap: Option<&str>) -> String {
+    match keymap {
+        Some(k) => format!("/api/hid/print?limit=0&keymap={}", query_escape(k)),
+        None => "/api/hid/print?limit=0".to_owned(),
     }
 }
 
@@ -310,8 +326,9 @@ impl SessionHandle {
     /// Types `text` on the remote machine. `done` is called exactly once: with the outcome while connected, or
     /// at once with `Error::Unreachable` when the session is not connected. Never blocks input or video. kvmd
     /// answers once it has accepted the text, which can be before the remote machine has finished typing it.
-    pub fn print_text(&self, text: String, done: PrintDone) {
-        if let Err(e) = self.cmds.send(Cmd::PrintText(text, done)) {
+    /// `keymap` is the layout name to type with; `None` uses the device's default.
+    pub fn print_text(&self, text: String, keymap: Option<String>, done: PrintDone) {
+        if let Err(e) = self.cmds.send(Cmd::PrintText(text, keymap, done)) {
             fail(e.0, Error::Unreachable("session closed".into()));
         }
     }
@@ -541,6 +558,7 @@ impl ConnState {
                     }
                 }
             }
+            KvmdEvent::HidKeymaps(k) => emit(SessionEvent::Keymaps(k)),
             KvmdEvent::Unknown => {}
         }
     }
@@ -704,9 +722,9 @@ impl Supervisor {
                         tracing::info!("mic {}", if on { "on" } else { "off" });
                         video.set_mic(on, &env).await;
                     }
-                    Cmd::PrintText(text, done) => {
+                    Cmd::PrintText(text, keymap, done) => {
                         let (ep, pin, token) = (ep.clone(), *pin, token.cloned());
-                        tokio::spawn(async move { done(print_text(ep, pin, token, text).await) });
+                        tokio::spawn(async move { done(print_text(ep, pin, token, text, keymap).await) });
                     }
                     Cmd::Device(call, done) => {
                         let (ep, pin, token) = (ep.clone(), *pin, token.cloned());
@@ -783,6 +801,13 @@ impl Supervisor {
 mod tests {
     use super::*;
     use crate::proto::kvmd::parse_kvmd_text;
+
+    #[test]
+    fn print_path_adds_escaped_keymap() {
+        assert_eq!(print_path(None), "/api/hid/print?limit=0");
+        assert_eq!(print_path(Some("de")), "/api/hid/print?limit=0&keymap=de");
+        assert_eq!(print_path(Some("en us")), "/api/hid/print?limit=0&keymap=en%20us");
+    }
 
     #[test]
     fn online_on_loop_or_any_device_state() {
