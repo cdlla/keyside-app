@@ -3,6 +3,7 @@
 
 mod video;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -146,6 +147,9 @@ pub type PrintDone = Box<dyn FnOnce(Result<(), Error>) + Send>;
 /// Receives the outcome of `SessionHandle::device_call`, exactly once.
 pub type DeviceDone = Box<dyn FnOnce(Result<(), Error>) + Send>;
 
+/// Receives the outcome of `SessionHandle::save_snapshot` (the bytes written), exactly once.
+pub type SnapshotDone = Box<dyn FnOnce(Result<u64, Error>) + Send>;
+
 /// Commands from the handle to the running session.
 enum Cmd {
     Keyframe,
@@ -154,6 +158,7 @@ enum Cmd {
     WebRtcFailed(LegId, String),
     PrintText(String, PrintDone),
     Device(DeviceCall, DeviceDone),
+    Snapshot(PathBuf, SnapshotDone),
 }
 
 /// Answers `cmd` with `e` if it carries a `done`; drops it otherwise.
@@ -161,6 +166,7 @@ fn fail(cmd: Cmd, e: Error) {
     match cmd {
         Cmd::PrintText(_, done) => done(Err(e)),
         Cmd::Device(_, done) => done(Err(e)),
+        Cmd::Snapshot(_, done) => done(Err(e)),
         Cmd::Keyframe | Cmd::SetStream(_) | Cmd::WebRtc(..) | Cmd::WebRtcFailed(..) => {}
     }
 }
@@ -252,6 +258,14 @@ impl SessionHandle {
     /// `Error::Unreachable` when the session is not connected. Never blocks input or video.
     pub fn device_call(&self, call: DeviceCall, done: DeviceDone) {
         if let Err(e) = self.cmds.send(Cmd::Device(call, done)) {
+            fail(e.0, Error::Unreachable("session closed".into()));
+        }
+    }
+
+    /// Saves kvmd's current frame to `dest` (through `dest` + `.part`, renamed when complete). `done` is called
+    /// exactly once with the byte count or the error; at once with `Error::Unreachable` when not connected.
+    pub fn save_snapshot(&self, dest: PathBuf, done: SnapshotDone) {
+        if let Err(e) = self.cmds.send(Cmd::Snapshot(dest, done)) {
             fail(e.0, Error::Unreachable("session closed".into()));
         }
     }
@@ -586,6 +600,12 @@ impl Supervisor {
                     Cmd::Device(call, done) => {
                         let (ep, pin, token) = (ep.clone(), *pin, token.cloned());
                         tokio::spawn(async move { done(device::call(&ep, &pin, token.as_ref(), &call).await) });
+                    }
+                    Cmd::Snapshot(dest, done) => {
+                        let (ep, pin, token) = (ep.clone(), *pin, token.cloned());
+                        tokio::spawn(async move {
+                            done(device::snapshot_to_file(&ep, &pin, token.as_ref(), &dest).await)
+                        });
                     }
                     Cmd::WebRtcFailed(leg, reason) => {
                         let alive = st.ws_alive(timing.ping_every);

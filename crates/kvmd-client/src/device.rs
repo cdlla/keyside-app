@@ -1,19 +1,31 @@
 //! Device actions over kvmd's HTTP API (ATX, streamer and HID settings, mass storage, GPIO) and the mapping of
 //! kvmd's error replies.
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use http::Method;
+use http::{Method, header};
+use http_body_util::BodyExt;
 use serde_json::Value;
+use tokio::io::AsyncWriteExt;
 
 use crate::Error;
 use crate::auth::AuthToken;
-use crate::http::https_request_timeout;
+use crate::http::{https_request_timeout, https_stream};
 use crate::proto::device::StreamerParams;
 use crate::tls::{EXCHANGE_TIMEOUT, Endpoint, Fingerprint};
 
 /// Mass-storage calls can wait on a slow drive (connecting, removing a big image).
 pub const MSD_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Largest snapshot kept, in bytes.
+pub const SNAPSHOT_MAX: u64 = 32 * 1024 * 1024;
+
+/// How long a whole snapshot download may take.
+pub const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Most of an error reply's body that is read.
+const ERROR_BODY_MAX: usize = 64 * 1024;
 
 /// Longest `Refused` message kept, in characters.
 const MAX_REFUSED_CHARS: usize = 200;
@@ -225,9 +237,98 @@ pub async fn call(ep: &Endpoint, pin: &Fingerprint, token: Option<&AuthToken>, c
     }
 }
 
+/// `dest` with `.part` appended to the file name (`a.jpg` becomes `a.jpg.part`).
+pub fn part_path(dest: &Path) -> PathBuf {
+    let mut name = dest.as_os_str().to_owned();
+    name.push(".part");
+    PathBuf::from(name)
+}
+
+fn io_error(e: std::io::Error) -> Error {
+    Error::Protocol(format!("snapshot: {e}"))
+}
+
+/// Saves kvmd's current frame to `dest`: streams it into `part_path(dest)`, then renames it into place. The
+/// whole download is bounded by `SNAPSHOT_TIMEOUT` and `SNAPSHOT_MAX`; the part file is removed on any error.
+/// Returns the number of bytes written.
+pub async fn snapshot_to_file(
+    ep: &Endpoint,
+    pin: &Fingerprint,
+    token: Option<&AuthToken>,
+    dest: &Path,
+) -> Result<u64, Error> {
+    let part = part_path(dest);
+    let work = async {
+        let n = download_snapshot(ep, pin, token, &part).await?;
+        tokio::fs::rename(&part, dest).await.map_err(io_error)?;
+        Ok(n)
+    };
+    let result = match tokio::time::timeout(SNAPSHOT_TIMEOUT, work).await {
+        Ok(r) => r,
+        Err(_) => Err(Error::Unreachable("timed out".into())),
+    };
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&part).await;
+    }
+    result
+}
+
+async fn download_snapshot(
+    ep: &Endpoint,
+    pin: &Fingerprint,
+    token: Option<&AuthToken>,
+    part: &Path,
+) -> Result<u64, Error> {
+    let cookie = token.map(AuthToken::cookie_header);
+    let headers: Vec<(&str, &str)> = cookie.as_deref().map(|c| ("Cookie", c)).into_iter().collect();
+    let (status, resp_headers, mut body) = https_stream(ep, pin, "/api/streamer/snapshot", &headers).await?;
+    if status != 200 {
+        let mut head = Vec::new();
+        while head.len() < ERROR_BODY_MAX {
+            match body.frame().await {
+                Some(Ok(f)) => {
+                    if let Some(d) = f.data_ref() {
+                        head.extend_from_slice(d);
+                    }
+                }
+                _ => break,
+            }
+        }
+        head.truncate(ERROR_BODY_MAX);
+        return Err(reply_error(status, &head));
+    }
+    let is_jpeg = resp_headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim_start().to_ascii_lowercase().starts_with("image/jpeg"));
+    if !is_jpeg {
+        return Err(Error::Protocol("snapshot: not a JPEG".into()));
+    }
+    let mut file = tokio::fs::File::create(part).await.map_err(io_error)?;
+    let mut total: u64 = 0;
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|e| Error::Unreachable(e.to_string()))?;
+        if let Some(data) = frame.data_ref() {
+            total += data.len() as u64;
+            if total > SNAPSHOT_MAX {
+                return Err(Error::Protocol("snapshot too large".into()));
+            }
+            file.write_all(data).await.map_err(io_error)?;
+        }
+    }
+    file.flush().await.map_err(io_error)?;
+    Ok(total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn part_path_appends_suffix() {
+        assert_eq!(part_path(Path::new("a.jpg")), PathBuf::from("a.jpg.part"));
+        assert_eq!(part_path(Path::new("/x/y/shot")), PathBuf::from("/x/y/shot.part"));
+    }
 
     #[test]
     fn device_call_paths() {

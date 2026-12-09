@@ -243,3 +243,76 @@ async fn minimal_device_sends_no_device_events_and_gets_no_requests() {
     assert_eq!(rec.count(|e| is_atx(e) || is_msd(e) || is_gpio(e)), 0);
     assert!(fake.device_requests().is_empty(), "{:?}", fake.device_requests());
 }
+
+fn scratch_dir() -> std::path::PathBuf {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let dir =
+        std::env::temp_dir().join(format!("pikvm-snap-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn save(h: &SessionHandle, dest: std::path::PathBuf) -> oneshot::Receiver<Result<u64, Error>> {
+    let (tx, rx) = oneshot::channel();
+    h.save_snapshot(
+        dest,
+        Box::new(move |r| {
+            let _ = tx.send(r);
+        }),
+    );
+    rx
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn snapshot_saves_jpeg() {
+    let (_fake, h, _rec) = start(Default::default()).await;
+    let dir = scratch_dir();
+    let dest = dir.join("shot.jpg");
+    let n = tokio::time::timeout(secs(5), save(&h, dest.clone())).await.unwrap().unwrap().expect("saved");
+    // Ruling R7: the fake serves its first sorted test JPEG.
+    let want = std::fs::read(fake_kvmd::testdata("mjpeg/frame-00.jpg")).unwrap();
+    let got = std::fs::read(&dest).unwrap();
+    assert_eq!(&got[..2], &[0xFF, 0xD8]);
+    assert_eq!(got.len(), want.len());
+    assert_eq!(n, want.len() as u64);
+    assert!(!kvmd_client::device::part_path(&dest).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn snapshot_without_signal_is_unavailable() {
+    let (fake, h, _rec) = start(Default::default()).await;
+    fake.set_source_online(false);
+    let dir = scratch_dir();
+    let dest = dir.join("shot.jpg");
+    let r = tokio::time::timeout(secs(5), save(&h, dest.clone())).await.unwrap().unwrap();
+    assert!(matches!(r, Err(Error::Unavailable)), "{r:?}");
+    assert!(!dest.exists());
+    assert!(!kvmd_client::device::part_path(&dest).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn snapshot_while_disconnected_fails_once() {
+    let ep = Endpoint::new("127.0.0.1", closed_port());
+    let config = SessionConfig {
+        timing: Timing { backoff_unit: secs(30), ..common::fast() },
+        ..cfg(&ep, &Fingerprint([0; 32]))
+    };
+    let (h, rec) = spawn(config);
+    rec.wait_for(|e| matches!(e, SessionEvent::Status(SessionStatus::Reconnecting { .. })), secs(3)).await;
+    let dest = scratch_dir().join("x.jpg");
+    let r = tokio::time::timeout(ms(100), save(&h, dest)).await.expect("at once").unwrap();
+    assert!(matches!(r, Err(Error::Unreachable(_))), "{r:?}");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    h.save_snapshot(
+        std::env::temp_dir().join("never.jpg"),
+        Box::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    h.shutdown().await;
+    tokio::time::sleep(ms(100)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
