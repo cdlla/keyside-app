@@ -93,6 +93,82 @@ pub fn led_classes(a: &AtxState) -> (&'static str, &'static str) {
     (power, if a.hdd_led { "led-red" } else { "led-grey" })
 }
 
+/// Which Drive controls can be used now (spec section 5.5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MsdControls {
+    /// Image, mode and read-write can change.
+    pub can_select: bool,
+    pub can_connect: bool,
+    pub can_disconnect: bool,
+    /// An image can be uploaded.
+    pub can_upload: bool,
+    /// The selected image can be a CD-ROM (true with none selected).
+    pub cdrom_allowed: bool,
+    /// The drive can be made read-write: flash mode and a writable image.
+    pub rw_allowed: bool,
+    /// Why some controls are unavailable: the drive is connected, or someone else is uploading.
+    pub busy_reason: Option<&'static str>,
+}
+
+/// The reason the drive's settings can't change while it is connected.
+pub const DISCONNECT_TO_CHANGE: &str = "Disconnect the drive to change these.";
+/// The reason this app can't upload while another client does.
+pub const OTHER_UPLOAD: &str = "Another upload is in progress";
+
+/// Applies spec section 5.5 to `m`. `online`: `/api/ws` is up; `uploading_here`: this app is uploading.
+pub fn msd_controls(m: &MsdState, online: bool, uploading_here: bool) -> MsdControls {
+    if !online || !m.online || m.busy {
+        return MsdControls::default();
+    }
+    let connected = m.drive.as_ref().is_some_and(|d| d.connected);
+    let cdrom = m.drive.as_ref().is_some_and(|d| d.cdrom);
+    let image = m.drive.as_ref().and_then(|d| d.image.as_ref());
+    let other_upload = m.storage.as_ref().is_some_and(|s| s.uploading.is_some()) && !uploading_here;
+    MsdControls {
+        can_select: !connected,
+        can_connect: !connected && image.is_some_and(|i| i.complete),
+        can_disconnect: connected,
+        can_upload: !connected && !other_upload && !uploading_here,
+        cdrom_allowed: image.is_none_or(|i| i.cdromable),
+        rw_allowed: !cdrom && image.is_some_and(|i| i.writable),
+        busy_reason: if connected {
+            Some(DISCONNECT_TO_CHANGE)
+        } else if other_upload {
+            Some(OTHER_UPLOAD)
+        } else {
+            None
+        },
+    }
+}
+
+/// Whether the image `name` can be removed now: storage online and idle, the drive disconnected, the image removable.
+pub fn can_remove(m: &MsdState, name: &str) -> bool {
+    m.online
+        && !m.busy
+        && !m.drive.as_ref().is_some_and(|d| d.connected)
+        && m.storage.as_ref().and_then(|s| s.images.get(name)).is_some_and(|i| i.removable)
+}
+
+/// The Drive menu's status line.
+pub fn drive_status(m: &MsdState) -> String {
+    if let Some(u) = m.storage.as_ref().and_then(|s| s.uploading.as_ref()) {
+        let percent = if u.size == 0 { 0 } else { (u128::from(u.done) * 100 / u128::from(u.size)).min(100) };
+        return format!("Uploading {} {percent}%", u.name);
+    }
+    let Some((d, image)) = m.drive.as_ref().and_then(|d| d.image.as_ref().map(|i| (d, i))) else {
+        return "No image selected".into();
+    };
+    let mode = if d.cdrom { "CD-ROM" } else { "Flash" };
+    let rw = if d.rw { " · read-write" } else { "" };
+    let connected = if d.connected { "connected" } else { "not connected" };
+    format!("{} · {mode}{rw} · {connected}", image.name)
+}
+
+/// Whether disconnecting asks first: only a connected read-write flash drive risks the remote's unwritten data.
+pub fn needs_disconnect_confirm(m: &MsdState) -> bool {
+    m.drive.as_ref().is_some_and(|d| d.connected && !d.cdrom && d.rw)
+}
+
 /// The bar's notice for a failed device action: "Couldn't <what>: <error>".
 pub fn device_error(what: &str, e: &kvmd_client::Error) -> String {
     format!("Couldn't {what}: {e}")
@@ -133,6 +209,7 @@ pub fn screenshot_notice(result: &Result<u64, kvmd_client::Error>) -> String {
 mod tests {
     use kvmd_client::Error;
     use kvmd_client::proto::device::GpioItem;
+    use kvmd_client::proto::kvmd::{KvmdEvent, parse_kvmd_text};
 
     use super::*;
 
@@ -280,5 +357,151 @@ mod tests {
         assert_eq!(screenshot_notice(&Ok(5)), "Screenshot saved");
         assert_eq!(screenshot_notice(&Err(Error::Unavailable)), "Couldn't save the screenshot: no video signal");
         assert!(screenshot_notice(&Err(Error::Busy)).starts_with("Couldn't save the screenshot: "));
+    }
+
+    /// The MSD state of spec section 4.4, without the upload.
+    fn msd_fixture() -> MsdState {
+        let text = r#"{"event_type":"msd","event":{"enabled": true, "online": true, "busy": false,
+                 "drive": {"image": {"name": "debian.iso", "size": 657457152, "mod_ts": 1.7e9, "writable": false,
+                                     "cdromable": true, "removable": true, "complete": true, "in_storage": true,
+                                     "url": null, "proto": "file"},
+                           "connected": false, "cdrom": true, "rw": false},
+                 "storage": {"images": {"debian.iso": {"size": 657457152, "mod_ts": 1.7e9, "writable": false,
+                                                       "cdromable": true, "removable": true, "complete": true},
+                                        "static.img": {"size": 1048576, "mod_ts": 1.7e9, "writable": true,
+                                                       "cdromable": true, "removable": false, "complete": true}},
+                             "parts": {"": {"size": 30000000000, "free": 20000000000, "writable": true}},
+                             "downloading": null, "uploading": null}}}"#;
+        let KvmdEvent::Msd(v) = parse_kvmd_text(text).expect("parses") else { panic!("not an msd event") };
+        let mut m = MsdState::default();
+        m.apply(&v);
+        m
+    }
+
+    fn drive_mut(m: &mut MsdState) -> &mut kvmd_client::proto::device::MsdDrive {
+        m.drive.as_mut().unwrap()
+    }
+
+    fn uploading(m: &mut MsdState, name: &str, size: u64, done: u64) {
+        m.storage.as_mut().unwrap().uploading =
+            Some(kvmd_client::proto::device::MsdTransfer { name: name.into(), size, done });
+    }
+
+    #[test]
+    fn msd_controls_disconnected_with_image() {
+        let c = msd_controls(&msd_fixture(), true, false);
+        assert!(c.can_select && c.can_connect && c.can_upload);
+        assert!(!c.can_disconnect);
+        assert!(c.cdrom_allowed);
+        assert!(!c.rw_allowed, "CD-ROM mode is read-only");
+        assert_eq!(c.busy_reason, None);
+
+        let mut flash = msd_fixture();
+        drive_mut(&mut flash).cdrom = false;
+        assert!(!msd_controls(&flash, true, false).rw_allowed, "debian.iso isn't writable");
+        let img = drive_mut(&mut flash).image.as_mut().unwrap();
+        img.writable = true;
+        img.cdromable = false;
+        let c = msd_controls(&flash, true, false);
+        assert!(c.rw_allowed);
+        assert!(!c.cdrom_allowed);
+
+        let mut none = msd_fixture();
+        drive_mut(&mut none).image = None;
+        let c = msd_controls(&none, true, false);
+        assert!(!c.can_connect, "nothing to connect");
+        assert!(c.cdrom_allowed, "no image: CD-ROM allowed");
+
+        let mut partial = msd_fixture();
+        drive_mut(&mut partial).image.as_mut().unwrap().complete = false;
+        assert!(!msd_controls(&partial, true, false).can_connect, "an incomplete image can't be connected");
+
+        assert!(!msd_controls(&msd_fixture(), true, true).can_upload, "this app is uploading");
+    }
+
+    #[test]
+    fn msd_controls_connected() {
+        let mut m = msd_fixture();
+        drive_mut(&mut m).connected = true;
+        let c = msd_controls(&m, true, false);
+        assert!(c.can_disconnect);
+        assert!(!c.can_select && !c.can_connect && !c.can_upload);
+        assert_eq!(c.busy_reason, Some("Disconnect the drive to change these."));
+    }
+
+    #[test]
+    fn msd_controls_busy_or_offline() {
+        let none = MsdControls::default();
+        let mut busy = msd_fixture();
+        busy.busy = true;
+        assert_eq!(msd_controls(&busy, true, false), none, "busy");
+        assert_eq!(msd_controls(&msd_fixture(), false, false), none, "/api/ws down");
+        let mut storage_offline = msd_fixture();
+        storage_offline.online = false;
+        assert_eq!(msd_controls(&storage_offline, true, false), none, "storage offline");
+        assert_eq!(msd_controls(&MsdState::default(), true, false), none, "no MSD");
+    }
+
+    #[test]
+    fn msd_controls_other_upload() {
+        let mut m = msd_fixture();
+        uploading(&mut m, "new.iso", 1000, 500);
+        let c = msd_controls(&m, true, false);
+        assert!(!c.can_upload);
+        assert!(c.can_select, "selecting still works");
+        assert_eq!(c.busy_reason, Some("Another upload is in progress"));
+        assert_eq!(msd_controls(&m, true, true).busy_reason, None, "this app's own upload");
+    }
+
+    #[test]
+    fn can_remove_rules() {
+        let mut m = msd_fixture();
+        assert!(!can_remove(&m, "static.img"), "not removable");
+        assert!(can_remove(&m, "debian.iso"));
+        assert!(!can_remove(&m, "missing.iso"));
+        drive_mut(&mut m).connected = true;
+        assert!(!can_remove(&m, "debian.iso"), "connected");
+        let mut busy = msd_fixture();
+        busy.busy = true;
+        assert!(!can_remove(&busy, "debian.iso"), "busy");
+        let mut offline = msd_fixture();
+        offline.online = false;
+        assert!(!can_remove(&offline, "debian.iso"), "offline");
+    }
+
+    #[test]
+    fn drive_status_texts() {
+        let mut m = msd_fixture();
+        assert_eq!(drive_status(&m), "debian.iso · CD-ROM · not connected");
+        {
+            let d = drive_mut(&mut m);
+            d.cdrom = false;
+            d.rw = true;
+            d.connected = true;
+        }
+        assert_eq!(drive_status(&m), "debian.iso · Flash · read-write · connected");
+        drive_mut(&mut m).rw = false;
+        assert_eq!(drive_status(&m), "debian.iso · Flash · connected");
+        drive_mut(&mut m).image = None;
+        assert_eq!(drive_status(&m), "No image selected");
+        assert_eq!(drive_status(&MsdState::default()), "No image selected");
+        uploading(&mut m, "new.iso", 1000, 500);
+        assert_eq!(drive_status(&m), "Uploading new.iso 50%");
+        uploading(&mut m, "empty.iso", 0, 0);
+        assert_eq!(drive_status(&m), "Uploading empty.iso 0%");
+    }
+
+    #[test]
+    fn disconnect_confirm_only_for_rw_flash() {
+        let mut m = msd_fixture();
+        assert!(!needs_disconnect_confirm(&m), "not connected");
+        drive_mut(&mut m).connected = true;
+        assert!(!needs_disconnect_confirm(&m), "CD-ROM");
+        drive_mut(&mut m).cdrom = false;
+        assert!(!needs_disconnect_confirm(&m), "read-only flash");
+        drive_mut(&mut m).rw = true;
+        assert!(needs_disconnect_confirm(&m), "read-write flash");
+        drive_mut(&mut m).connected = false;
+        assert!(!needs_disconnect_confirm(&m), "disconnected");
     }
 }

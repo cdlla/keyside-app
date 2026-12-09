@@ -3,6 +3,7 @@ pub mod bar_reveal;
 pub mod connect;
 pub mod device;
 pub mod dialogs;
+pub mod drive;
 pub mod input;
 pub mod keys;
 pub mod power;

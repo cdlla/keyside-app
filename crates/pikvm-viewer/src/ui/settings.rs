@@ -253,18 +253,18 @@ pub fn fixed_mouse_title(absolute: bool) -> &'static str {
 }
 
 /// A combo row and the values behind its labels.
-struct Choice {
-    row: adw::ComboRow,
+pub(crate) struct Choice {
+    pub(crate) row: adw::ComboRow,
     values: RefCell<Vec<String>>,
 }
 
 impl Choice {
-    fn new(title: &str) -> Self {
+    pub(crate) fn new(title: &str) -> Self {
         Choice { row: adw::ComboRow::builder().title(title).build(), values: RefCell::default() }
     }
 
     /// Shows `options` (value, label) with `active` selected; the model is only replaced when the options change.
-    fn show(&self, options: &[(String, String)], active: &str) {
+    pub(crate) fn show(&self, options: &[(String, String)], active: &str) {
         let values: Vec<String> = options.iter().map(|(v, _)| v.clone()).collect();
         if *self.values.borrow() != values {
             let labels: Vec<&str> = options.iter().map(|(_, l)| l.as_str()).collect();
@@ -275,7 +275,7 @@ impl Choice {
         self.row.set_selected(selected.map_or(gtk::INVALID_LIST_POSITION, |i| i as u32));
     }
 
-    fn selected_value(&self) -> Option<String> {
+    pub(crate) fn selected_value(&self) -> Option<String> {
         self.values.borrow().get(self.row.selected() as usize).cloned()
     }
 }

@@ -22,6 +22,7 @@ use tracing::{debug, error, info, warn};
 use crate::profiles::{Profile, ProfileStore};
 use crate::secrets::SecretStore;
 use crate::ui::device::{DeviceSnapshot, device_error, device_view};
+use crate::ui::drive::DriveDialog;
 use crate::ui::keys::{Playback, playable_schedule};
 use crate::ui::settings::SettingsDialog;
 use crate::ui::status::StreamUiState;
@@ -200,6 +201,8 @@ pub struct Viewer {
     device_settings: gio::SimpleAction,
     /// The open Device settings dialog, refreshed with the device state; dead while it is closed.
     pub(crate) settings_dialog: RefCell<Weak<SettingsDialog>>,
+    /// The open Mass storage dialog, refreshed with the device state; dead while it is closed.
+    pub(crate) drive_dialog: RefCell<Weak<DriveDialog>>,
     /// Held keys and buttons; shared with the input controllers.
     pub(crate) tracker: Rc<RefCell<PressedTracker>>,
     bar_use: Cell<BarUse>,
@@ -274,6 +277,7 @@ impl Viewer {
             device_listeners: RefCell::default(),
             device_settings: gio::SimpleAction::new("device-settings", None),
             settings_dialog: RefCell::new(Weak::new()),
+            drive_dialog: RefCell::new(Weak::new()),
             tracker: Rc::new(RefCell::new(PressedTracker::new())),
             bar_use: Cell::new(BarUse::default()),
             playback: RefCell::default(),
@@ -388,6 +392,7 @@ impl Viewer {
         crate::ui::keys::install(&viewer);
         crate::ui::text::install(&viewer);
         crate::ui::power::install(&viewer);
+        crate::ui::drive::install(&viewer);
         crate::ui::input::attach(&viewer, &viewer.win);
         viewer.win.window().present();
         viewer
@@ -802,6 +807,10 @@ impl Viewer {
             f(self);
         }
         let dialog = self.settings_dialog.borrow().upgrade();
+        if let Some(d) = dialog {
+            d.refresh(self);
+        }
+        let dialog = self.drive_dialog.borrow().upgrade();
         if let Some(d) = dialog {
             d.refresh(self);
         }
