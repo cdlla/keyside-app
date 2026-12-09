@@ -15,6 +15,10 @@ use crate::ui::viewer::{Viewer, report};
 /// How long after the last spin-row change the streamer call goes out.
 pub const SETTINGS_DEBOUNCE: Duration = Duration::from_millis(600);
 
+/// How long an answered edit waits for an event before the row shows the device state again anyway: a value that
+/// didn't change makes kvmd send no event.
+pub const SETTLED_GRACE: Duration = Duration::from_secs(2);
+
 /// A mouse output's label (spec section 5.3); an unknown value shows as it is.
 pub fn mouse_output_label(v: &str) -> String {
     match v {
@@ -138,12 +142,18 @@ enum EditState {
     Pending(String),
     /// Sent, the call hasn't answered.
     InFlight,
-    /// Answered: the row waits for the next event to show the device's value.
-    Settled,
+    /// Sent, and an event arrived while it was the only call in flight: kvmd sends a change's event before its
+    /// reply, so the event most likely carries it and the reply needs no further event.
+    InFlightSeen,
+    /// Answered at the instant given: the row waits for the next event, or `SETTLED_GRACE`, to show the device's
+    /// value.
+    Settled(Instant),
 }
 
 /// The streamer rows being edited (spec section 5.3): the spin rows are debounced, and a row being edited ignores
-/// incoming state until its call has answered and the next event has arrived, so it doesn't snap back.
+/// incoming state until its call has answered and its event has arrived (before or after the answer), so it doesn't
+/// snap back. An answered edit whose event never comes (the value didn't change) is released after
+/// `SETTLED_GRACE`.
 #[derive(Debug, Default)]
 pub struct SettingsEdits {
     fields: Vec<(Field, EditState)>,
@@ -197,21 +207,47 @@ impl SettingsEdits {
         p
     }
 
-    /// A call has answered. Once all have, the fields in flight wait for the next event.
-    pub fn settled(&mut self) {
+    /// A call has answered at `now`. Once all have, fields whose event already arrived show the device state
+    /// again; the others wait for the next event or `SETTLED_GRACE`.
+    pub fn settled(&mut self, now: Instant) {
         self.calls = self.calls.saturating_sub(1);
         if self.calls == 0 {
+            self.fields.retain(|(_, s)| *s != EditState::InFlightSeen);
             for (_, state) in &mut self.fields {
                 if *state == EditState::InFlight {
-                    *state = EditState::Settled;
+                    *state = EditState::Settled(now);
                 }
             }
         }
     }
 
-    /// New streamer state arrived: settled fields show it again.
+    /// New streamer state arrived: settled fields show it again. With one call in flight the event is taken as
+    /// that call's (kvmd sends it before the reply); with several it can't be told whose it is.
     pub fn event_arrived(&mut self) {
-        self.fields.retain(|(_, s)| *s != EditState::Settled);
+        self.fields.retain(|(_, s)| !matches!(s, EditState::Settled(_)));
+        if self.calls == 1 {
+            for (_, state) in &mut self.fields {
+                if *state == EditState::InFlight {
+                    *state = EditState::InFlightSeen;
+                }
+            }
+        }
+    }
+
+    /// Settled fields older than `SETTLED_GRACE` at `now` show the device state again: their event isn't coming.
+    pub fn release_settled(&mut self, now: Instant) {
+        self.fields.retain(|(_, s)| !matches!(s, EditState::Settled(at) if now >= *at + SETTLED_GRACE));
+    }
+
+    /// When the next settled field is released by `release_settled`; `None` with none settled.
+    pub fn next_release(&self) -> Option<Instant> {
+        self.fields
+            .iter()
+            .filter_map(|(_, s)| match s {
+                EditState::Settled(at) => Some(*at + SETTLED_GRACE),
+                _ => None,
+            })
+            .min()
     }
 
     /// Whether row `f` keeps the user's value rather than the incoming state.
@@ -302,6 +338,8 @@ pub(crate) struct SettingsDialog {
     edits: RefCell<SettingsEdits>,
     /// The debounce timer of the pending spin edits.
     timer: RefCell<Option<glib::SourceId>>,
+    /// The timer that releases answered edits whose event never came (`SETTLED_GRACE`).
+    grace: RefCell<Option<glib::SourceId>>,
     /// The streamer settings last shown; a change is an event for `SettingsEdits`.
     last_streamer: RefCell<Option<StreamerSettings>>,
     /// Bumped when a new session forgets the edits: answers to calls of the older one then leave them alone.
@@ -325,9 +363,7 @@ impl SettingsDialog {
                 // A new session cleared the device state: its edits are gone.
                 *edits = SettingsEdits::default();
                 self.epoch.set(self.epoch.get() + 1);
-                if let Some(id) = self.timer.borrow_mut().take() {
-                    id.remove();
-                }
+                self.stop_timers();
             }
             if *self.last_streamer.borrow() != streamer {
                 edits.event_arrived();
@@ -425,6 +461,38 @@ impl SettingsDialog {
         *self.timer.borrow_mut() = Some(id);
     }
 
+    /// Removes the debounce and grace timers.
+    fn stop_timers(&self) {
+        for timer in [&self.timer, &self.grace] {
+            if let Some(id) = timer.borrow_mut().take() {
+                id.remove();
+            }
+        }
+    }
+
+    /// (Re)arms the grace timer for the settled edits: once it fires, they show the device state again.
+    fn schedule_release(self: &Rc<Self>) {
+        if let Some(id) = self.grace.borrow_mut().take() {
+            id.remove();
+        }
+        let Some(at) = self.edits.borrow().next_release() else { return };
+        let (weak, epoch) = (Rc::downgrade(self), self.epoch.get());
+        let id = glib::timeout_add_local_once(at.saturating_duration_since(Instant::now()), move || {
+            let Some(this) = weak.upgrade() else { return };
+            // The source is gone once it has fired: forget it without removing it.
+            this.grace.borrow_mut().take();
+            if this.epoch.get() != epoch {
+                return;
+            }
+            this.edits.borrow_mut().release_settled(Instant::now());
+            if let Some(v) = this.viewer.upgrade() {
+                this.refresh(&v);
+            }
+            this.schedule_release();
+        });
+        *self.grace.borrow_mut() = Some(id);
+    }
+
     /// Sends the streamer `params`; the answer settles the fields in flight.
     fn send_streamer(self: &Rc<Self>, params: StreamerParams) {
         let Some(v) = self.viewer.upgrade() else { return };
@@ -437,13 +505,14 @@ impl SettingsDialog {
                 && this.epoch.get() == epoch
             {
                 let mut edits = this.edits.borrow_mut();
-                edits.settled();
+                edits.settled(Instant::now());
                 if result.is_err() {
                     // No event will follow a refused change: show the device's values again now.
                     edits.event_arrived();
                 }
                 drop(edits);
                 this.refresh(v);
+                this.schedule_release();
             }
             failed(v, result);
         });
@@ -466,9 +535,7 @@ impl SettingsDialog {
 
     /// The dialog closed: an edit still waiting for its debounce goes out now.
     fn closed(self: &Rc<Self>) {
-        if let Some(id) = self.timer.borrow_mut().take() {
-            id.remove();
-        }
+        self.stop_timers();
         let due = {
             let mut edits = self.edits.borrow_mut();
             edits.next_deadline().and_then(|deadline| edits.due(deadline))
@@ -557,6 +624,7 @@ pub(crate) fn open(viewer: &Rc<Viewer>) {
         updating: Cell::new(false),
         edits: RefCell::default(),
         timer: RefCell::new(None),
+        grace: RefCell::new(None),
         last_streamer: RefCell::new(None),
         epoch: Cell::new(0),
     });
@@ -776,6 +844,7 @@ mod tests {
     #[test]
     fn edits_shadow_incoming_state_until_settled() {
         let t0 = Instant::now();
+        let t1 = t0 + SETTINGS_DEBOUNCE;
         let mut e = SettingsEdits::default();
         assert!(!e.shadows(Field::Quality));
         e.edit(Field::Quality, "70".into(), t0);
@@ -783,32 +852,75 @@ mod tests {
         assert!(!e.shadows(Field::Fps));
         e.event_arrived();
         assert!(e.shadows(Field::Quality), "an event doesn't end a pending edit");
-        assert!(e.due(t0 + SETTINGS_DEBOUNCE).is_some());
+        assert!(e.due(t1).is_some());
         assert!(e.shadows(Field::Quality), "in flight");
-        e.event_arrived();
-        assert!(e.shadows(Field::Quality), "an event doesn't end an edit in flight");
-        e.settled();
+        e.settled(t1);
         assert!(e.shadows(Field::Quality), "settled, waiting for the next event");
+        assert_eq!(e.next_release(), Some(t1 + SETTLED_GRACE));
         e.event_arrived();
         assert!(!e.shadows(Field::Quality));
+        assert_eq!(e.next_release(), None);
+    }
+
+    #[test]
+    fn event_before_reply_releases_on_reply() {
+        let t0 = Instant::now();
+        let t1 = t0 + SETTINGS_DEBOUNCE;
+        let mut e = SettingsEdits::default();
+        e.edit(Field::Quality, "70".into(), t0);
+        assert!(e.due(t1).is_some());
+        e.event_arrived();
+        assert!(e.shadows(Field::Quality), "an event doesn't end an edit in flight");
+        e.settled(t1);
+        assert!(!e.shadows(Field::Quality), "its event came first: no further event is needed");
+        assert_eq!(e.next_release(), None);
+    }
+
+    #[test]
+    fn reply_without_event_releases_after_grace() {
+        let t0 = Instant::now();
+        let t1 = t0 + SETTINGS_DEBOUNCE;
+        let mut e = SettingsEdits::default();
+        e.edit(Field::Fps, "30".into(), t0);
+        assert!(e.due(t1).is_some());
+        e.settled(t1);
+        assert_eq!(e.next_release(), Some(t1 + SETTLED_GRACE));
+        e.release_settled(t1 + SETTLED_GRACE - Duration::from_millis(1));
+        assert!(e.shadows(Field::Fps), "still within the grace");
+        e.release_settled(t1 + SETTLED_GRACE);
+        assert!(!e.shadows(Field::Fps), "the value didn't change: no event came");
+        assert_eq!(e.next_release(), None);
+    }
+
+    #[test]
+    fn grace_leaves_pending_and_in_flight_edits() {
+        let t0 = Instant::now();
+        let mut e = SettingsEdits::default();
+        e.send_now(Field::Resolution, "1280x720".into());
+        e.edit(Field::Quality, "50".into(), t0);
+        e.release_settled(t0 + 10 * SETTLED_GRACE);
+        assert!(e.shadows(Field::Resolution), "in flight");
+        assert!(e.shadows(Field::Quality), "pending");
     }
 
     #[test]
     fn resolution_sends_at_once_and_shadows() {
         let t0 = Instant::now();
+        let t1 = t0 + SETTINGS_DEBOUNCE;
         let mut e = SettingsEdits::default();
         let p = e.send_now(Field::Resolution, "1280x720".into());
         assert_eq!(p, StreamerParams { resolution: Some("1280x720".into()), ..StreamerParams::default() });
         assert!(e.shadows(Field::Resolution));
         assert_eq!(e.next_deadline(), None, "nothing to debounce");
         e.edit(Field::Quality, "50".into(), t0);
-        assert!(e.due(t0 + SETTINGS_DEBOUNCE).is_some());
-        e.settled();
+        assert!(e.due(t1).is_some());
+        e.event_arrived();
+        assert!(e.shadows(Field::Resolution), "two calls in flight: the event can't be told whose");
+        e.settled(t1);
         e.event_arrived();
         assert!(e.shadows(Field::Resolution), "one of two calls answered: both stay in flight");
-        e.settled();
-        e.event_arrived();
-        assert!(!e.shadows(Field::Resolution));
+        e.settled(t1);
+        assert!(!e.shadows(Field::Resolution), "the event with one call left in flight was its");
         assert!(!e.shadows(Field::Quality));
     }
 
@@ -819,7 +931,7 @@ mod tests {
         e.edit(Field::Quality, "70".into(), t0);
         assert!(e.due(t0 + SETTINGS_DEBOUNCE).is_some());
         e.edit(Field::Quality, "60".into(), t0 + SETTINGS_DEBOUNCE);
-        e.settled();
+        e.settled(t0 + SETTINGS_DEBOUNCE);
         e.event_arrived();
         assert!(e.shadows(Field::Quality), "the newer value hasn't been sent");
         assert_eq!(e.due(t0 + 2 * SETTINGS_DEBOUNCE).and_then(|p| p.quality), Some(60));
