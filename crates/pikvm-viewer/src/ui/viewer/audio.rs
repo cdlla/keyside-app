@@ -76,7 +76,15 @@ impl Viewer {
 
     /// Follows the session events that change the toggles.
     pub(super) fn on_audio_event(&self, ev: &SessionEvent) {
-        self.audio.update(|s| s.on_event(ev));
+        if self.audio.update(|s| s.on_event(ev)) {
+            // Asked for, but this leg's offer can't carry it: off in the session too, so a later restart (Play
+            // sound, a sound fault, Reconnect) doesn't ask the device for it again.
+            info!("mic off: the offer can't carry it");
+            if let Some(s) = self.session.borrow().as_ref() {
+                s.set_mic(false);
+            }
+            self.audio.update(|s| s.mic_sent(false));
+        }
         self.refresh_audio();
     }
 
@@ -91,8 +99,14 @@ impl Viewer {
         }
     }
 
-    /// System → Play sound (WebRTC): saved in the profile, applied to the running session.
+    /// System → Play sound (WebRTC): saved in the profile, applied to the running session. While a sound fault
+    /// has sound off for this session the item stays checked, and clicking it retries instead.
     pub(super) fn toggle_play_audio(&self, on: bool) {
+        if self.audio.get().play_audio_click_retries(on, self.session_audio()) {
+            self.win.set_play_audio_state(true);
+            self.rearm_sound();
+            return;
+        }
         info!("{}", if on { "sound on" } else { "sound off" });
         self.edit_profile(|p| p.play_audio = on);
         self.win.set_play_audio_state(on);

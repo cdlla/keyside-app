@@ -104,9 +104,9 @@ pub struct AudioState {
     mic_on: bool,
     /// The leg the permission prompt was opened on, while it is open.
     asking: Option<LegId>,
-    /// The current leg was asked for the microphone but its offer can't carry it (no audio section): the
-    /// session keeps its mic flag, so another click would be dropped and leave the button busy. Hidden for this
-    /// leg instead.
+    /// The current leg was asked for the microphone but its offer can't carry it (no audio section). Hidden for
+    /// this leg; the viewer also turns the session's mic flag off (`on_event` returns true), so no later restart
+    /// asks the device for it again.
     mic_unusable: bool,
 }
 
@@ -124,8 +124,9 @@ impl AudioState {
         b
     }
 
-    /// Follows a session event (spec 5.7, preflight A17).
-    pub fn on_event(&mut self, ev: &SessionEvent) {
+    /// Follows a session event (spec 5.7, preflight A17). True when the session must be told `set_mic(false)`
+    /// (then `mic_sent(false)`): the microphone was asked for but this leg's offer can't carry it.
+    pub fn on_event(&mut self, ev: &SessionEvent) -> bool {
         let ui = &mut self.ui;
         match ev {
             SessionEvent::StreamStarting { kind, leg } => {
@@ -159,12 +160,14 @@ impl AudioState {
                 self.mic_restart = false;
                 self.mic_unusable = self.mic_on && !sent.mic;
                 self.mic_on = sent.mic;
+                return self.mic_unusable;
             }
             SessionEvent::Status(status) if !matches!(status, SessionStatus::Live | SessionStatus::NoSignal) => {
                 ui.webrtc_live = false;
             }
             _ => {}
         }
+        false
     }
 
     /// System → Reconnect: if a sound fault turned sound off for this session while the profile still wants it
@@ -175,6 +178,14 @@ impl AudioState {
             return true;
         }
         false
+    }
+
+    /// Play sound was clicked in the menu, asking for `on` (the item was checked when `on` is false). True when the
+    /// click is a retry instead: the item is checked because the profile still wants sound (`wanted`), but a sound
+    /// fault turned it off for this session. Then sound comes back as on Reconnect (`rearm_sound`) and the
+    /// profile is left alone; a click that unchecked the item would save `play_audio = false` and do nothing.
+    pub fn play_audio_click_retries(&self, on: bool, wanted: bool) -> bool {
+        !on && wanted && !self.ui.play_audio
     }
 
     /// Play sound was turned on or off in the menu.
@@ -482,6 +493,43 @@ mod tests {
         s.on_event(&offer(3, false));
         s.on_event(&SessionEvent::StreamActive(StreamKind::WebRtc));
         assert_eq!(s.buttons().mic, toggle(false, icons::MIC, MIC_SEND));
+    }
+
+    #[test]
+    fn mic_flag_is_released_when_the_offer_cant_carry_it() {
+        let mut s = live_state(1, false);
+        s.mic_sent(true);
+        assert!(!s.on_event(&starting(StreamKind::WebRtc, 2)));
+        assert!(s.on_event(&offer(2, false)), "the session must turn its mic flag off");
+        s.mic_sent(false);
+        s.on_event(&SessionEvent::StreamActive(StreamKind::WebRtc));
+        assert_eq!(s.buttons().mic, ButtonLook::Hidden);
+        // The restart that `set_mic(false)` causes: busy until its offer, which asks for nothing.
+        s.on_event(&starting(StreamKind::WebRtc, 3));
+        assert!(s.ui.mic_busy);
+        assert!(!s.on_event(&offer(3, false)));
+        s.on_event(&SessionEvent::StreamActive(StreamKind::WebRtc));
+        assert_eq!(s.buttons().mic, toggle(false, icons::MIC, MIC_SEND));
+        // Offers that carry the mic, or that weren't asked for it, need nothing.
+        let mut s = live_state(1, false);
+        s.mic_sent(true);
+        s.on_event(&starting(StreamKind::WebRtc, 2));
+        assert!(!s.on_event(&offer(2, true)));
+        let mut s = live_state(1, false);
+        assert!(!s.on_event(&offer(1, false)));
+    }
+
+    #[test]
+    fn checked_play_sound_after_a_fault_retries() {
+        let mut s = live_state(1, false);
+        assert!(!s.play_audio_click_retries(false, true), "sound on: the click turns it off");
+        assert!(!s.play_audio_click_retries(true, true));
+        assert_eq!(s.fault(&PipelineFault::AudioOut("no device".into())), FaultAction::SoundOff("no device".into()));
+        // The item is still checked (the profile keeps Play sound): the click asks for `false`, but retries.
+        assert!(s.play_audio_click_retries(false, true));
+        assert!(!s.play_audio_click_retries(false, false), "sound can't play here: unchecks as usual");
+        assert!(s.rearm_sound(true));
+        assert!(!s.play_audio_click_retries(false, true), "back on: the next click turns it off");
     }
 
     #[test]
