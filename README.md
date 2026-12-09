@@ -17,7 +17,7 @@ A native desktop viewer for PiKVM devices. It shows the H.264 video stream and s
 
 **Flatpak.** Until it is on Flathub, build it yourself from `packaging/flatpak/`; see [`packaging/flatpak/README.md`](packaging/flatpak/README.md) for the prerequisites and commands.
 
-**macOS.** `packaging/macos/make-app.sh` builds a self-contained `PiKVM Viewer.app` from Homebrew's libraries (see [`packaging/macos/README.md`](packaging/macos/README.md), including its licence and Gatekeeper notes), or build from source as below.
+**macOS.** There is no downloadable app yet; build from source as below. `packaging/macos/make-app.sh` bundles a self-contained `PiKVM Viewer.app` from Homebrew's libraries, but with today's Homebrew GTK it refuses to build a redistributable bundle: GTK links the GPL library `liblzo2` (through cairo), and the app is MIT OR Apache-2.0. `ALLOW_GPL=lzo packaging/macos/make-app.sh` builds one for your own use only, marked not redistributable. See [`packaging/macos/README.md`](packaging/macos/README.md) for the licence and Gatekeeper notes.
 
 **From source.** Install Rust and the packages for your system, then:
 
@@ -51,7 +51,7 @@ Add a profile (replace `HOST` and `USER` with your PiKVM's address and user name
 pikvm-viewer --add work --host HOST --user USER
 ```
 
-This saves the profile and opens it. The viewer shows the certificate your PiKVM presents and asks you to confirm it before pinning it; check the fingerprint against one you trust. It then asks for the password and keeps it in the system keyring. Open the saved profile later with:
+This saves the profile and opens it. The viewer shows the certificate your PiKVM presents and asks you to confirm it before pinning it; check the fingerprint against one you trust. If the system keyring has no password for that user and address yet, it asks for one; with "Remember password in the system keyring" on (the default), the password is kept there, and later starts connect with it without asking. A profile that uses two-factor authentication asks every time, with the saved password filled in. Open the saved profile later with:
 
 ```sh
 pikvm-viewer --profile work
