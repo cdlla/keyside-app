@@ -103,6 +103,12 @@ xcrun notarytool submit "PiKVM Viewer.zip" --keychain-profile … --wait
 xcrun stapler staple "PiKVM Viewer.app"
 ```
 
+The app uses the microphone only when the user turns it on, so `Info.plist` carries
+`NSMicrophoneUsageDescription` ("PiKVM Viewer sends your microphone to the remote computer when you
+turn the microphone on."). A Developer ID build with the hardened runtime (`--options runtime`) also
+needs the `com.apple.security.device.audio-input` entitlement, passed to `codesign --entitlements`;
+ad-hoc builds don't.
+
 ## Notes
 
 - The bundle is assembled and signed in a temporary folder, then moved to `target/macos/`. A file

@@ -31,6 +31,7 @@ jobs:
       - name: Install GTK, libadwaita and GStreamer
         run: |
           sudo apt-get update
+          # Opus, audiotestsrc, audioconvert/resample, volume: plugins-base; rtp, autodetect: plugins-good.
           sudo apt-get install -y --no-install-recommends \
             pkg-config libglib2.0-dev-bin \
             libgtk-4-dev libadwaita-1-dev \

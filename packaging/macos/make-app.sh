@@ -10,7 +10,7 @@ set -euo pipefail
 APP_NAME="PiKVM Viewer"
 BUNDLE_ID="io.github.pikvm-viewer.PikvmViewer"
 OUT="target/macos/$APP_NAME.app"
-PLUGINS=(coreelements app typefindfunctions videoparsersbad applemedia jpeg videoconvertscale opengl webrtc nice rtp rtpmanager srtp dtls sctp)
+PLUGINS=(coreelements app typefindfunctions videoparsersbad applemedia jpeg videoconvertscale opengl webrtc nice rtp rtpmanager srtp dtls sctp opus audioconvert audioresample volume autodetect osxaudio)
 BREW="$(brew --prefix)"
 ICON_SVG="crates/pikvm-viewer/resources/icons/scalable/apps/io.github.pikvm_viewer.PikvmViewer.svg"
 

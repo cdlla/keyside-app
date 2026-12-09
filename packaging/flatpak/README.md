@@ -26,6 +26,10 @@ flatpak run io.github.pikvm_viewer.PikvmViewer
 
 Inside the sandbox the profiles live in the Flatpak's own config directory, so add them with `flatpak run ... --add` as above.
 
+## Permissions
+
+The manifest grants `--socket=pulseaudio` for sound and the microphone. PipeWire serves that socket through pipewire-pulse, and there is no audio-capture portal to use instead. The microphone opens only after a click on the bar's microphone button, and is off at the start of every session.
+
 ## Notes
 
 - H.264 decoding: the runtime decodes H.264 through the `openh264` extension (downloaded from Cisco at install time) or the `ffmpeg-full` extension. The viewer falls back from `avdec_h264` to `openh264dec`. Which one your runtime provides is not confirmed.

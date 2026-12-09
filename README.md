@@ -81,6 +81,12 @@ The viewer links the GStreamer WebRTC and SDP libraries (`libgstwebrtc-1.0` from
 
 WebRTC uses the STUN server the PiKVM announces, except when the PiKVM's address is on the local network or a VPN (a private, CGNAT `100.64.0.0/10`, link-local or loopback IP address, an IPv6 unique-local address, or a `.local` name): there the direct addresses suffice and skipping STUN avoids a slow start. Contacting a STUN server reveals your public IP address to it, as the PiKVM web UI does. Media is protected by DTLS-SRTP, with the fingerprint taken from the offer received over the pinned connection.
 
+## Sound and microphone
+
+Sound works in WebRTC mode only, on devices that serve audio (a PiKVM V4, or a V3 with audio enabled). Turn it on with System → Stream → Play sound (WebRTC). The choice is saved per profile and is off by default. While it is on, the speaker button on the bar mutes and unmutes without restarting the stream. Direct H.264, MJPEG and Auto's other fallbacks play no sound.
+
+The microphone sends your voice to the remote machine. The microphone button on the bar appears only on devices with the USB audio gadget (`otg.devices.audio.enabled: true` in the PiKVM's `/etc/kvmd/override.yaml`; see https://docs.pikvm.org/audio/) and shows while the WebRTC stream is live. It is off at the start of every session, so click it each time. On macOS the first click asks the system for permission; if you deny it, the viewer says how to turn it on in System Settings. The Flatpak uses the PulseAudio socket (PipeWire serves it).
+
 ## Command bar
 
 A grey bar like the PiKVM web UI's holds the viewer's controls: the profile name, the stream kind with a status dot, the System, Keys and Text menus, the Power, Drive and GPIO menus (see [Device controls](#device-controls)), full screen and disconnect.

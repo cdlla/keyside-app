@@ -16,6 +16,7 @@
     </p>
     <ul>
       <li>Direct H.264, WebRTC and MJPEG streams</li>
+      <li>Sound from the remote machine and a microphone to it (WebRTC, on devices that support it)</li>
       <li>A command bar with key combinations, macros and paste-as-typing</li>
       <li>Power, mass-storage and GPIO controls</li>
       <li>Pinned certificates, with passwords kept in the system keyring</li>
