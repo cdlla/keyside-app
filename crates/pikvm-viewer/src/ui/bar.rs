@@ -1,4 +1,5 @@
-//! The PiKVM-grey command bar: profile, stream status, the System/Keys/Text menus, full screen and disconnect.
+//! The PiKVM-grey command bar: profile, stream status, the System/Keys/Text menus, the device menus
+//! (Power/Drive/GPIO), full screen and disconnect.
 //!
 //! The window decides where the bar sits (under the header, or floating over the video in full screen) and
 //! when it is revealed; this module only builds the widgets and reports what the user does with them.
@@ -10,6 +11,7 @@ use gtk::gio;
 use gtk::prelude::*;
 
 use crate::profiles::BarPosition;
+use crate::ui::device::{DeviceView, ItemState};
 use crate::ui::status::DotState;
 
 /// Colours from kvmd's web UI (`web/share/css/vars.css`, the `--cs-navbar-*` values used by `navbar.css`).
@@ -90,6 +92,11 @@ pub struct CommandBar {
     system: gtk::MenuButton,
     keys: gtk::MenuButton,
     text: gtk::MenuButton,
+    power: gtk::MenuButton,
+    drive: gtk::MenuButton,
+    gpio: gtk::MenuButton,
+    /// How Power, Drive and GPIO show (`set_device_items`), kept so `set_position` can redo their tooltips.
+    device_items: RefCell<[ItemState; 3]>,
     activity_label: gtk::Label,
     activity_spinner: gtk::Spinner,
     stop_button: gtk::Button,
@@ -147,6 +154,13 @@ struct MenuLook {
 const SYSTEM_LOOK: MenuLook = MenuLook { label: "System", icons: SYSTEM_ICONS, glyph: "⚙" };
 const KEYS_LOOK: MenuLook = MenuLook { label: "Keys", icons: KEYS_ICONS, glyph: "⌨" };
 const TEXT_LOOK: MenuLook = MenuLook { label: "Text", icons: TEXT_ICONS, glyph: "T" };
+const POWER_LOOK: MenuLook = MenuLook { label: "Power", icons: &["system-shutdown-symbolic"], glyph: "⏻" };
+const DRIVE_LOOK: MenuLook =
+    MenuLook { label: "Drive", icons: &["drive-optical-symbolic", "media-optical-symbolic"], glyph: "◎" };
+const GPIO_LOOK: MenuLook =
+    MenuLook { label: "GPIO", icons: &["network-wired-symbolic", "preferences-other-symbolic"], glyph: "⎍" };
+/// The looks of `CommandBar::menu_buttons`, in the same order.
+const MENU_LOOKS: [&MenuLook; 6] = [&SYSTEM_LOOK, &KEYS_LOOK, &TEXT_LOOK, &POWER_LOOK, &DRIVE_LOOK, &GPIO_LOOK];
 
 fn menu_button(label: &str, menu: &gio::MenuModel) -> gtk::MenuButton {
     let button = gtk::MenuButton::builder()
@@ -222,6 +236,13 @@ impl CommandBar {
         let system = menu_button("System", system_menu.upcast_ref());
         let keys = menu_button("Keys", &empty);
         let text = menu_button("Text", &empty);
+        // Hidden until the device reports the feature; `set_device_items` alone decides visibility and sensitivity.
+        let power = menu_button("Power", &empty);
+        let drive = menu_button("Drive", &empty);
+        let gpio = menu_button("GPIO", &empty);
+        for b in [&power, &drive, &gpio] {
+            b.set_visible(false);
+        }
         let activity_label = gtk::Label::builder().css_classes(["bar-text"]).visible(false).build();
         let activity_spinner = gtk::Spinner::builder().css_classes(["bar-spinner"]).visible(false).build();
         let stop_button = gtk::Button::builder().label("Stop").css_classes(["bar-item"]).visible(false).build();
@@ -229,6 +250,9 @@ impl CommandBar {
         center.append(&system);
         center.append(&keys);
         center.append(&text);
+        center.append(&power);
+        center.append(&drive);
+        center.append(&gpio);
         center.append(&activity_label);
         center.append(&activity_spinner);
         center.append(&stop_button);
@@ -266,6 +290,10 @@ impl CommandBar {
             system,
             keys,
             text,
+            power,
+            drive,
+            gpio,
+            device_items: RefCell::new([ItemState::Hidden, ItemState::Hidden, ItemState::Hidden]),
             activity_label,
             activity_spinner,
             stop_button,
@@ -292,10 +320,11 @@ impl CommandBar {
         }
 
         // Reports true when the first of the bar's popovers opens and false when the last one closes. It looks at
-        // all three buttons each time rather than counting, so a popover closed by a reparent can't leave it stuck.
+        // all the menu buttons each time rather than counting, so a popover closed by a reparent can't leave it
+        // stuck.
         let any_open = Rc::new(Cell::new(false));
-        let buttons = [this.system.downgrade(), this.keys.downgrade(), this.text.downgrade()];
-        for button in [&this.system, &this.keys, &this.text] {
+        let buttons = this.menu_buttons().map(|b| b.downgrade());
+        for button in this.menu_buttons() {
             let (any_open, callbacks, buttons) = (any_open.clone(), this.menu_open.clone(), buttons.clone());
             button.connect_active_notify(move |_| {
                 let now = buttons.iter().any(|b| b.upgrade().is_some_and(|b| b.is_active()));
@@ -357,7 +386,7 @@ impl CommandBar {
             BarPosition::Right => (gtk::ArrowType::Left, gtk::RevealerTransitionType::SlideLeft),
         };
         self.revealer.set_transition_type(transition);
-        for (button, look) in [(&self.system, &SYSTEM_LOOK), (&self.keys, &KEYS_LOOK), (&self.text, &TEXT_LOOK)] {
+        for (button, look) in self.menu_buttons().into_iter().zip(MENU_LOOKS) {
             // `direction` first: it resets the arrow, which `apply_menu_look` may then replace with an icon.
             button.set_direction(direction);
             apply_menu_look(button, look, vertical);
@@ -370,6 +399,7 @@ impl CommandBar {
             self.stop_button.set_tooltip_text(None);
         }
         self.name.set_visible(!vertical);
+        self.refresh_device_items();
         self.refresh_status();
         self.refresh_activity();
     }
@@ -406,6 +436,60 @@ impl CommandBar {
     pub fn set_text_menu(&self, menu: &gio::MenuModel) {
         self.text.set_menu_model(Some(menu));
         self.text.set_sensitive(menu.n_items() > 0);
+    }
+
+    /// Every menu button, in bar order; `MENU_LOOKS` has their looks. All of them feed `on_menu_open_changed`.
+    fn menu_buttons(&self) -> [&gtk::MenuButton; 6] {
+        [&self.system, &self.keys, &self.text, &self.power, &self.drive, &self.gpio]
+    }
+
+    /// Shows, greys out (with the reason as tooltip) or hides Power, Drive and GPIO. The only place that sets
+    /// their visibility and sensitivity.
+    pub fn set_device_items(&self, v: &DeviceView) {
+        self.device_items.replace([v.power.clone(), v.drive.clone(), v.gpio.clone()]);
+        self.refresh_device_items();
+    }
+
+    fn refresh_device_items(&self) {
+        let vertical = self.position.get().is_vertical();
+        let items = self.device_items.borrow();
+        let buttons = [(&self.power, &POWER_LOOK), (&self.drive, &DRIVE_LOOK), (&self.gpio, &GPIO_LOOK)];
+        for ((button, look), state) in buttons.into_iter().zip(items.iter()) {
+            button.set_visible(*state != ItemState::Hidden);
+            button.set_sensitive(*state == ItemState::Enabled);
+            let tooltip = match state {
+                ItemState::Disabled(reason) if vertical => Some(format!("{} — {reason}", look.label)),
+                ItemState::Disabled(reason) => Some((*reason).to_owned()),
+                _ if vertical => Some(look.label.to_owned()),
+                _ => None,
+            };
+            button.set_tooltip_text(tooltip.as_deref());
+        }
+    }
+
+    /// The Power menu's items. Leaves its sensitivity to `set_device_items`.
+    pub fn set_power_menu(&self, m: &gio::MenuModel) {
+        self.power.set_menu_model(Some(m));
+    }
+
+    /// The Drive menu's items. Leaves its sensitivity to `set_device_items`.
+    pub fn set_drive_menu(&self, m: &gio::MenuModel) {
+        self.drive.set_menu_model(Some(m));
+    }
+
+    /// GPIO's own popover (not a menu model). Leaves its sensitivity to `set_device_items`.
+    pub fn set_gpio_popover(&self, p: &gtk::Popover) {
+        self.gpio.set_popover(Some(p));
+    }
+
+    /// The Power menu's popover, for `add_child` of custom widgets (its menu model names their places).
+    pub fn power_popover(&self) -> Option<gtk::PopoverMenu> {
+        self.power.popover().and_downcast()
+    }
+
+    /// The Drive menu's popover, for `add_child` of custom widgets (its menu model names their places).
+    pub fn drive_popover(&self) -> Option<gtk::PopoverMenu> {
+        self.drive.popover().and_downcast()
     }
 
     /// The pin toggle is only offered in full screen.
@@ -536,5 +620,45 @@ mod tests {
         assert!(bar.pin.is_visible());
         bar.set_pin_visible(false);
         assert!(!bar.pin.is_visible());
+    }
+
+    #[test]
+    fn bar_tracks_all_menu_buttons() {
+        if !on_main_thread() {
+            eprintln!("skipping bar_tracks_all_menu_buttons: GTK needs the main thread on this platform");
+            return;
+        }
+        if gtk::init().is_err() {
+            eprintln!("skipping bar_tracks_all_menu_buttons: GTK could not initialise (no display?)");
+            return;
+        }
+        let bar = CommandBar::new("work", &gio::Menu::new());
+        assert_eq!(bar.menu_buttons().len(), 6);
+        for b in [&bar.power, &bar.drive, &bar.gpio] {
+            assert!(!b.is_visible(), "device menus start hidden");
+        }
+        let enabled = DeviceView {
+            power: ItemState::Enabled,
+            drive: ItemState::Enabled,
+            gpio: ItemState::Enabled,
+            settings: true,
+        };
+        bar.set_device_items(&enabled);
+        for b in [&bar.power, &bar.drive, &bar.gpio] {
+            assert!(b.is_visible() && b.is_sensitive());
+        }
+        bar.set_device_items(&DeviceView {
+            power: ItemState::Disabled("Not connected"),
+            drive: ItemState::Hidden,
+            ..enabled
+        });
+        assert!(bar.power.is_visible() && !bar.power.is_sensitive());
+        assert_eq!(bar.power.tooltip_text().as_deref(), Some("Not connected"));
+        assert!(!bar.drive.is_visible());
+        bar.set_position(BarPosition::Left);
+        assert_eq!(bar.power.tooltip_text().as_deref(), Some("Power — Not connected"));
+        // A menu model doesn't change the sensitivity: `set_device_items` owns it.
+        bar.set_power_menu(gio::Menu::new().upcast_ref());
+        assert!(!bar.power.is_sensitive());
     }
 }

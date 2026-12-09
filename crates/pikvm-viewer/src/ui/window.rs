@@ -351,6 +351,10 @@ impl ViewerWindow {
 
         let system_menu = gio::Menu::new();
         system_menu.append_section(Some("Stream"), &stream_section(local));
+        let device_section = gio::Menu::new();
+        device_section.append(Some("Device settings…"), Some("win.device-settings"));
+        device_section.append(Some("Save screenshot…"), Some("win.save-screenshot"));
+        system_menu.append_section(None, &device_section);
         let bar_section = gio::Menu::new();
         bar_section.append_submenu(Some("Bar position"), &bar_position_menu());
         system_menu.append_section(None, &bar_section);

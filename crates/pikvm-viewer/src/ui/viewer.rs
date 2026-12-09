@@ -1,14 +1,16 @@
 //! One viewer: window + pipeline + kvmd session for a profile.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, Ref, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use adw::prelude::*;
 use gtk::gdk;
-use gtk::glib;
+use gtk::{gio, glib};
 use kvmd_client::auth::{Credentials, Password};
+use kvmd_client::device::DeviceCall;
 use kvmd_client::hid::event::InputEvent;
 use kvmd_client::hid::tracker::PressedTracker;
 use kvmd_client::proto::kvmd::HidState;
@@ -19,6 +21,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::profiles::{Profile, ProfileStore};
 use crate::secrets::SecretStore;
+use crate::ui::device::{DeviceSnapshot, device_error, device_view};
 use crate::ui::keys::{Playback, playable_schedule};
 use crate::ui::status::StreamUiState;
 use crate::ui::window::ViewerWindow;
@@ -34,7 +37,12 @@ enum UiMsg {
     PipelineError(String),
     /// The outcome of a `print_text` (Paste clipboard, Type text…).
     Printed(Result<(), kvmd_client::Error>),
+    /// The outcome of the `Viewer::device_call` with the given id.
+    DeviceDone(u64, Result<(), kvmd_client::Error>),
 }
+
+/// What runs on the GTK thread once a device call has answered.
+type DeviceThen = Box<dyn FnOnce(&Rc<Viewer>, Result<(), kvmd_client::Error>)>;
 
 /// The bar's activity while text sent to kvmd's typer hasn't been accepted yet (the remote may go on typing after).
 const TYPING: &str = "Typing…";
@@ -174,7 +182,14 @@ pub struct Viewer {
     /// The credentials of the latest connect, reused when the certificate is re-trusted.
     pub(crate) creds: RefCell<Option<Credentials>>,
     pub(crate) pending: RefCell<Option<PendingLogin>>,
-    hid: RefCell<Option<HidState>>,
+    /// What the PiKVM offers (ATX, MSD, GPIO, streamer and HID settings), kept across reconnects.
+    device: RefCell<DeviceSnapshot>,
+    /// The continuations of device calls that haven't answered yet, by id.
+    device_calls: RefCell<HashMap<u64, DeviceThen>>,
+    /// The id of the latest device call.
+    last_device_call: Cell<u64>,
+    /// System → Device settings…, enabled while there are settings to show.
+    device_settings: gio::SimpleAction,
     /// Held keys and buttons; shared with the input controllers.
     pub(crate) tracker: Rc<RefCell<PressedTracker>>,
     bar_use: Cell<BarUse>,
@@ -243,7 +258,10 @@ impl Viewer {
             generation: Cell::new(0),
             creds: RefCell::new(None),
             pending: RefCell::new(None),
-            hid: RefCell::new(None),
+            device: RefCell::default(),
+            device_calls: RefCell::default(),
+            last_device_call: Cell::new(0),
+            device_settings: gio::SimpleAction::new("device-settings", None),
             tracker: Rc::new(RefCell::new(PressedTracker::new())),
             bar_use: Cell::new(BarUse::default()),
             playback: RefCell::default(),
@@ -325,6 +343,16 @@ impl Viewer {
             glib::Propagation::Proceed
         });
 
+        // Filled in by the Device settings dialog (Task 8); disabled until there are settings to show.
+        viewer.device_settings.set_enabled(false);
+        viewer.device_settings.connect_activate(|_, _| debug!("device settings: not implemented yet"));
+        viewer.win.window().add_action(&viewer.device_settings);
+
+        // Filled in by the screenshot (Task 9).
+        let save_screenshot = gio::SimpleAction::new("save-screenshot", None);
+        save_screenshot.connect_activate(|_, _| debug!("save screenshot: not implemented yet"));
+        viewer.win.window().add_action(&save_screenshot);
+
         crate::ui::keys::install(&viewer);
         crate::ui::text::install(&viewer);
         crate::ui::input::attach(&viewer, &viewer.win);
@@ -351,7 +379,28 @@ impl Viewer {
             }
             UiMsg::Session(_, SessionEvent::Hid(hid)) => {
                 self.win.set_relative_mouse_banner(!hid.mouse_absolute);
-                *self.hid.borrow_mut() = Some(hid);
+                self.device.borrow_mut().hid = Some(hid);
+                self.refresh_device();
+            }
+            UiMsg::Session(_, SessionEvent::DeviceOnline(online)) => {
+                self.device.borrow_mut().online = online;
+                self.refresh_device();
+            }
+            UiMsg::Session(_, SessionEvent::Atx(atx)) => {
+                self.device.borrow_mut().atx = Some(atx);
+                self.refresh_device();
+            }
+            UiMsg::Session(_, SessionEvent::Msd(msd)) => {
+                self.device.borrow_mut().msd = Some(msd);
+                self.refresh_device();
+            }
+            UiMsg::Session(_, SessionEvent::Gpio(gpio)) => {
+                self.device.borrow_mut().gpio = Some(gpio);
+                self.refresh_device();
+            }
+            UiMsg::Session(_, SessionEvent::StreamerSettings(settings)) => {
+                self.device.borrow_mut().streamer = Some(settings);
+                self.refresh_device();
             }
             UiMsg::Session(_, SessionEvent::LoginSucceeded) => self.login_succeeded(),
             UiMsg::Session(_, SessionEvent::StreamStarting { kind, leg }) => {
@@ -379,15 +428,6 @@ impl Viewer {
                     });
                 }
             }
-            // Device state is not shown yet.
-            UiMsg::Session(
-                _,
-                SessionEvent::DeviceOnline(_)
-                | SessionEvent::Atx(_)
-                | SessionEvent::Msd(_)
-                | SessionEvent::Gpio(_)
-                | SessionEvent::StreamerSettings(_),
-            ) => {}
             UiMsg::WebRtc(generation, _) if generation != self.generation.get() => {}
             UiMsg::WebRtc(_, signal) => {
                 if let Some(s) = self.session.borrow().as_ref() {
@@ -395,6 +435,13 @@ impl Viewer {
                 }
             }
             UiMsg::Printed(result) => self.printed(result),
+            UiMsg::DeviceDone(id, result) => {
+                // Taken out first, so `then` may start another call.
+                let then = self.device_calls.borrow_mut().remove(&id);
+                if let Some(then) = then {
+                    then(self, result);
+                }
+            }
             UiMsg::PipelineError(text) => {
                 error!("pipeline error: {text}");
                 if let Some(s) = self.session.borrow().as_ref() {
@@ -467,7 +514,9 @@ impl Viewer {
         // Release whatever is still held on the old connection before it goes away, then forget it.
         self.release_held();
         self.stop_session();
-        *self.hid.borrow_mut() = None;
+        // A new session reports everything afresh.
+        *self.device.borrow_mut() = DeviceSnapshot::default();
+        self.refresh_device();
         self.tracker.borrow_mut().clear();
         self.win.set_relative_mouse_banner(false);
         let generation = self.generation.get();
@@ -503,6 +552,9 @@ impl Viewer {
         self.stream.borrow_mut().on_connect();
         *self.status.borrow_mut() = None;
         self.refresh_stream_ui();
+        // The old session's `DeviceOnline(false)` will be ignored: the device menus go insensitive now.
+        self.device.borrow_mut().online = false;
+        self.refresh_device();
         if let Some(old) = self.session.borrow_mut().take() {
             self.rt.spawn(old.shutdown());
         }
@@ -695,7 +747,47 @@ impl Viewer {
     }
 
     pub fn hid(&self) -> Option<HidState> {
-        self.hid.borrow().clone()
+        self.device.borrow().hid.clone()
+    }
+
+    /// What the PiKVM offers, as last reported. Don't hold the borrow across a call back into the viewer.
+    #[expect(dead_code, reason = "the device menus and dialogs (Tasks 7 to 12) use it")]
+    pub(crate) fn device(&self) -> Ref<'_, DeviceSnapshot> {
+        self.device.borrow()
+    }
+
+    /// Shows the device state: the bar's Power, Drive and GPIO menus and System → Device settings….
+    fn refresh_device(&self) {
+        let view = device_view(&self.device.borrow());
+        self.device_settings.set_enabled(view.settings);
+        self.win.bar().set_device_items(&view);
+    }
+
+    /// Performs `call` on the PiKVM; `then` runs on the GTK thread exactly once with the outcome, at once with
+    /// `Error::Unreachable` without a session. `Viewer::report` is the usual `then`.
+    #[expect(dead_code, reason = "the device menus and dialogs (Tasks 7 to 12) use it")]
+    pub(crate) fn device_call(
+        self: &Rc<Self>,
+        call: DeviceCall,
+        then: impl FnOnce(&Rc<Viewer>, Result<(), kvmd_client::Error>) + 'static,
+    ) {
+        debug!("device call {}", call.path());
+        let session = self.session.borrow();
+        let Some(s) = session.as_ref() else {
+            drop(session);
+            then(self, Err(kvmd_client::Error::Unreachable("not connected".into())));
+            return;
+        };
+        let id = self.last_device_call.get() + 1;
+        self.last_device_call.set(id);
+        self.device_calls.borrow_mut().insert(id, Box::new(then));
+        let tx = self.tx.clone();
+        s.device_call(
+            call,
+            Box::new(move |result| {
+                let _ = tx.send_blocking(UiMsg::DeviceDone(id, result));
+            }),
+        );
     }
 
     pub fn profile(&self) -> Profile {
@@ -708,6 +800,19 @@ impl Viewer {
         self.stop_session();
         if let Some(p) = &self.pipeline {
             p.stop();
+        }
+    }
+}
+
+/// The usual `then` of `Viewer::device_call`: an error shows as the bar notice "Couldn't <what>: <error>". kvmd
+/// answering 401 shows as "authentication required", like a failed `print_text`: a device call never logs in again.
+#[expect(dead_code, reason = "the device menus and dialogs (Tasks 7 to 12) use it")]
+pub(crate) fn report(what: &str) -> impl FnOnce(&Rc<Viewer>, Result<(), kvmd_client::Error>) + 'static {
+    let what = what.to_owned();
+    move |v, result| {
+        if let Err(e) = result {
+            warn!("device call ({what}): {e}");
+            v.show_notice(&device_error(&what, &e));
         }
     }
 }

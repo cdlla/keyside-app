@@ -1,6 +1,7 @@
 pub mod bar;
 pub mod bar_reveal;
 pub mod connect;
+pub mod device;
 pub mod dialogs;
 pub mod input;
 pub mod keys;
