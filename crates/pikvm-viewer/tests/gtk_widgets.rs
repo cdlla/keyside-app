@@ -2,11 +2,14 @@
 //! its own `main` (`harness = false`). Skips (no display) are reported with `fake_kvmd::skip`.
 use fake_kvmd::skip::{Need, skip};
 use pikvm_viewer::ui::bar::widget_checks;
+use pikvm_viewer::ui::chooser::widget_checks as chooser;
 
 const CHECKS: &[(&str, fn())] = &[
     ("bar_builds_and_shows_activity", widget_checks::bar_builds_and_shows_activity),
     ("bar_tracks_all_menu_buttons", widget_checks::bar_tracks_all_menu_buttons),
     ("bundled_icons_resolve", pikvm_viewer::ui::icons::check_bundled_icons_resolve),
+    ("chooser_lists_profiles_and_opens_one", chooser::chooser_lists_profiles_and_opens_one),
+    ("no_profiles_page_builds", chooser::no_profiles_page_builds),
 ];
 
 fn main() {

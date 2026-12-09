@@ -8,15 +8,25 @@ use std::time::Duration;
 use adw::prelude::*;
 use gtk::gio;
 use kvmd_client::auth::Password;
-use pikvm_viewer::cli::{Command, parse_args, unknown_profile_message};
+use kvmd_client::stream::StreamMode;
+use pikvm_viewer::cli::{Command, Launch, launch_for, parse_args, unknown_profile_message};
+use pikvm_viewer::profiles::Profile;
 use pikvm_viewer::profiles::ProfileStore;
 use pikvm_viewer::runtime::start_runtime;
 use pikvm_viewer::secrets::{KeyringStore, MemoryStore, SecretStore};
+use pikvm_viewer::ui::chooser::{show_chooser, show_no_profiles};
 use pikvm_viewer::ui::icons;
 use pikvm_viewer::ui::viewer::Viewer;
 use pikvm_viewer::video;
 
 const APP_ID: &str = "io.github.pikvm_viewer.PikvmViewer";
+
+/// What the app's `activate` shows.
+enum Start {
+    Viewer { profile: Profile, password_stdin: bool, stream_override: Option<StreamMode> },
+    Choose(Vec<Profile>),
+    NoProfiles,
+}
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -34,7 +44,7 @@ fn main() -> ExitCode {
     };
     let store_path = ProfileStore::default_path();
     let store = ProfileStore::new(store_path.clone());
-    let (profile, password_stdin, stream_override) = match command {
+    let start = match command {
         Command::List => match store.list() {
             Ok(profiles) => {
                 for p in profiles {
@@ -53,15 +63,26 @@ fn main() -> ExitCode {
                 eprintln!("{e:#}");
                 return ExitCode::FAILURE;
             }
-            (profile, password_stdin, None)
+            Start::Viewer { profile, password_stdin, stream_override: None }
         }
         Command::Open { name, password_stdin, stream } => match store.get(&name) {
-            Ok(Some(p)) => (p, password_stdin, stream),
+            Ok(Some(p)) => Start::Viewer { profile: p, password_stdin, stream_override: stream },
             Ok(None) => {
                 let known = store.list().unwrap_or_default();
                 eprintln!("{}", unknown_profile_message(&name, &known));
                 return ExitCode::from(2);
             }
+            Err(e) => {
+                eprintln!("{e:#}");
+                return ExitCode::FAILURE;
+            }
+        },
+        Command::Choose => match store.list() {
+            Ok(profiles) => match launch_for(profiles) {
+                Launch::Open(p) => Start::Viewer { profile: p, password_stdin: false, stream_override: None },
+                Launch::Choose(list) => Start::Choose(list),
+                Launch::NoProfiles => Start::NoProfiles,
+            },
             Err(e) => {
                 eprintln!("{e:#}");
                 return ExitCode::FAILURE;
@@ -80,7 +101,8 @@ fn main() -> ExitCode {
             Arc::new(MemoryStore::default())
         }
     };
-    let stdin_password = if password_stdin { read_stdin_password().map(Password::new) } else { None };
+    let wants_stdin = matches!(start, Start::Viewer { password_stdin: true, .. });
+    let stdin_password = if wants_stdin { read_stdin_password().map(Password::new) } else { None };
 
     let rt = start_runtime();
     icons::register();
@@ -107,23 +129,50 @@ fn main() -> ExitCode {
         gtk::Window::set_default_icon_name(APP_ID);
     });
 
-    let handle = rt.handle().clone();
-    app.connect_activate(move |app| {
-        let viewer = Viewer::new(
-            app,
-            profile.clone(),
-            stream_override,
-            ProfileStore::new(store_path.clone()),
-            secrets.clone(),
-            handle.clone(),
-        );
-        *holder.borrow_mut() = Some(viewer.clone());
-        let stdin = stdin_password.clone();
-        gtk::glib::spawn_future_local(async move { viewer.start(stdin).await });
+    let opener = Rc::new(ViewerOpener { store_path, secrets, handle: rt.handle().clone(), holder });
+    app.connect_activate(move |app| match &start {
+        Start::Viewer { profile, stream_override, .. } => {
+            opener.open_viewer(app, profile.clone(), *stream_override, stdin_password.clone());
+        }
+        Start::Choose(list) => {
+            let opener = opener.clone();
+            let app2 = app.clone();
+            show_chooser(app, list.clone(), move |p| opener.open_viewer(&app2, p, None, None));
+        }
+        Start::NoProfiles => show_no_profiles(app),
     });
     let code = app.run_with_args(&[argv0]);
     rt.shutdown_timeout(Duration::from_secs(2));
     ExitCode::from(code.get())
+}
+
+/// What building a `Viewer` needs besides the profile.
+struct ViewerOpener {
+    store_path: std::path::PathBuf,
+    secrets: Arc<dyn SecretStore>,
+    handle: tokio::runtime::Handle,
+    holder: Rc<RefCell<Option<Rc<Viewer>>>>,
+}
+
+impl ViewerOpener {
+    fn open_viewer(
+        &self,
+        app: &adw::Application,
+        profile: Profile,
+        stream_override: Option<StreamMode>,
+        stdin_password: Option<Password>,
+    ) {
+        let viewer = Viewer::new(
+            app,
+            profile,
+            stream_override,
+            ProfileStore::new(self.store_path.clone()),
+            self.secrets.clone(),
+            self.handle.clone(),
+        );
+        *self.holder.borrow_mut() = Some(viewer.clone());
+        gtk::glib::spawn_future_local(async move { viewer.start(stdin_password).await });
+    }
 }
 
 fn read_stdin_password() -> Option<String> {

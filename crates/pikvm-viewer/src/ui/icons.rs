@@ -27,7 +27,7 @@ pub const ALL: [&str; 13] =
     [SYSTEM, KEYS, TEXT, POWER, DRIVE, GPIO, FULLSCREEN, RESTORE, STOP, PIN, DISCONNECT, TRASH, DISPLAY];
 
 /// The app icon's name (the app ID), bundled under `icons/scalable/apps`.
-const APP_ICON: &str = "io.github.pikvm_viewer.PikvmViewer";
+pub(crate) const APP_ICON: &str = "io.github.pikvm_viewer.PikvmViewer";
 
 /// Registers the compiled GResource. Idempotent; call before building the application.
 pub fn register() {

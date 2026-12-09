@@ -1,4 +1,4 @@
-//! Command-line interface: `--profile NAME`, `--add NAME ...` or `--list`.
+//! Command-line interface: `--profile NAME`, `--add NAME ...`, `--list`, or no arguments (choose a profile).
 
 use clap::{ArgGroup, Parser};
 use kvmd_client::stream::StreamMode;
@@ -19,6 +19,25 @@ pub enum Command {
         password_stdin: bool,
     },
     List,
+    /// Started with no arguments: open the only profile, or let the user choose (spec §5.6).
+    Choose,
+}
+
+/// What a no-argument start does, given the saved profiles.
+#[derive(Debug, PartialEq)]
+pub enum Launch {
+    Open(Profile),
+    Choose(Vec<Profile>),
+    NoProfiles,
+}
+
+/// 0 profiles: `NoProfiles`; 1: `Open` it; more: `Choose` among them in the given order.
+pub fn launch_for(mut profiles: Vec<Profile>) -> Launch {
+    match profiles.len() {
+        0 => Launch::NoProfiles,
+        1 => Launch::Open(profiles.remove(0)),
+        _ => Launch::Choose(profiles),
+    }
 }
 
 #[derive(Parser)]
@@ -69,6 +88,10 @@ fn parse_stream(s: &str) -> Result<StreamMode, String> {
 }
 
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String> {
+    let args: Vec<String> = args.into_iter().collect();
+    if args.len() == 1 {
+        return Ok(Command::Choose);
+    }
     let cli = Cli::try_parse_from(args).map_err(|e| e.to_string())?;
     if cli.list {
         return Ok(Command::List);
@@ -205,10 +228,51 @@ mod tests {
 
     #[test]
     fn rejects_bad_invocations() {
-        assert!(parse_args(args(&[])).unwrap_err().contains("--profile"));
         assert!(parse_args(args(&["--add", "work", "--host", "kvm.example"])).is_err()); // no --user
         assert!(parse_args(args(&["--add", "w", "--host", "h", "--user", "u", "--fingerprint", "zz"])).is_err());
         assert!(parse_args(args(&["--profile", "a", "--list"])).is_err());
+    }
+
+    fn test_profile(name: &str) -> Profile {
+        Profile {
+            name: name.into(),
+            host: "127.0.0.1".into(),
+            port: 443,
+            user: "admin".into(),
+            fingerprint: None,
+            uses_2fa: false,
+            swap_cmd_ctrl: false,
+            stream: StreamMode::Auto,
+            bar_pinned: false,
+            bar_position: Default::default(),
+            shortcuts: vec![],
+            macros: vec![],
+        }
+    }
+
+    #[test]
+    fn no_arguments_choose() {
+        assert_eq!(parse_args(["pikvm-viewer".to_string()]), Ok(Command::Choose));
+        assert_eq!(parse_args(args(&["--list"])), Ok(Command::List));
+        assert!(parse_args(args(&["--host", "h"])).is_err());
+    }
+
+    #[test]
+    fn launch_for_one_profile_opens_it() {
+        assert_eq!(launch_for(vec![test_profile("a")]), Launch::Open(test_profile("a")));
+    }
+
+    #[test]
+    fn launch_for_several_profiles_lists_them_in_order() {
+        assert_eq!(
+            launch_for(vec![test_profile("b"), test_profile("a")]),
+            Launch::Choose(vec![test_profile("b"), test_profile("a")])
+        );
+    }
+
+    #[test]
+    fn launch_for_none_says_so() {
+        assert_eq!(launch_for(vec![]), Launch::NoProfiles);
     }
 
     #[test]
