@@ -50,8 +50,8 @@ What the script does, in order:
     not run modified binaries without a signature. An ad-hoc signature carries no identity.
 
 At start, the launcher points GStreamer (plugins, scanner and a registry in
-`~/Library/Caches/io.github.pikvm-viewer.PikvmViewer/`), GDK-Pixbuf and `XDG_DATA_DIRS` at the
-bundle. Then it runs the real binary.
+`~/Library/Caches/io.github.pikvm-viewer.PikvmViewer/`), GDK-Pixbuf, GIO modules and
+`XDG_DATA_DIRS` at the bundle. Then it runs the real binary.
 
 ## Licence policy
 
@@ -101,7 +101,10 @@ xcrun stapler staple "PiKVM Viewer.app"
 
 ## Notes
 
-- If the repository sits in a folder that a file provider manages (for example iCloud Drive's
-  Documents), the system can add Finder attributes to the `.app` folder after the build. A later
-  `codesign --verify --strict` then reports "detritus". The script clears the attributes before it
-  signs and verifies. Running `/usr/bin/xattr -cr` on the bundle again clears them.
+- The bundle is assembled and signed in a temporary folder, then moved to `target/macos/`. A file
+  provider (for example iCloud Drive's Documents) can add Finder attributes to new folders at any
+  time, and codesign then refuses them as "detritus". So after the move the script verifies without
+  `--strict`. Running `/usr/bin/xattr -cr` on the bundle clears the attributes for a later strict
+  check.
+- The launcher sets `GIO_MODULE_DIR` to an empty bundled folder and unsets `GIO_EXTRA_MODULES`.
+  The bundled GLib has Homebrew's module folder compiled in, and must not load modules from there.

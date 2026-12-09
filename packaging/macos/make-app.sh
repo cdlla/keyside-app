@@ -23,11 +23,6 @@ LICENCE_OVERRIDES=(
 
 cd "$(dirname "$0")/../.."
 ROOT="$(pwd)"
-CONTENTS="$OUT/Contents"
-FW="$CONTENTS/Frameworks"
-RES="$CONTENTS/Resources"
-LICENSES="$RES/licenses"
-THIRD_PARTY="$LICENSES/THIRD-PARTY.md"
 
 die() { echo "make-app: $*" >&2; exit 1; }
 
@@ -37,6 +32,15 @@ done
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
+# The bundle is assembled and signed in the temporary folder, then moved to $OUT. A file provider
+# (for example iCloud Drive's Documents, where a repository may live) adds Finder attributes to new
+# folders at any moment, which makes codesign refuse ("detritus") at random.
+STAGE="$WORK/$APP_NAME.app"
+CONTENTS="$STAGE/Contents"
+FW="$CONTENTS/Frameworks"
+RES="$CONTENTS/Resources"
+LICENSES="$RES/licenses"
+THIRD_PARTY="$LICENSES/THIRD-PARTY.md"
 # gst-inspect-1.0 would otherwise update the user's own registry.
 export GST_REGISTRY_1_0="$WORK/gst-registry.bin"
 BREW_JSON="$WORK/brew.json"
@@ -99,6 +103,7 @@ check_licence() {
       licence="${override%%|*}"
     fi
   done
+  [ -n "${licence// /}" ] || die "refusing $(basename "$file"): formula $formula has no licence in brew info"
   # The spec rule first: a licence that names GPL but also LGPL passes (Homebrew lists the licences of
   # the whole formula, whose library is normally the LGPL part). Then the SPDX test for "A OR B".
   if [[ "$licence" != *GPL* || "$licence" == *LGPL* ]]; then
@@ -144,7 +149,10 @@ name_tool() {
 
 # add_rpath <macho> <rpath>: add an LC_RPATH unless it is already there.
 add_rpath() {
-  otool -l "$1" | grep -A2 LC_RPATH | grep -qF " path $2 " && return 0
+  # Capture first: grep -q exiting early would SIGPIPE otool and fail the pipeline under pipefail.
+  local cmds
+  cmds="$(otool -l "$1")"
+  [[ "$cmds" == *" path $2 "* ]] && return 0
   name_tool -add_rpath "$2" "$1"
 }
 
@@ -227,8 +235,7 @@ cargo build --release -p pikvm-viewer
 VERSION="$(cargo metadata --no-deps --format-version 1 | ruby -rjson -e '
   print JSON.parse(STDIN.read)["packages"].find { |p| p["name"] == "pikvm-viewer" }["version"]')"
 
-echo "==> 2. bundle folders: $OUT"
-rm -rf "$OUT"
+echo "==> 2. bundle folders (staged in $STAGE)"
 mkdir -p "$CONTENTS/MacOS" "$FW" "$RES/lib/gstreamer-1.0" "$RES/share" "$RES/libexec" "$LICENSES"
 
 echo "==> 3. binary and launcher"
@@ -262,17 +269,21 @@ for so in "$BREW"/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.so; do
   cp "$(realpath "$so")" "$LOADERS/$(basename "$so")"
   copy_deps "$LOADERS/$(basename "$so")" "$(realpath "$so")"
 done
+# The launcher points GIO_MODULE_DIR here so the bundled GLib never loads Homebrew's GIO modules.
+# No GIO module is bundled; the empty folder is kept with a README.
+mkdir -p "$RES/lib/gio/modules"
+echo "Empty on purpose: GIO_MODULE_DIR points here so no system GIO modules are loaded." > "$RES/lib/gio/modules/README"
 mkdir -p "$RES/share/glib-2.0/schemas"
 cp "$BREW/share/glib-2.0/schemas/gschemas.compiled" "$RES/share/glib-2.0/schemas/"
 # Modified Mach-O files must be signed before anything loads them (gdk-pixbuf-query-loaders below).
-find "$OUT" -type f \( -perm +111 -o -name '*.dylib' -o -name '*.so' \) -print0 |
+find "$STAGE" -type f \( -perm +111 -o -name '*.dylib' -o -name '*.so' \) -print0 |
   while IFS= read -r -d '' f; do
-    if file "$f" | grep -q 'Mach-O'; then codesign --force --sign - "$f" 2>/dev/null; fi
+    if [[ "$(file "$f")" == *Mach-O* ]]; then codesign --force --sign - "$f" 2>/dev/null; fi
   done
-ABS_RES="$ROOT/$RES"
+ABS_RES="$RES"
 # The Homebrew tool loads the bundled copies next to its own GLib; objc warns about the duplicate
 # classes, which is harmless here.
-gdk-pixbuf-query-loaders "$ROOT/$LOADERS"/*.so > "$WORK/loaders.cache" 2> "$WORK/query-loaders.err" ||
+gdk-pixbuf-query-loaders "$LOADERS"/*.so > "$WORK/loaders.cache" 2> "$WORK/query-loaders.err" ||
   { cat "$WORK/query-loaders.err" >&2; die "gdk-pixbuf-query-loaders failed"; }
 grep -v 'is implemented in both' "$WORK/query-loaders.err" >&2 || true
 ABS_RES="$ABS_RES" ruby -e 'print STDIN.read.gsub(ENV["ABS_RES"], "@BUNDLE_RESOURCES@")' \
@@ -316,29 +327,39 @@ cp LICENSE-MIT LICENSE-APACHE "$LICENSES/"
 echo "==> 11. no Homebrew paths left"
 bad=0
 while IFS= read -r -d '' f; do
-  file "$f" | grep -q 'Mach-O' || continue
-  if otool -L "$f" | sed 1d | grep -qE "$BREW|/usr/local"; then
-    echo "make-app: Homebrew path left in $f:" >&2
-    otool -L "$f" | sed 1d | grep -E "$BREW|/usr/local" >&2
+  # Each tool's output is captured, then tested: grep -q exiting early would SIGPIPE the producer
+  # and make the pipeline fail under pipefail, so a test could pass or fail for the wrong reason.
+  kind="$(file "$f")"
+  [[ "$kind" == *Mach-O* ]] || continue
+  links="$(otool -L "$f" | sed 1d)"
+  hits="$(printf '%s\n' "$links" | grep -E "$BREW|/usr/local" || true)"
+  if [ -n "$hits" ]; then
+    printf 'make-app: Homebrew path left in %s:\n%s\n' "$f" "$hits" >&2
     bad=1
   fi
-  if rpaths_of "$f" | grep -qE "$BREW|/usr/local"; then
-    echo "make-app: Homebrew rpath left in $f" >&2
+  hits="$(rpaths_of "$f" | grep -E "$BREW|/usr/local" || true)"
+  if [ -n "$hits" ]; then
+    printf 'make-app: Homebrew rpath left in %s: %s\n' "$f" "$hits" >&2
     bad=1
   fi
   # Every @rpath reference except the file's own id must be satisfied by a bundled library.
   id="$(otool -D "$f" | sed -n 2p)"
-  for ref in $(otool -L "$f" | sed 1d | awk '{ print $1 }' | grep '^@rpath/' | grep -vxF "${id:-//}" || true); do
+  for ref in $(printf '%s\n' "$links" | awk '{ print $1 }' | grep '^@rpath/' | grep -vxF "${id:-//}" || true); do
     [ -e "$FW/${ref#@rpath/}" ] || { echo "make-app: $f needs $ref, which is not in Frameworks" >&2; bad=1; }
   done
-done < <(find "$OUT" -type f \( -perm +111 -o -name '*.dylib' -o -name '*.so' \) -print0)
+done < <(find "$STAGE" -type f \( -perm +111 -o -name '*.dylib' -o -name '*.so' \) -print0)
 [ "$bad" = 0 ] || exit 1
 
 echo "==> 12. ad-hoc signature"
 # Finder and file-provider attributes on the folders make codesign refuse ("detritus").
-/usr/bin/xattr -cr "$OUT"
-codesign --force --deep --sign - "$OUT"
-codesign --verify --deep --strict "$OUT"
+/usr/bin/xattr -cr "$STAGE"
+codesign --force --deep --sign - "$STAGE"
+codesign --verify --deep --strict "$STAGE"
+rm -rf "$OUT"
+mkdir -p "$(dirname "$OUT")"
+mv "$STAGE" "$OUT"
+# Not --strict: a file provider may already have tagged the moved folder (see README).
+codesign --verify --deep "$OUT"
 
 echo "Built $OUT ($(du -sh "$OUT" | cut -f1))"
 if [ -s "$WORK/gpl-allowed" ]; then
