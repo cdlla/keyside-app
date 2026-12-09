@@ -1,3 +1,5 @@
+<img src="crates/pikvm-viewer/resources/icons/scalable/apps/io.github.cdlla.pikvm_viewer.svg" width="96" alt="">
+
 # pikvm-viewer
 
 A native desktop viewer for PiKVM devices. It shows the H.264 video stream and sends keyboard and mouse input over the kvmd WebSocket API, without a browser.

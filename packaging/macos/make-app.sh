@@ -12,7 +12,7 @@ BUNDLE_ID="io.github.cdlla.pikvm-viewer"
 OUT="target/macos/$APP_NAME.app"
 PLUGINS=(coreelements app typefindfunctions videoparsersbad applemedia jpeg videoconvertscale opengl webrtc nice rtp rtpmanager srtp dtls sctp opus audioconvert audioresample volume autodetect osxaudio)
 BREW="$(brew --prefix)"
-ICON_SVG="crates/pikvm-viewer/resources/icons/scalable/apps/io.github.cdlla.pikvm_viewer.svg"
+ICON_SVG="packaging/macos/AppIcon.svg"  # the tiled macOS form of the app icon
 
 # Formulae whose Homebrew licence names GPL parts that are not in the bundled library.
 # Format: "formula|licence of the bundled library|reason".
@@ -29,6 +29,7 @@ die() { echo "make-app: $*" >&2; exit 1; }
 for tool in cargo otool install_name_tool codesign iconutil rsvg-convert ruby python3 gst-inspect-1.0 gdk-pixbuf-query-loaders file realpath; do
   command -v "$tool" >/dev/null || die "missing tool: $tool"
 done
+[ -f "$ICON_SVG" ] || die "missing app icon: $ICON_SVG"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
