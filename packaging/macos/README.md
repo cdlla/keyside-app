@@ -7,14 +7,15 @@ stands for that name.
 
 ## Prerequisites
 
-Apple silicon or Intel Mac with Xcode command-line tools, Rust, and these Homebrew packages:
+An Apple silicon Mac with Xcode command-line tools, Rust, and these Homebrew packages:
 
 ```sh
-brew install gtk4 libadwaita gstreamer libnice-gstreamer librsvg
+brew install gtk4 libadwaita gstreamer libnice-gstreamer librsvg pkgconf
 ```
 
 The script never installs anything. If a tool or plugin is missing, it stops and names it (for
-example `libgstnice.dylib`, which comes from `libnice-gstreamer`).
+example `libgstnice.dylib`, which comes from `libnice-gstreamer`). The one download is cairo's
+source tarball, on the first run (see below).
 
 ## Build
 
@@ -26,6 +27,8 @@ Output: `target/macos/<App Name>.app` (about 70 MB). It is under `target/`, so g
 
 What the script does, in order:
 
+0. Rebuilds cairo's script interpreter without lzo (`cairo-script-nolzo.sh`, see below), when
+   Homebrew's copy links `liblzo2`.
 1. `cargo build --release -p pikvm-desktop-viewer`.
 2. Creates the bundle folders in Apple's layout: code goes in `Contents/MacOS`,
    `Contents/Frameworks` and `Contents/PlugIns`, and `Contents/Resources` holds no code.
@@ -38,8 +41,9 @@ What the script does, in order:
    `applemedia`). The script does not bundle FFmpeg (`avdec_h264`), because Homebrew builds it as
    GPL, or `openh264`.
 5. Walks `otool -L` of every Mach-O file and copies each Homebrew library into
-   `Contents/Frameworks/` once. It rewrites the references to `@rpath/<name>`, removes Homebrew
-   rpaths, and adds an rpath to `Contents/Frameworks` that suits each file's depth.
+   `Contents/Frameworks/` once, except cairo's script interpreter, which comes from step 0. It
+   rewrites the references to `@rpath/<name>`, removes Homebrew rpaths, and adds an rpath to
+   `Contents/Frameworks` that suits each file's depth.
 6. Checks the licence of every copied file (see below).
 7. Copies the GDK-Pixbuf loaders to `Contents/PlugIns/gdk-pixbuf/loaders/`, and
    writes a `loaders.cache` template to `Contents/Resources/lib/gdk-pixbuf-2.0/2.10.0/` in which
@@ -54,7 +58,7 @@ What the script does, in order:
     linked into the binary, including MPL-2.0 `gst-plugin-gtk4`, with their licence texts).
 11. Fails if any Mach-O file is under `Contents/Resources`, or if `otool` still shows a
     `/opt/homebrew` or `/usr/local` path, or an `@rpath` library that is not bundled, in any Mach-O
-    file.
+    file. Also fails if any file in the bundle is named `liblzo2*` or links it.
 12. Signs the bundle ad hoc (`codesign --sign -`) and verifies the signature. Apple silicon will
     not run modified binaries without a signature. An ad-hoc signature carries no identity.
 
@@ -85,22 +89,57 @@ The app is MIT OR Apache-2.0, so the bundle must not contain GPL-only code.
   override table for formulae whose library is permissive while other parts are GPL: `xz`
   (liblzma, 0BSD) and `zstd` (libzstd, BSD-3-Clause).
 
-**Known blocker.** Homebrew's GTK 4 links `libcairo-script-interpreter`, which links `liblzo2`
-from the `lzo` formula (GPL-2.0-or-later). So with the current Homebrew GTK the script refuses to
-build. To build anyway for a local test:
-
-```sh
-ALLOW_GPL=lzo packaging/macos/make-app.sh
-```
-
-This stamps `THIRD-PARTY.md` "NOT REDISTRIBUTABLE" and prints a warning at the end. Do not share a
-bundle built this way. Shipping one needs one of: a GTK/cairo build without lzo, or distributing
-the bundle (not the source repository) under GPL-3.0-or-later with an offer of the corresponding
-source. Which one is the maintainer's call.
+`ALLOW_GPL=formula[,formula...]` lets the named GPL-only formulae through, for a local test build
+only. It stamps `THIRD-PARTY.md` "NOT REDISTRIBUTABLE" and prints a warning at the end; do not share
+a bundle built this way. No build needs it today. It stays as an escape hatch in case a new Homebrew
+release pulls in another GPL-only library.
 
 Formulae whose Homebrew licence lists both GPL and LGPL parts (for example `gettext`, `fribidi`,
 `gnutls`, `libidn2`) pass under the rule above. The rule assumes the bundled library is the LGPL
 part. Check this before a public release.
+
+## cairo's script interpreter is rebuilt without lzo
+
+**Why.** Homebrew's GTK 4 links `libcairo-script-interpreter.2.dylib`, and Homebrew builds that
+library with `liblzo2` from the `lzo` formula, which is GPL-2.0-or-later. A bundle with it can't be
+shared under the app's licence. The interpreter itself is cairo's, `LGPL-2.1-only OR MPL-1.1`, and in
+cairo's build lzo is optional.
+
+**What GTK uses it for.** Only GSK's render-node parser calls the interpreter, when it reads a
+`cairo` render node that holds a script (GTK's inspector and `gtk4-rendernode-tool` do this). The app
+never parses render nodes, so the rebuilt copy changes nothing it does. Without lzo, the interpreter
+can't read LZO-compressed data in a cairo script; nothing else changes.
+
+**The script.** `cairo-script-nolzo.sh` builds the library on its own from the unmodified upstream
+source, with `clang`, against Homebrew's installed cairo, freetype and fontconfig:
+
+1. It refuses unless Homebrew's cairo (`pkg-config --modversion cairo`) is the pinned version.
+2. It downloads the pinned tarball to `target/macos/deps/` once, and checks its sha256 before every
+   build. On a mismatch it deletes the file and stops.
+3. It compiles the interpreter's seven C files with a small `config.h` that leaves lzo out, for
+   arm64 and the same minimum macOS as Homebrew's `libcairo`, and links them with the same install
+   name (`@rpath/libcairo-script-interpreter.2.dylib`) and Darwin versions as cairo's own build.
+4. It checks the result against Homebrew's copy and stops on any difference: the same exported
+   symbols, the same imported symbols minus lzo's, every cairo symbol it imports exported by
+   Homebrew's `libcairo`, no lzo anywhere, the install name, the versions, and arm64 only.
+5. It writes `target/macos/deps/cairo-script-interpreter-<version>-nolzo/`: the library, cairo's
+   `COPYING*` files, `SOURCE.md` (the source URL, the sha256, the `config.h` and the exact commands)
+   and a stamp. While the stamp matches the script and its pins, a later run prints `up to date` and
+   does nothing.
+
+`make-app.sh` runs it only when Homebrew's interpreter links `liblzo2`, bundles the rebuilt copy in
+place of Homebrew's, lists it in `THIRD-PARTY.md` as "cairo (libcairo-script-interpreter, rebuilt
+without lzo)", and copies `SOURCE.md` and the licence files to `licenses/cairo-script-interpreter/`.
+When Homebrew stops linking lzo, `make-app.sh` says so and bundles Homebrew's copy; the script can
+then be retired.
+
+**The pins** are the three constants at the top of the script: `CAIRO_VERSION`, `CAIRO_URL` and
+`CAIRO_SHA256`. When Homebrew moves to a new cairo, the script refuses until they are updated. Update
+all three together: the version Homebrew has installed, the release tarball's URL on
+`cairographics.org/releases/`, and its sha256, which must equal the checksum in Homebrew's `cairo`
+formula (`urls.stable.checksum` in `brew info --json=v2 cairo`). Also update the version and sha256 in
+the `THIRD-PARTY.md` row in `make-app.sh`. Then run the script: its checks show whether the
+interpreter's interface changed.
 
 ## Gatekeeper
 

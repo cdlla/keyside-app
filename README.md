@@ -20,7 +20,7 @@ The screenshots show a made-up desktop served by the test server; [`docs/screens
 
 **Flatpak.** Until it is on Flathub, build it yourself from `packaging/flatpak/`; see [`packaging/flatpak/README.md`](packaging/flatpak/README.md) for the prerequisites and commands.
 
-**macOS.** There is no downloadable app yet; build from source as below. `packaging/macos/make-app.sh` bundles a self-contained `PiKVM Desktop Viewer.app` from Homebrew's libraries, but with today's Homebrew GTK it refuses to build a redistributable bundle: GTK links the GPL library `liblzo2` (through cairo), and the app is MIT OR Apache-2.0. `ALLOW_GPL=lzo packaging/macos/make-app.sh` builds one for your own use only, marked not redistributable. See [`packaging/macos/README.md`](packaging/macos/README.md) for the licence and Gatekeeper notes.
+**macOS.** There is no downloadable app yet; build from source as below. `packaging/macos/make-app.sh` bundles a self-contained `PiKVM Desktop Viewer.app` from Homebrew's libraries on an Apple silicon Mac. Homebrew's build of cairo's script interpreter, which GTK links, uses the GPL library `liblzo2`, so the script rebuilds that one library from cairo's source without it, and the bundle holds no GPL code. See [`packaging/macos/README.md`](packaging/macos/README.md) for the licence and Gatekeeper notes.
 
 **From source.** Install Rust and the packages for your system, then:
 

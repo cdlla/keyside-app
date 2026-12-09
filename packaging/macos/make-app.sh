@@ -3,6 +3,9 @@
 # Run from anywhere on a Mac with the Homebrew packages already installed; see README.md.
 # It never installs anything, never signs with an identity (ad-hoc only) and never notarises.
 #
+# Homebrew's cairo script interpreter links the GPL library liblzo2, so step 0 rebuilds it without lzo
+# (cairo-script-nolzo.sh) and the bundle gets that copy instead.
+#
 # ALLOW_GPL=formula[,formula...] lets the named GPL-only formulae through for a local smoke
 # build only. THIRD-PARTY.md is then stamped NOT REDISTRIBUTABLE.
 set -euo pipefail
@@ -51,6 +54,20 @@ for tool in cargo otool install_name_tool codesign iconutil rsvg-convert ruby py
   command -v "$tool" >/dev/null || die "missing tool: $tool"
 done
 [ -f "$ICON_SVG" ] || die "missing app icon: $ICON_SVG"
+
+# GTK links cairo's script interpreter, and Homebrew's copy of it links liblzo2 (GPL-2.0-or-later).
+# copy_deps bundles the copy rebuilt without lzo from CSI_DIR instead.
+echo "==> 0. cairo script interpreter without lzo"
+HB_CSI="$BREW/opt/cairo/lib/libcairo-script-interpreter.2.dylib"
+CSI_DIR=""
+hb_csi_links="$(otool -L "$HB_CSI")" || die "cannot read $HB_CSI"
+if [[ "$hb_csi_links" == *liblzo2* ]]; then
+  packaging/macos/cairo-script-nolzo.sh
+  CSI_DIR="$(packaging/macos/cairo-script-nolzo.sh --print-dir)"
+  case "$CSI_DIR" in /*) ;; *) CSI_DIR="$ROOT/$CSI_DIR" ;; esac
+else
+  echo "make-app: Homebrew's cairo script interpreter no longer links lzo; cairo-script-nolzo.sh can be retired"
+fi
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -252,7 +269,15 @@ copy_deps() {
     real="$(resolve_ref "$dep" "$origin")" || die "$(basename "$macho") needs $dep, which cannot be found"
     case "$real" in "$BREW"/* | /usr/local/*) ;; *) continue ;; esac
     base="$(basename "$real")"
-    if [ ! -e "$FW/$base" ]; then
+    if [ ! -e "$FW/$base" ] && [ "$base" = libcairo-script-interpreter.2.dylib ] && [ -n "$CSI_DIR" ]; then
+      # The copy rebuilt without lzo (step 0) replaces Homebrew's; its licence is cairo's own.
+      cp "$CSI_DIR/$base" "$FW/$base"
+      echo "| cairo (libcairo-script-interpreter, rebuilt without lzo) | 1.18.6 | \`LGPL-2.1-only OR MPL-1.1\` | https://cairographics.org/releases/cairo-1.18.6.tar.xz (sha256 1c767308…f157d4); see cairo-script-interpreter/SOURCE.md |" \
+        >> "$WORK/third-party-rows"
+      mkdir -p "$LICENSES/cairo-script-interpreter"
+      cp "$CSI_DIR/SOURCE.md" "$CSI_DIR"/COPYING* "$LICENSES/cairo-script-interpreter/"
+      copy_deps "$FW/$base" "$CSI_DIR/$base"
+    elif [ ! -e "$FW/$base" ]; then
       check_licence "$real"
       cp "$real" "$FW/$base"
       copy_deps "$FW/$base" "$real"
@@ -362,8 +387,11 @@ packaging/third-party-crates.sh "$LICENSES/rust-crates"
   sort "$WORK/third-party-rows"
 } > "$THIRD_PARTY"
 
-echo "==> 11. no Homebrew paths left, no code in Resources"
+echo "==> 11. no Homebrew paths left, no code in Resources, no lzo"
 bad=0
+while IFS= read -r -d '' f; do
+  echo "make-app: lzo in the bundle: $f" >&2; bad=1
+done < <(find "$STAGE" -name 'liblzo2*' -print0)
 while IFS= read -r -d '' f; do
   kind="$(file "$f")"
   if [[ "$kind" == *Mach-O* ]]; then echo "make-app: code in Resources: $f" >&2; bad=1; fi
@@ -374,6 +402,7 @@ while IFS= read -r -d '' f; do
   kind="$(file "$f")"
   [[ "$kind" == *Mach-O* ]] || continue
   links="$(otool -L "$f" | sed 1d)"
+  [[ "$links" != *liblzo2* ]] || { echo "make-app: lzo in the bundle: $f" >&2; bad=1; }
   hits="$(printf '%s\n' "$links" | grep -E "$BREW|/usr/local" || true)"
   if [ -n "$hits" ]; then
     printf 'make-app: Homebrew path left in %s:\n%s\n' "$f" "$hits" >&2
