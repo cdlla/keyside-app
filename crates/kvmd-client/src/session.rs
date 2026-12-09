@@ -20,7 +20,7 @@ use crate::auth::{AuthToken, Credentials, login};
 use crate::device::{self, DeviceCall, UploadProgress, UploadRequest};
 use crate::hid::event::InputEvent;
 use crate::http::https_request;
-use crate::input::run_input;
+use crate::input::{InputEnd, InputMsg, run_input};
 use crate::janus::WebRtcCtl;
 use crate::media::FrameSink;
 use crate::proto::device::{AtxState, GpioState, MsdState, StreamerSettings};
@@ -31,10 +31,9 @@ use crate::tls::{Endpoint, Fingerprint};
 
 /// How long shutdown waits for queued input to be flushed to the server.
 const SHUTDOWN_FLUSH: Duration = Duration::from_millis(500);
-/// How long a `reconnect_now` keeps the input connection running before tearing it down, so input queued just
-/// before it (key and button releases) still reaches the server. Always waited in full: the input channel stays
-/// open across the reconnect.
-const RECONNECT_FLUSH: Duration = Duration::from_millis(100);
+/// How long a `reconnect_now` waits for the input connection to reach its `Drain` marker, for when the socket is
+/// stalled and the queued input can't be sent. A healthy reconnect never waits for it: it ends at the marker.
+const RECONNECT_STALL: Duration = Duration::from_millis(500);
 
 /// When a leg's task ends, how long `/api/ws` gets to show that the whole connection was closed. If `/api/ws`
 /// ends within it, this is a connection drop: the session reconnects and keeps the sticky leg. Otherwise the
@@ -223,7 +222,7 @@ async fn print_text(ep: Endpoint, pin: Fingerprint, token: Option<AuthToken>, te
 }
 
 pub struct SessionHandle {
-    input: UnboundedSender<InputEvent>,
+    input: UnboundedSender<InputMsg>,
     cmds: UnboundedSender<Cmd>,
     reconnect: UnboundedSender<()>,
     shutdown: oneshot::Sender<()>,
@@ -235,7 +234,7 @@ pub struct SessionHandle {
 impl SessionHandle {
     /// Queues an input event. Events queued while disconnected are discarded.
     pub fn send(&self, ev: InputEvent) {
-        let _ = self.input.send(ev);
+        let _ = self.input.send(InputMsg::Event(ev));
     }
 
     pub fn request_keyframe(&self) {
@@ -309,8 +308,11 @@ impl SessionHandle {
     }
 
     /// Skips a pending back-off sleep, or tears down the current connection and connects again. Input already
-    /// queued (key and button releases) is sent on the current connection first.
+    /// queued (key and button releases) is sent on the current connection first, in order; a stalled socket is
+    /// given up after `RECONNECT_STALL`.
     pub fn reconnect_now(&self) {
+        // Marker first: when the supervisor wakes, the marker is already behind every earlier event.
+        let _ = self.input.send(InputMsg::Drain);
         let _ = self.reconnect.send(());
     }
 
@@ -363,6 +365,7 @@ pub fn spawn_session(
 }
 
 /// Why one connection ended.
+#[derive(Debug)]
 enum End {
     Shutdown,
     ReconnectNow,
@@ -374,10 +377,28 @@ struct Supervisor {
     emit: OnEvent,
     video: Video,
     frames: Frames,
-    input: UnboundedReceiver<InputEvent>,
+    input: UnboundedReceiver<InputMsg>,
     cmds: UnboundedReceiver<Cmd>,
     reconnect: UnboundedReceiver<()>,
     shutdown: oneshot::Receiver<()>,
+}
+
+fn input_end(r: Result<InputEnd, Error>) -> End {
+    match r {
+        Ok(InputEnd::Closed) => End::Shutdown,
+        Ok(InputEnd::Drained) => End::ReconnectNow,
+        Err(e) => End::Failed(e),
+    }
+}
+
+/// Waits for `input` to reach the reconnect marker, at most `limit`. Whatever happens, the connection ends
+/// with `End::ReconnectNow`: the user asked for it.
+async fn drain_for_reconnect<F>(input: F, limit: Duration) -> End
+where
+    F: Future<Output = Result<InputEnd, Error>>,
+{
+    let _ = timeout(limit, input).await;
+    End::ReconnectNow
 }
 
 fn drain<T>(rx: &mut UnboundedReceiver<T>) {
@@ -624,15 +645,12 @@ impl Supervisor {
         let (mut live_since, mut shown) = (None::<Instant>, None::<SessionStatus>);
         let end = loop {
             tokio::select! {
-                r = &mut input => break r.map_or_else(End::Failed, |()| End::Shutdown),
+                r = &mut input => break input_end(r),
                 _ = &mut self.shutdown => {
                     let _ = tokio::time::timeout(SHUTDOWN_FLUSH, &mut input).await;
                     break End::Shutdown;
                 }
-                Some(()) = self.reconnect.recv() => {
-                    let _ = tokio::time::timeout(RECONNECT_FLUSH, &mut input).await;
-                    break End::ReconnectNow;
-                }
+                Some(()) = self.reconnect.recv() => break drain_for_reconnect(&mut input, RECONNECT_STALL).await,
                 Some(cmd) = self.cmds.recv() => match cmd {
                     Cmd::Keyframe => video.keyframe(),
                     Cmd::SetStream(mode) => video.set_stream(mode, &env).await,
@@ -679,7 +697,7 @@ impl Supervisor {
                     Err(e) => break End::Failed(e),
                     Ok(reason) => {
                         if let Ok(r) = timeout(LEG_FAIL_GRACE, &mut input).await {
-                            break r.map_or_else(End::Failed, |()| End::Shutdown);
+                            break input_end(r);
                         }
                         // The policy's next pick depends on what `/api/ws` said meanwhile (`features.h264`).
                         while let Ok(ev) = kvmd_rx.try_recv() {
@@ -726,5 +744,34 @@ mod tests {
         assert!(marks_online(&ev(r#"{"event_type":"atx","event":{"enabled":true}}"#)));
         assert!(!marks_online(&KvmdEvent::Pong));
         assert!(!marks_online(&ev(r#"{"event_type":"something_new","event":{}}"#)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_for_reconnect_ends_at_the_marker() {
+        let start = Instant::now();
+        let end = drain_for_reconnect(async { Ok(InputEnd::Drained) }, RECONNECT_STALL).await;
+        assert!(matches!(end, End::ReconnectNow), "{end:?}");
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_for_reconnect_gives_up_on_a_stalled_socket() {
+        let start = Instant::now();
+        let end = drain_for_reconnect(std::future::pending(), RECONNECT_STALL).await;
+        assert!(matches!(end, End::ReconnectNow), "{end:?}");
+        assert_eq!(start.elapsed(), RECONNECT_STALL);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_for_reconnect_after_an_input_error_still_reconnects() {
+        let end = drain_for_reconnect(async { Err(Error::Unreachable("x".into())) }, RECONNECT_STALL).await;
+        assert!(matches!(end, End::ReconnectNow), "{end:?}");
+    }
+
+    #[test]
+    fn input_end_maps_every_outcome() {
+        assert!(matches!(input_end(Ok(InputEnd::Closed)), End::Shutdown));
+        assert!(matches!(input_end(Ok(InputEnd::Drained)), End::ReconnectNow));
+        assert!(matches!(input_end(Err(Error::Unreachable("x".into()))), End::Failed(Error::Unreachable(_))));
     }
 }

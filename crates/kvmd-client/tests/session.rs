@@ -284,6 +284,57 @@ async fn reconnect_now_sends_queued_releases_first() {
     h.shutdown().await;
 }
 
+const CODES: &[&str] = &[
+    "KeyA", "KeyB", "KeyC", "KeyD", "KeyE", "KeyF", "KeyG", "KeyH", "KeyI", "KeyJ", "KeyK", "KeyL", "KeyM", "KeyN",
+    "KeyO", "KeyP", "KeyQ", "KeyR", "KeyS", "KeyT", "KeyU", "KeyV", "KeyW", "KeyX", "KeyY", "KeyZ",
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconnect_now_sends_a_long_queue_in_order() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let (h, rec, _sink) = spawn(cfg(&ep, &pin, admin()));
+    rec.wait_for(live, secs(5)).await;
+    common::wait_until(|| f.stream_clients() == 1, secs(2)).await;
+    tokio::time::sleep(ms(50)).await;
+    for i in 0..2000 {
+        h.send(InputEvent::Key { code: CODES[i % 26], pressed: false });
+    }
+    h.reconnect_now();
+    common::wait_until(|| f.input_messages().len() >= 2000, secs(5)).await;
+    common::wait_until(|| f.ws_queries().len() >= 2, secs(5)).await;
+    // Everything arrived on the first connection: nothing more once the second one is up.
+    assert_eq!(f.input_messages().len(), 2000);
+    let seen: Vec<String> = f.input_messages().iter().map(|m| fake_kvmd::describe_input(m)).collect();
+    let want: Vec<String> = (0..2000).map(|i| format!("key {} up", CODES[i % 26])).collect();
+    assert_eq!(seen, want);
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconnect_now_during_handshake_reconnects_without_replaying() {
+    let (f, ep, pin) = common::start(FakeOptions { ws_delay: ms(400), ..Default::default() }).await;
+    let (h, rec, _sink) = spawn(cfg(&ep, &pin, admin()));
+    rec.wait_for(|e| *e == SessionEvent::LoginSucceeded, secs(5)).await;
+    // Logged in, but the /api/ws upgrade is still pending. The short sleep lets the supervisor get past its
+    // stale-input drain at the top of the loop, so the reconnect request lands during the handshake.
+    tokio::time::sleep(ms(50)).await;
+    h.send(InputEvent::Key { code: "KeyA", pressed: true });
+    h.reconnect_now();
+    common::wait_until(|| f.ws_queries().len() >= 2, secs(5)).await;
+    // Live on the second connection: a Live after the reconnect's Connecting.
+    let connecting = |e: &SessionEvent| *e == SessionEvent::Status(SessionStatus::Connecting);
+    rec.wait_for_count(connecting, 2, secs(5)).await;
+    let live_after_reconnect = || {
+        let seen = rec.0.lock().unwrap();
+        let second = seen.iter().enumerate().filter(|(_, e)| connecting(e)).nth(1).map(|(i, _)| i).unwrap();
+        seen.iter().skip(second).any(live)
+    };
+    common::wait_until(live_after_reconnect, secs(5)).await;
+    tokio::time::sleep(ms(300)).await;
+    assert!(f.input_messages().is_empty(), "replayed: {:?}", f.input_messages());
+    h.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn discards_input_queued_while_disconnected() {
     let addr = closed_port();
