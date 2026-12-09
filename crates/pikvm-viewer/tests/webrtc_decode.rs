@@ -28,6 +28,9 @@ fn webrtc_leg_decodes_into_the_sink() {
         eprintln!("skipping: GStreamer WebRTC plugins (webrtcbin, libnice, rtph264depay) are missing");
         return;
     }
+    if fake_kvmd::netcheck::skip_without_self_udp() {
+        return;
+    }
     let rt = tokio::runtime::Runtime::new().unwrap();
     let fake = rt.block_on(FakeKvmd::start(FakeOptions { webrtc_media: true, ..Default::default() })).unwrap();
 

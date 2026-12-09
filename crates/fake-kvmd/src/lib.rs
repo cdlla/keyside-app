@@ -3,6 +3,7 @@
 pub mod annexb;
 mod device;
 pub mod janus;
+pub mod netcheck;
 #[cfg(feature = "webrtc")]
 mod webrtc;
 

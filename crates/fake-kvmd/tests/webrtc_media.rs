@@ -234,6 +234,9 @@ async fn receiver_gets_h264_buffers_over_webrtc() {
             return;
         }
     }
+    if fake_kvmd::netcheck::skip_without_self_udp() {
+        return;
+    }
     let fake = FakeKvmd::start(FakeOptions { webrtc_media: true, ..Default::default() }).await.unwrap();
     let cookie = login(&fake).await;
     let mut ws = connect(&fake, Some(&cookie), true).await.unwrap();
