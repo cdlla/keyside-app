@@ -4,9 +4,7 @@
 
 A native desktop viewer for PiKVM devices. It shows the H.264 video stream and sends keyboard and mouse input over the kvmd WebSocket API, without a browser.
 
-**Renamed from pikvm-viewer.** The binary is now `pikvm-desktop-viewer` and the app ID `io.github.cdlla.pikvm_desktop_viewer`. On first start it copies your profiles from the old `pikvm-viewer` config directory (the old one is kept) and copies saved passwords from the old `pikvm-viewer` keyring entry when it reads them. For one release the old `PIKVM_VIEWER_*` environment variables still work when the new `PIKVM_DESKTOP_VIEWER_*` ones are unset.
-
-Free and open source. If it saves you time, you can [buy me a coffee](https://buymeacoffee.com/codilla) ☕
+Free and open source, made by Codilla. If it saves you time, you can support it on [Buy Me a Coffee](https://buymeacoffee.com/codilla) ☕
 
 ## Screenshots
 
