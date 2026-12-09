@@ -45,7 +45,7 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test (GTK checks under Xvfb; any skip fails)
-        run: xvfb-run -a cargo test --workspace
+        run: xvfb-run -a cargo test --workspace --no-fail-fast
 
   macos:
     name: macOS (Homebrew)
@@ -62,7 +62,7 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test (skips are reported as SKIPPED lines)
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
   packaging:
     name: Desktop file and AppStream metadata
