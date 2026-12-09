@@ -1020,8 +1020,9 @@ async fn set_audio_restarts_only_a_webrtc_leg() {
     let (h, rec, _sink) = spawn(unanswered(with_mode(&ep, &pin, StreamMode::WebRtc)));
     let first = webrtc_leg(&rec, 1).await;
     assert_eq!(sent_of(&rec, first).await, AvRequest { audio: false, mic: false });
-    // Input queued before `/api/ws` is connected is discarded, so wait for the socket before pressing.
-    wait_until(|| !f.ws_queries().is_empty(), secs(10)).await;
+    // Input queued before `/api/ws` is connected is discarded. The fake sees the socket's query before the session
+    // has finished connecting, so wait for the session's own signal that the socket delivered state.
+    rec.wait_for(|e| matches!(e, SessionEvent::DeviceOnline(true)), secs(10)).await;
     h.send(InputEvent::Key { code: "KeyA", pressed: true });
     wait_until(|| !f.input_messages().is_empty(), secs(10)).await;
     h.set_audio(true);
