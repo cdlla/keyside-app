@@ -77,7 +77,7 @@ ALLOW_GPL=lzo packaging/macos/make-app.sh
 This stamps `THIRD-PARTY.md` "NOT REDISTRIBUTABLE" and prints a warning at the end. Do not share a
 bundle built this way. Shipping one needs one of: a GTK/cairo build without lzo, or distributing
 the bundle (not the source repository) under GPL-3.0-or-later with an offer of the corresponding
-source. Which one is the owner's call (see `docs/release-checks.md`).
+source. Which one is the maintainer's call.
 
 Formulae whose Homebrew licence lists both GPL and LGPL parts (for example `gettext`, `fribidi`,
 `gnutls`, `libidn2`) pass under the rule above. The rule assumes the bundled library is the LGPL

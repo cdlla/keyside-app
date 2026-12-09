@@ -134,6 +134,6 @@ The Power, Drive and GPIO menus come after Text on the bar, in the PiKVM web UI'
 
 Status: early development.
 
-Contributing: see `CONTRIBUTING.md`. Before a release, see `docs/release-checks.md`.
+Contributing: see `CONTRIBUTING.md`.
 
 Licensed under either of MIT or Apache-2.0, at your option (see `LICENSE-MIT` and `LICENSE-APACHE`).

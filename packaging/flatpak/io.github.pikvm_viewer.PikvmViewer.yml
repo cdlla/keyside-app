@@ -46,6 +46,6 @@ modules:
       - ./packaging/third-party-crates.sh /app/share/licenses/io.github.pikvm_viewer.PikvmViewer/rust-crates
     sources:
       - type: dir
-        skip: [target, .git, .superpowers, .flatpak-builder, clips, packaging/flatpak/build-dir]
+        skip: [target, .git, .flatpak-builder, clips, packaging/flatpak/build-dir]
         path: ../..
       - cargo-sources.json

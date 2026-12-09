@@ -38,7 +38,6 @@ cargo test --workspace
 - `crates/kvmd-client`: the protocol client, with no GTK. Pinned TLS, HTTP, the WebSockets and the stream sources live here.
 - `crates/fake-kvmd`: the test server and the test-skip helpers.
 - `crates/pikvm-viewer`: the GTK application.
-- `docs/superpowers/`: design specs and implementation plans.
 - `packaging/`: Flatpak and macOS packaging. `data/`: desktop file and AppStream metadata.
 
 ## Icons
