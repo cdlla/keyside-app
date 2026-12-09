@@ -15,6 +15,7 @@ pub fn testdata(name: &str) -> PathBuf {
 
 pub mod server;
 
+pub use device::FakeUpload;
 pub use janus::JanusOptions;
 pub use server::{FakeAuth, FakeKvmd, FakeOptions};
 

@@ -17,7 +17,7 @@ pub use self::video::FrameReporter;
 use self::video::{Frames, LegEnv, SharedSink, Video};
 use crate::Error;
 use crate::auth::{AuthToken, Credentials, login};
-use crate::device::{self, DeviceCall};
+use crate::device::{self, DeviceCall, UploadProgress, UploadRequest};
 use crate::hid::event::InputEvent;
 use crate::http::https_request;
 use crate::input::run_input;
@@ -150,6 +150,29 @@ pub type DeviceDone = Box<dyn FnOnce(Result<(), Error>) + Send>;
 /// Receives the outcome of `SessionHandle::save_snapshot` (the bytes written), exactly once.
 pub type SnapshotDone = Box<dyn FnOnce(Result<u64, Error>) + Send>;
 
+/// Cancels an upload started with `SessionHandle::upload_image` when `cancel()`ed or dropped.
+pub struct UploadCancel(Option<oneshot::Sender<()>>);
+
+impl UploadCancel {
+    /// Stops the upload: the connection is dropped, so kvmd removes the partial image, and the upload's `done`
+    /// gets `Error::Cancelled` (unless it already finished).
+    pub fn cancel(mut self) {
+        self.stop();
+    }
+
+    fn stop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for UploadCancel {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// Commands from the handle to the running session.
 enum Cmd {
     Keyframe,
@@ -159,6 +182,7 @@ enum Cmd {
     PrintText(String, PrintDone),
     Device(DeviceCall, DeviceDone),
     Snapshot(PathBuf, SnapshotDone),
+    Upload(UploadRequest, UploadProgress, oneshot::Receiver<()>, DeviceDone),
 }
 
 /// Answers `cmd` with `e` if it carries a `done`; drops it otherwise.
@@ -167,13 +191,14 @@ fn fail(cmd: Cmd, e: Error) {
         Cmd::PrintText(_, done) => done(Err(e)),
         Cmd::Device(_, done) => done(Err(e)),
         Cmd::Snapshot(_, done) => done(Err(e)),
+        Cmd::Upload(_, _, _, done) => done(Err(e)),
         Cmd::Keyframe | Cmd::SetStream(_) | Cmd::WebRtc(..) | Cmd::WebRtcFailed(..) => {}
     }
 }
 
 /// Applies a command received while no connection runs: only a stream change matters then. Keyframe and
-/// WebRTC commands are dropped on purpose: they belong to a leg that no longer exists. Prints and device calls
-/// fail at once.
+/// WebRTC commands are dropped on purpose: they belong to a leg that no longer exists. Prints, device calls, snapshots
+/// and uploads fail at once.
 fn absorb(video: &mut Video, cmd: Cmd) {
     match cmd {
         Cmd::SetStream(mode) => video.set_mode(mode),
@@ -268,6 +293,18 @@ impl SessionHandle {
         if let Err(e) = self.cmds.send(Cmd::Snapshot(dest, done)) {
             fail(e.0, Error::Unreachable("session closed".into()));
         }
+    }
+
+    /// Uploads an image file to kvmd's mass storage (see `device::upload`), on its own connection that outlives
+    /// `/api/ws` reconnects. `progress` reports the bytes sent; `done` is called exactly once with the outcome, at
+    /// once with `Error::Unreachable` when the session is not connected. Dropping or `cancel()`ing the returned
+    /// `UploadCancel` cancels the upload, and kvmd removes the partial image.
+    pub fn upload_image(&self, req: UploadRequest, progress: UploadProgress, done: DeviceDone) -> UploadCancel {
+        let (tx, rx) = oneshot::channel();
+        if let Err(e) = self.cmds.send(Cmd::Upload(req, progress, rx, done)) {
+            fail(e.0, Error::Unreachable("session closed".into()));
+        }
+        UploadCancel(Some(tx))
     }
 
     /// Skips a pending back-off sleep, or tears down the current connection and connects again. Input already
@@ -605,6 +642,12 @@ impl Supervisor {
                         let (ep, pin, token) = (ep.clone(), *pin, token.cloned());
                         tokio::spawn(async move {
                             done(device::snapshot_to_file(&ep, &pin, token.as_ref(), &dest).await)
+                        });
+                    }
+                    Cmd::Upload(req, progress, cancel, done) => {
+                        let (ep, pin, token) = (ep.clone(), *pin, token.cloned());
+                        tokio::spawn(async move {
+                            done(device::upload(&ep, &pin, token.as_ref(), &req, progress, cancel).await)
                         });
                     }
                     Cmd::WebRtcFailed(leg, reason) => {

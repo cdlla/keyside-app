@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
+use axum::extract::DefaultBodyLimit;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
@@ -22,7 +23,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use sha2::{Digest, Sha256};
 
 use crate::annexb::{AccessUnit, split_access_units};
-use crate::device::DeviceModel;
+use crate::device::{DeviceModel, FakeUpload, WriteTicket};
 use crate::janus::{self, JanusOptions, JanusState};
 
 /// Credentials the fake accepts. The login password is `password` followed by `totp` (if any).
@@ -137,6 +138,7 @@ struct Shared {
     janus: JanusState,
     /// When set, no video frames are sent on any stream.
     video_paused: Arc<AtomicBool>,
+    msd_write_delay: Duration,
 }
 
 impl Shared {
@@ -245,6 +247,81 @@ async fn device_route(State(sh): State<Arc<Shared>>, method: Method, uri: Uri, h
     }
     let (status, body) = sh.with_device(|m| m.handle(uri.path(), uri.query().unwrap_or("")));
     json_reply(status, &body)
+}
+
+/// How often a running upload's progress is broadcast, at most.
+const UPLOAD_BROADCAST_EVERY: Duration = Duration::from_millis(250);
+
+/// Ends an accepted `/api/msd/write` when dropped. axum drops the handler future when the client goes away, so
+/// the end (complete or `remove_incomplete`, `uploading` cleared, `msd` broadcast) runs on every path.
+struct WriteGuard {
+    sh: Arc<Shared>,
+    ticket: WriteTicket,
+    written: u64,
+    hash: Sha256,
+    reply: Option<serde_json::Value>,
+}
+
+impl WriteGuard {
+    fn end(&mut self) -> serde_json::Value {
+        if let Some(reply) = &self.reply {
+            return reply.clone();
+        }
+        let sha: [u8; 32] = std::mem::take(&mut self.hash).finalize().into();
+        let reply = self.sh.with_device(|m| m.msd_write_end(&self.ticket, self.written, sha));
+        self.reply = Some(reply.clone());
+        reply
+    }
+}
+
+impl Drop for WriteGuard {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+/// `POST /api/msd/write`: streams the raw body, counting and hashing it, never holding more than one chunk.
+async fn msd_write(
+    State(sh): State<Arc<Shared>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    use futures_util::StreamExt;
+
+    record_device_request(&sh, &method, &uri);
+    if !sh.device.lock().unwrap().has_route(uri.path()) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if !sh.authorized(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let content_length = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok());
+    let ticket = match sh.with_device(|m| m.msd_write_begin(uri.query().unwrap_or(""), content_length)) {
+        Ok(t) => t,
+        Err((status, body)) => return json_reply(status, &body),
+    };
+    let mut guard = WriteGuard { sh: sh.clone(), ticket, written: 0, hash: Sha256::new(), reply: None };
+    let mut chunks = body.into_data_stream();
+    let mut last_broadcast = tokio::time::Instant::now();
+    while guard.written < guard.ticket.size {
+        let Some(Ok(chunk)) = chunks.next().await else { break };
+        guard.hash.update(&chunk);
+        guard.written += chunk.len() as u64;
+        {
+            let mut m = sh.device.lock().unwrap();
+            m.msd_write_progress(guard.written);
+            if last_broadcast.elapsed() >= UPLOAD_BROADCAST_EVERY {
+                let _ = sh.state_tx.send(m.msd_event());
+                last_broadcast = tokio::time::Instant::now();
+            }
+        }
+        if !sh.msd_write_delay.is_zero() {
+            tokio::time::sleep(sh.msd_write_delay).await;
+        }
+    }
+    json_reply(200, &guard.end())
 }
 
 /// The current frame (the first test JPEG), or 503 while the source is offline.
@@ -561,6 +638,7 @@ impl FakeKvmd {
                 ..Default::default()
             },
             video_paused,
+            msd_write_delay: opts.msd_write_delay,
         });
         let app = Router::new()
             .route("/api/auth/check", get(check))
@@ -571,6 +649,7 @@ impl FakeKvmd {
             .route("/api/msd/set_params", post(device_route))
             .route("/api/msd/set_connected", post(device_route))
             .route("/api/msd/remove", post(device_route))
+            .route("/api/msd/write", post(msd_write).layer(DefaultBodyLimit::disable()))
             .route("/api/gpio/switch", post(device_route))
             .route("/api/gpio/pulse", post(device_route))
             .route("/api/hid/set_params", post(device_route))
@@ -713,6 +792,11 @@ impl FakeKvmd {
     /// The `msd` state's `drive` object (`Null` when MSD is disabled).
     pub fn msd_drive(&self) -> serde_json::Value {
         self.shared.device.lock().unwrap().msd_drive()
+    }
+
+    /// Every `/api/msd/write` the fake accepted, in order, with what it received and how it ended.
+    pub fn uploads(&self) -> Vec<FakeUpload> {
+        self.shared.device.lock().unwrap().uploads()
     }
 
     /// Names of the images in MSD storage, sorted.

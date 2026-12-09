@@ -89,6 +89,8 @@ struct Image {
     size: u64,
     writable: bool,
     removable: bool,
+    /// False while it is uploading, or when an upload ended short and the image was kept.
+    complete: bool,
 }
 
 impl Image {
@@ -99,7 +101,7 @@ impl Image {
     fn json(&self) -> Value {
         json!({
             "size": self.size, "mod_ts": 1_700_000_000.0, "writable": self.writable,
-            "cdromable": self.cdromable(), "removable": self.removable, "complete": true,
+            "cdromable": self.cdromable(), "removable": self.removable, "complete": self.complete,
         })
     }
 }
@@ -112,6 +114,40 @@ struct Msd {
     connected: bool,
     cdrom: bool,
     rw: bool,
+    /// The running `/api/msd/write`.
+    uploading: Option<Uploading>,
+}
+
+/// `storage.uploading`.
+struct Uploading {
+    name: String,
+    size: u64,
+    written: u64,
+}
+
+/// One `/api/msd/write` the fake accepted, as `FakeKvmd::uploads` reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FakeUpload {
+    pub name: String,
+    /// The request's `Content-Length`.
+    pub size: u64,
+    /// Bytes received so far.
+    pub written: u64,
+    /// SHA-256 of the bytes received; final once the upload ended.
+    pub sha256: [u8; 32],
+    /// The upload ended with `written == size`.
+    pub complete: bool,
+    /// The upload ended short and `remove_incomplete` removed the image.
+    pub removed: bool,
+}
+
+/// An accepted `/api/msd/write`, to pass back to [`DeviceModel::msd_write_end`].
+pub(crate) struct WriteTicket {
+    pub(crate) index: usize,
+    pub(crate) name: String,
+    pub(crate) size: u64,
+    remove_incomplete: bool,
+    activate: bool,
 }
 
 impl Msd {
@@ -178,6 +214,8 @@ pub(crate) struct DeviceModel {
     jiggler_active: bool,
     h264: bool,
     params: Params,
+    /// Every accepted `/api/msd/write`, in order.
+    uploads: Vec<FakeUpload>,
 }
 
 const OK: &str = r#"{"ok":true,"result":{}}"#;
@@ -185,8 +223,8 @@ const OK: &str = r#"{"ok":true,"result":{}}"#;
 impl DeviceModel {
     pub(crate) fn new(opts: &FakeOptions) -> DeviceModel {
         let images = BTreeMap::from([
-            ("debian.iso".to_string(), Image { size: 657_457_152, writable: false, removable: true }),
-            ("static.img".to_string(), Image { size: 1_048_576, writable: true, removable: false }),
+            ("debian.iso".to_string(), Image { size: 657_457_152, writable: false, removable: true, complete: true }),
+            ("static.img".to_string(), Image { size: 1_048_576, writable: true, removable: false, complete: true }),
         ]);
         let gpio = if opts.gpio {
             BTreeMap::from([
@@ -209,12 +247,14 @@ impl DeviceModel {
                 connected: false,
                 cdrom: true,
                 rw: false,
+                uploading: None,
             }),
             gpio,
             hid_connected: opts.hid_connected,
             jiggler_active: false,
             h264: opts.features_h264,
             params: Params { quality: 80, desired_fps: 40, h264_bitrate: 5000, h264_gop: 30 },
+            uploads: Vec::new(),
         }
     }
 
@@ -243,7 +283,7 @@ impl DeviceModel {
         };
         match res {
             Ok(()) => (200, serde_json::from_str(OK).unwrap()),
-            Err(f) => (f.status, json!({"ok": false, "result": {"error": f.error, "error_msg": f.msg}})),
+            Err(f) => (f.status, fail_json(&f)),
         }
     }
 
@@ -359,6 +399,81 @@ impl DeviceModel {
             msd.image = None;
         }
         Ok(())
+    }
+
+    /// Starts `/api/msd/write` with `query` and the request's `Content-Length`: adds the image as incomplete and
+    /// marks it uploading. On refusal returns the status and kvmd's JSON reply.
+    pub(crate) fn msd_write_begin(
+        &mut self,
+        query: &str,
+        content_length: Option<&str>,
+    ) -> Result<WriteTicket, (u16, Value)> {
+        self.write_begin(query, content_length).map_err(|f| (f.status, fail_json(&f)))
+    }
+
+    fn write_begin(&mut self, query: &str, content_length: Option<&str>) -> Res<WriteTicket> {
+        let q: Vec<(String, String)> = form_urlencoded::parse(query.as_bytes()).into_owned().collect();
+        let get = |k: &str| q.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        let name = valid_image_name(get("image"))?;
+        let remove_incomplete = opt_bool(get("remove_incomplete"))?.unwrap_or(false);
+        let activate = opt_bool(get("activate"))?.unwrap_or(false);
+        let size = content_length.ok_or_else(|| invalid(None, "int (min=0)"))?;
+        let size = valid_int(size, "int", 0, i64::MAX)? as u64;
+        let index = self.uploads.len();
+        let msd = self.msd_mut()?;
+        msd.check_disconnected()?;
+        if msd.images.contains_key(&name) {
+            return Err(op("MsdImageExistsError", "This image is already exists"));
+        }
+        if msd.uploading.is_some() {
+            return Err(Fail { status: 409, error: "MsdIsBusyError", msg: "Performing another MSD operation".into() });
+        }
+        msd.images.insert(name.clone(), Image { size, writable: true, removable: true, complete: false });
+        msd.free = msd.free.saturating_sub(size);
+        msd.uploading = Some(Uploading { name: name.clone(), size, written: 0 });
+        self.uploads.push(FakeUpload {
+            name: name.clone(),
+            size,
+            written: 0,
+            sha256: [0; 32],
+            complete: false,
+            removed: false,
+        });
+        Ok(WriteTicket { index, name, size, remove_incomplete, activate })
+    }
+
+    /// Records the bytes received so far by the running upload. Broadcasting is the caller's.
+    pub(crate) fn msd_write_progress(&mut self, written: u64) {
+        if let Some(u) = self.msd.as_mut().and_then(|m| m.uploading.as_mut()) {
+            u.written = written;
+        }
+    }
+
+    /// Ends the upload `t`: marks the image complete (and selects it with `activate`), or removes it when it ended
+    /// short with `remove_incomplete`. Returns kvmd's reply.
+    pub(crate) fn msd_write_end(&mut self, t: &WriteTicket, written: u64, sha256: [u8; 32]) -> Value {
+        let complete = written == t.size;
+        let mut removed = false;
+        if let Some(msd) = self.msd.as_mut() {
+            msd.uploading = None;
+            if complete {
+                if let Some(img) = msd.images.get_mut(&t.name) {
+                    img.complete = true;
+                }
+                if t.activate && !msd.connected {
+                    msd.image = Some(t.name.clone());
+                    msd.coerce();
+                }
+            } else if t.remove_incomplete {
+                msd.images.remove(&t.name);
+                msd.free = (msd.free + t.size).min(msd.part_size);
+                removed = true;
+            }
+        }
+        if let Some(u) = self.uploads.get_mut(t.index) {
+            (u.written, u.sha256, u.complete, u.removed) = (written, sha256, complete, removed);
+        }
+        json!({"ok": true, "result": {"image": {"name": t.name, "size": t.size, "written": written}}})
     }
 
     // ------------------------------------------------------------------ GPIO
@@ -530,7 +645,7 @@ impl DeviceModel {
                 "images": images,
                 "parts": {"": {"size": m.part_size, "free": m.free, "writable": true}},
                 "downloading": null,
-                "uploading": null,
+                "uploading": m.uploading.as_ref().map(|u| json!({"name": u.name, "size": u.size, "written": u.written})),
             },
         })
     }
@@ -594,6 +709,15 @@ impl DeviceModel {
         self.msd.as_ref().map_or(Value::Null, Msd::drive_json)
     }
 
+    /// The `msd` event with the current state.
+    pub(crate) fn msd_event(&self) -> String {
+        event("msd", self.msd_state())
+    }
+
+    pub(crate) fn uploads(&self) -> Vec<FakeUpload> {
+        self.uploads.clone()
+    }
+
     pub(crate) fn msd_images(&self) -> Vec<String> {
         self.msd.as_ref().map(|m| m.images.keys().cloned().collect()).unwrap_or_default()
     }
@@ -605,6 +729,10 @@ impl DeviceModel {
     pub(crate) fn jiggler_active(&self) -> bool {
         self.jiggler_active
     }
+}
+
+fn fail_json(f: &Fail) -> Value {
+    json!({"ok": false, "result": {"error": f.error, "error_msg": f.msg}})
 }
 
 fn event(event_type: &str, event: Value) -> String {
@@ -663,7 +791,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .images
-            .insert("huge.img".into(), Image { size: CDROM_MAX, writable: true, removable: true });
+            .insert("huge.img".into(), Image { size: CDROM_MAX, writable: true, removable: true, complete: true });
         m.handle("/api/msd/set_params", "image=huge.img&cdrom=1");
         assert_eq!(m.msd_drive()["cdrom"], false, "too big for a CD-ROM");
         assert_eq!(m.handle("/api/msd/set_params", "image=").0, 200);

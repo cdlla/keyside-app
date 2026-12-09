@@ -2,16 +2,21 @@
 //! kvmd's error replies.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use futures_util::Stream;
 use http::{Method, header};
 use http_body_util::BodyExt;
+use hyper::body::{Bytes, Frame};
 use serde_json::Value;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::oneshot;
 
 use crate::Error;
 use crate::auth::AuthToken;
-use crate::http::{https_request_timeout, https_stream};
+use crate::http::{https_request_timeout, https_stream, https_upload};
 use crate::proto::device::StreamerParams;
 use crate::tls::{EXCHANGE_TIMEOUT, Endpoint, Fingerprint};
 
@@ -23,6 +28,18 @@ pub const SNAPSHOT_MAX: u64 = 32 * 1024 * 1024;
 
 /// How long a whole snapshot download may take.
 pub const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Largest piece of an uploaded file read and handed to the connection at once.
+pub const UPLOAD_CHUNK: usize = 256 * 1024;
+
+/// How often upload progress is reported, at most.
+pub const UPLOAD_PROGRESS_EVERY: Duration = Duration::from_millis(250);
+
+/// An upload fails when the connection takes no data for this long.
+pub const UPLOAD_STALL: Duration = Duration::from_secs(60);
+
+/// How long kvmd may take to answer after the last byte of an upload (it syncs the image to disk).
+pub const UPLOAD_REPLY_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Most of an error reply's body that is read.
 const ERROR_BODY_MAX: usize = 64 * 1024;
@@ -320,9 +337,161 @@ async fn download_snapshot(
     Ok(total)
 }
 
+/// An image to upload: the local file and the name it gets in kvmd's storage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadRequest {
+    pub path: PathBuf,
+    pub name: String,
+}
+
+/// Upload progress: `(sent, total)` bytes.
+pub type UploadProgress = Arc<dyn Fn(u64, u64) + Send + Sync>;
+
+/// `/api/msd/write` for `name`: to the root partition, selected when complete, removed when incomplete.
+pub fn upload_path(name: &str) -> String {
+    format!("/api/msd/write?image={}&activate=1&remove_incomplete=1", query_escape(name))
+}
+
+/// The first `size` bytes of `file` as body frames of at most `chunk` bytes, read one at a time. Each frame's
+/// length is added to `sent` when it is yielded. A file shorter than `size` ends the stream with an error.
+pub fn file_body(
+    file: tokio::fs::File,
+    size: u64,
+    chunk: usize,
+    sent: Arc<AtomicU64>,
+) -> impl Stream<Item = Result<Frame<Bytes>, std::io::Error>> {
+    let chunk = chunk.max(1) as u64;
+    futures_util::stream::unfold(Some((file, 0u64)), move |state| {
+        let sent = sent.clone();
+        async move {
+            let (mut file, done) = state?;
+            if done >= size {
+                return None;
+            }
+            let mut buf = vec![0u8; (size - done).min(chunk) as usize];
+            let mut filled = 0;
+            while filled < buf.len() {
+                match file.read(&mut buf[filled..]).await {
+                    Ok(0) => {
+                        let e =
+                            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "the file changed while uploading");
+                        return Some((Err(e), None));
+                    }
+                    Ok(n) => filled += n,
+                    Err(e) => return Some((Err(e), None)),
+                }
+            }
+            let n = buf.len() as u64;
+            sent.fetch_add(n, Ordering::SeqCst);
+            Some((Ok(Frame::data(Bytes::from(buf))), Some((file, done + n))))
+        }
+    })
+}
+
+/// Uploads `req.path` as `req.name` through `/api/msd/write`, streaming it from disk. `progress` gets the bytes
+/// handed to the connection at most every `UPLOAD_PROGRESS_EVERY` while they change, and `(size, size)` once on
+/// success. A message on `cancel` (or its sender being dropped) drops the connection, so kvmd removes the
+/// partial image, and returns `Error::Cancelled`.
+pub async fn upload(
+    ep: &Endpoint,
+    pin: &Fingerprint,
+    token: Option<&AuthToken>,
+    req: &UploadRequest,
+    progress: UploadProgress,
+    cancel: oneshot::Receiver<()>,
+) -> Result<(), Error> {
+    let io = |e: std::io::Error| Error::Protocol(format!("{}: {e}", req.path.display()));
+    let file = tokio::fs::File::open(&req.path).await.map_err(io)?;
+    let size = file.metadata().await.map_err(io)?.len();
+    let sent = Arc::new(AtomicU64::new(0));
+    let body = file_body(file, size, UPLOAD_CHUNK, sent.clone());
+    let cookie = token.map(AuthToken::cookie_header);
+    let mut headers = vec![("Content-Type", "application/octet-stream")];
+    if let Some(c) = &cookie {
+        headers.push(("Cookie", c));
+    }
+    let path = upload_path(&req.name);
+    tracing::debug!("upload {path} ({size} bytes)");
+    let send = https_upload(ep, pin, &path, &headers, body, size, UPLOAD_REPLY_TIMEOUT);
+    tokio::pin!(send);
+    tokio::pin!(cancel);
+    let mut stall = tokio::time::interval(Duration::from_secs(1));
+    let mut tick = tokio::time::interval(UPLOAD_PROGRESS_EVERY);
+    let (mut reported, mut last_sent, mut last_change) = (0u64, 0u64, tokio::time::Instant::now());
+    let reply = loop {
+        tokio::select! {
+            r = &mut send => break r?,
+            // A message or the sender's drop: either cancels. Dropping `send` drops the connection.
+            _ = &mut cancel => return Err(Error::Cancelled),
+            _ = stall.tick() => {
+                let now = sent.load(Ordering::SeqCst);
+                if now != last_sent {
+                    (last_sent, last_change) = (now, tokio::time::Instant::now());
+                } else if now < size && last_change.elapsed() >= UPLOAD_STALL {
+                    return Err(Error::Unreachable("upload stalled".into()));
+                }
+            }
+            _ = tick.tick() => {
+                let now = sent.load(Ordering::SeqCst);
+                if now != reported {
+                    reported = now;
+                    progress(now, size);
+                }
+            }
+        }
+    };
+    match reply.status {
+        200 => {
+            progress(size, size);
+            Ok(())
+        }
+        status => Err(reply_error(status, &reply.body)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use futures_util::StreamExt;
+
+    #[test]
+    fn upload_path_escapes_name() {
+        assert_eq!(upload_path("Win 11+.iso"), "/api/msd/write?image=Win%2011%2B.iso&activate=1&remove_incomplete=1");
+    }
+
+    fn temp_file(tag: &str, data: &[u8]) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("pikvm-upload-{tag}-{}", std::process::id()));
+        std::fs::write(&path, data).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn file_body_yields_bounded_chunks() {
+        let data: Vec<u8> = (0..UPLOAD_CHUNK * 4 + 3).map(|i| (i % 251) as u8).collect();
+        let path = temp_file("chunks", &data);
+        let file = tokio::fs::File::open(&path).await.unwrap();
+        let sent = Arc::new(AtomicU64::new(0));
+        let frames: Vec<_> = file_body(file, data.len() as u64, UPLOAD_CHUNK, sent.clone()).collect().await;
+        let _ = std::fs::remove_file(&path);
+        let chunks: Vec<Bytes> = frames.into_iter().map(|f| f.unwrap().into_data().unwrap()).collect();
+        let lens: Vec<usize> = chunks.iter().map(Bytes::len).collect();
+        assert_eq!(lens, [UPLOAD_CHUNK, UPLOAD_CHUNK, UPLOAD_CHUNK, UPLOAD_CHUNK, 3]);
+        assert_eq!(chunks.concat(), data);
+        assert_eq!(sent.load(Ordering::SeqCst), data.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn file_body_short_file_errors() {
+        let path = temp_file("short", b"abcd");
+        let file = tokio::fs::File::open(&path).await.unwrap();
+        let items: Vec<_> = file_body(file, 10, UPLOAD_CHUNK, Arc::new(AtomicU64::new(0))).collect().await;
+        let _ = std::fs::remove_file(&path);
+        let last = items.last().expect("an item");
+        let e = last.as_ref().expect_err("the last item is an error");
+        assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert!(e.to_string().contains("the file changed while uploading"), "{e}");
+    }
 
     #[test]
     fn part_path_appends_suffix() {

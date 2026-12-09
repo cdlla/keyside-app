@@ -2,10 +2,12 @@
 
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use http::{Method, header};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
+use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 use crate::Error;
@@ -76,25 +78,7 @@ pub async fn https_request_timeout(
         }
         let req = req.body(Full::new(Bytes::from(body))).map_err(proto)?;
         let resp = sender.send_request(req).await.map_err(|e| Error::Unreachable(e.to_string()))?;
-        let status = resp.status().as_u16();
-        let set_cookies = resp
-            .headers()
-            .get_all(header::SET_COOKIE)
-            .iter()
-            .filter_map(|v| v.to_str().ok().map(str::to_owned))
-            .collect();
-        let mut body = resp.into_body();
-        let mut out = Vec::new();
-        while let Some(frame) = body.frame().await {
-            let frame = frame.map_err(|e| Error::Unreachable(e.to_string()))?;
-            if let Some(data) = frame.data_ref() {
-                if out.len() + data.len() > MAX_BODY {
-                    return Err(Error::Protocol("response body too large".into()));
-                }
-                out.extend_from_slice(data);
-            }
-        }
-        Ok(HttpReply { status, set_cookies, body: out })
+        read_reply(resp, false).await
     };
     timeout(limit, exchange).await.map_err(|_| Error::Unreachable("timed out".into()))?
 }
@@ -129,6 +113,121 @@ pub async fn https_stream(
         Ok((parts.status.as_u16(), parts.headers, body))
     };
     timeout(EXCHANGE_TIMEOUT, exchange).await.map_err(|_| Error::Unreachable("timed out".into()))?
+}
+
+/// `POST` of a streamed `body` of exactly `len` bytes on a fresh connection, with `Content-Length: len`.
+/// Connecting is bounded by `EXCHANGE_TIMEOUT`; once the whole body is sent, the reply by `reply_timeout`.
+pub async fn https_upload<S>(
+    ep: &Endpoint,
+    pin: &Fingerprint,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: S,
+    len: u64,
+    reply_timeout: Duration,
+) -> Result<HttpReply, Error>
+where
+    S: futures_util::Stream<Item = Result<hyper::body::Frame<Bytes>, std::io::Error>> + Send + 'static,
+{
+    let setup = async {
+        let tls = connect_pinned(ep, pin).await?;
+        hyper::client::conn::http1::handshake::<_, UploadBody>(TokioIo::new(tls))
+            .await
+            .map_err(|e| Error::Unreachable(e.to_string()))
+    };
+    let (mut sender, conn) =
+        timeout(EXCHANGE_TIMEOUT, setup).await.map_err(|_| Error::Unreachable("timed out".into()))??;
+    // Dropping this future (a cancelled upload) must drop the connection, not leave it sending in the background.
+    let _conn = AbortOnDrop(tokio::spawn(async move {
+        let _ = conn.await;
+    }));
+
+    // Fires once the last byte has been handed to the connection; dropped unsent when the body fails. Counted
+    // here, since hyper may drop the body after `len` bytes without polling it to its end.
+    let (sent_tx, mut sent_rx) = oneshot::channel::<()>();
+    let mut sent_tx = Some(sent_tx);
+    let mut fire = move || {
+        if let Some(tx) = sent_tx.take() {
+            let _ = tx.send(());
+        }
+    };
+    if len == 0 {
+        fire();
+    }
+    let mut count = 0u64;
+    let body = body.map(move |item| {
+        if let Some(data) = item.as_ref().ok().and_then(|f| f.data_ref()) {
+            count += data.len() as u64;
+            if count >= len {
+                fire();
+            }
+        }
+        item
+    });
+    let body: UploadBody = StreamBody::new(body).boxed_unsync();
+
+    let mut req = hyper::Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header(header::HOST, ep.authority())
+        .header(header::CONNECTION, "close")
+        .header(header::CONTENT_LENGTH, len);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let req = req.body(body).map_err(proto)?;
+    let response = sender.send_request(req);
+    tokio::pin!(response);
+    // kvmd may answer before taking the whole body (a refusal); otherwise the reply waits until it is all sent.
+    let early = tokio::select! {
+        r = &mut response => Some(r),
+        Ok(()) = &mut sent_rx => None,
+    };
+    let reply = async {
+        let resp = match early {
+            Some(r) => r,
+            None => response.await,
+        }
+        .map_err(|e| Error::Unreachable(e.to_string()))?;
+        read_reply(resp, true).await
+    };
+    timeout(reply_timeout, reply).await.map_err(|_| Error::Unreachable("timed out".into()))?
+}
+
+/// The request body type of `https_upload`.
+type UploadBody = http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>;
+
+/// Aborts a spawned task when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Reads a response into an `HttpReply` (body at most `MAX_BODY`). With `keep_partial`, a body that breaks off
+/// (the server closed the connection while the request body was still being written) keeps what arrived.
+async fn read_reply(resp: hyper::Response<hyper::body::Incoming>, keep_partial: bool) -> Result<HttpReply, Error> {
+    let status = resp.status().as_u16();
+    let set_cookies =
+        resp.headers().get_all(header::SET_COOKIE).iter().filter_map(|v| v.to_str().ok().map(str::to_owned)).collect();
+    let mut body = resp.into_body();
+    let mut out = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = match frame {
+            Ok(f) => f,
+            Err(_) if keep_partial => break,
+            Err(e) => return Err(Error::Unreachable(e.to_string())),
+        };
+        if let Some(data) = frame.data_ref() {
+            if out.len() + data.len() > MAX_BODY {
+                return Err(Error::Protocol("response body too large".into()));
+            }
+            out.extend_from_slice(data);
+        }
+    }
+    Ok(HttpReply { status, set_cookies, body: out })
 }
 
 #[cfg(test)]
