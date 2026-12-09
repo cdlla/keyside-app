@@ -40,6 +40,8 @@ enum UiMsg {
     Printed(Result<(), kvmd_client::Error>),
     /// The outcome of the `Viewer::device_call` with the given id.
     DeviceDone(u64, Result<(), kvmd_client::Error>),
+    /// The outcome of a screenshot save (`ui::screenshot`).
+    Screenshot(Result<u64, kvmd_client::Error>),
 }
 
 /// What runs on the GTK thread once a device call has answered.
@@ -372,9 +374,15 @@ impl Viewer {
         });
         viewer.win.window().add_action(&viewer.device_settings);
 
-        // Filled in by the screenshot (Task 9).
         let save_screenshot = gio::SimpleAction::new("save-screenshot", None);
-        save_screenshot.connect_activate(|_, _| debug!("save screenshot: not implemented yet"));
+        {
+            let weak = Rc::downgrade(&viewer);
+            save_screenshot.connect_activate(move |_, _| {
+                if let Some(v) = weak.upgrade() {
+                    crate::ui::screenshot::save(&v);
+                }
+            });
+        }
         viewer.win.window().add_action(&save_screenshot);
 
         crate::ui::keys::install(&viewer);
@@ -467,6 +475,10 @@ impl Viewer {
                 if let Some(then) = then {
                     then(self, result);
                 }
+            }
+            UiMsg::Screenshot(result) => {
+                debug!("screenshot: {result:?}");
+                self.show_notice(&crate::ui::device::screenshot_notice(&result));
             }
             UiMsg::PipelineError(text) => {
                 error!("pipeline error: {text}");
@@ -825,6 +837,19 @@ impl Viewer {
                 let _ = tx.send_blocking(UiMsg::DeviceDone(id, result));
             }),
         );
+    }
+
+    /// Saves the current frame to `dest`; the outcome shows as a bar notice. Without a session it does so at once.
+    pub(crate) fn save_snapshot(&self, dest: std::path::PathBuf) {
+        let tx = self.tx.clone();
+        let done: kvmd_client::session::SnapshotDone = Box::new(move |result| {
+            let _ = tx.send_blocking(UiMsg::Screenshot(result));
+        });
+        let session = self.session.borrow();
+        match session.as_ref() {
+            Some(s) => s.save_snapshot(dest, done),
+            None => done(Err(kvmd_client::Error::Unreachable("not connected".into()))),
+        }
     }
 
     pub fn profile(&self) -> Profile {

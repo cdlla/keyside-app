@@ -98,6 +98,37 @@ pub fn device_error(what: &str, e: &kvmd_client::Error) -> String {
     format!("Couldn't {what}: {e}")
 }
 
+/// The file name suggested for a screenshot: `<profile>-YYYY-MM-DD-HHMMSS.jpg`. Characters of the profile name
+/// outside `[A-Za-z0-9._-]` become `_`; an empty name becomes `pikvm`.
+pub fn screenshot_name(profile: &str, (y, mo, d, h, mi, s): (i32, u32, u32, u32, u32, u32)) -> String {
+    let mut name: String = profile
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
+        .collect();
+    if name.is_empty() {
+        name = "pikvm".into();
+    }
+    format!("{name}-{y:04}-{mo:02}-{d:02}-{h:02}{mi:02}{s:02}.jpg")
+}
+
+/// The folder the screenshot dialog opens in: `~/Pictures` on macOS, the XDG Pictures folder (else home) elsewhere.
+pub fn screenshot_folder(
+    macos: bool,
+    pictures: Option<std::path::PathBuf>,
+    home: std::path::PathBuf,
+) -> std::path::PathBuf {
+    if macos { home.join("Pictures") } else { pictures.unwrap_or(home) }
+}
+
+/// The bar's notice once a screenshot save has finished.
+pub fn screenshot_notice(result: &Result<u64, kvmd_client::Error>) -> String {
+    match result {
+        Ok(_) => "Screenshot saved".into(),
+        Err(kvmd_client::Error::Unavailable) => "Couldn't save the screenshot: no video signal".into(),
+        Err(e) => format!("Couldn't save the screenshot: {e}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use kvmd_client::Error;
@@ -223,5 +254,31 @@ mod tests {
     #[test]
     fn device_error_format() {
         assert_eq!(device_error("reset", &Error::Busy), "Couldn't reset: the PiKVM is busy with another operation");
+    }
+
+    #[test]
+    fn screenshot_name_format() {
+        let t = (2026, 12, 9, 14, 3, 22);
+        assert_eq!(screenshot_name("work", t), "work-2026-12-09-140322.jpg");
+        assert_eq!(screenshot_name("my pikvm/2", t), "my_pikvm_2-2026-12-09-140322.jpg");
+        assert_eq!(screenshot_name("a:b", t), "a_b-2026-12-09-140322.jpg");
+        assert_eq!(screenshot_name("", t), "pikvm-2026-12-09-140322.jpg");
+    }
+
+    #[test]
+    fn screenshot_folder_per_platform() {
+        use std::path::PathBuf;
+        let home = PathBuf::from("/home/u");
+        let pics = Some(PathBuf::from("/home/u/Bilder"));
+        assert_eq!(screenshot_folder(true, pics.clone(), home.clone()), PathBuf::from("/home/u/Pictures"));
+        assert_eq!(screenshot_folder(false, pics, home.clone()), PathBuf::from("/home/u/Bilder"));
+        assert_eq!(screenshot_folder(false, None, home.clone()), home);
+    }
+
+    #[test]
+    fn screenshot_notice_texts() {
+        assert_eq!(screenshot_notice(&Ok(5)), "Screenshot saved");
+        assert_eq!(screenshot_notice(&Err(Error::Unavailable)), "Couldn't save the screenshot: no video signal");
+        assert!(screenshot_notice(&Err(Error::Busy)).starts_with("Couldn't save the screenshot: "));
     }
 }
