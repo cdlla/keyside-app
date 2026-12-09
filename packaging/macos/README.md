@@ -189,6 +189,10 @@ turn the microphone on."). A Developer ID build with the hardened runtime (`--op
 needs the `com.apple.security.device.audio-input` entitlement, passed to `codesign --entitlements`;
 ad-hoc builds don't.
 
+## Mac App Store
+
+A sandboxed Mac App Store version, built from the same bundle, is planned.
+
 ## Notes
 
 - The bundle is assembled and signed in a temporary folder, then moved to `target/macos/`. A file
