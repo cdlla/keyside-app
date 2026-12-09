@@ -3,4 +3,4 @@
 /.superpowers/
 /packaging/flatpak/cargo-sources.json
 /packaging/flatpak/build-dir/
-/packaging/flatpak/.flatpak-builder/
+/.flatpak-builder/
