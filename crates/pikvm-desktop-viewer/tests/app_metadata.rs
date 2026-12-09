@@ -73,4 +73,7 @@ fn info_plist_template_has_store_keys() {
         assert_eq!(value_after(&plist, key), value, "{key}");
     }
     assert!(value_after(&plist, "NSLocalNetworkUsageDescription").starts_with("<string>@APP_NAME@ connects"));
+    // The bundled applemedia plugin references the camera API, so App Store processing wants a purpose string. The
+    // app never uses the camera.
+    assert!(value_after(&plist, "NSCameraUsageDescription").starts_with("<string>@APP_NAME@ doesn't use the camera."));
 }

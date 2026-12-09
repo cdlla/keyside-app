@@ -58,6 +58,9 @@ What the script does, in order:
      libraries' standard TLS, so it needs no export-compliance paperwork.
    - `NSLocalNetworkUsageDescription` is the text macOS shows when the app first reaches a PiKVM on the
      local network. `NSMicrophoneUsageDescription` is the text for the microphone.
+   - `NSCameraUsageDescription` says the app doesn't use the camera. The bundled `applemedia` plugin
+     references the camera API, and App Store processing wants a purpose string for it; there is no
+     camera entitlement.
    - `CFBundleVersion` is the build number: `APPSTORE_BUILD_NUMBER` if set (digits only, checked before
      anything is built), else `git rev-list --count HEAD` (so CI must fetch the full history).
    - `LSMinimumSystemVersion` is computed as the highest `minos` over every Mach-O in the bundle

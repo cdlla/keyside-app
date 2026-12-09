@@ -32,6 +32,8 @@
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>@APP_NAME@ sends your microphone to the remote computer when you turn the microphone on.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>@APP_NAME@ doesn't use the camera. This entry is required because a bundled video library can access cameras.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>@APP_NAME@ connects to the PiKVM devices you add, which are usually on your local network.</string>
 	<key>NSHumanReadableCopyright</key>
