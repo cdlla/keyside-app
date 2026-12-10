@@ -1,6 +1,8 @@
 pub mod audio_ui;
 pub mod bar;
 pub mod bar_reveal;
+#[doc(hidden)]
+pub(crate) mod check_support;
 pub mod chooser;
 pub mod connect;
 pub mod device;

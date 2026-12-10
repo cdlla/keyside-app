@@ -253,6 +253,7 @@ pub mod widget_checks {
 
     use super::*;
     use crate::profile_edit::{ADDRESS_PATH, NAME_EMPTY, NAME_TAKEN, new_profile};
+    use crate::ui::check_support::{ready, settle};
 
     fn video_labels(d: &ProfileDialog) -> Vec<String> {
         let model = d.video.model().expect("a model").downcast::<gtk::StringList>().expect("a string list");
@@ -312,10 +313,11 @@ pub mod widget_checks {
         assert_eq!(d.port.value(), 1.0);
 
         d.address.set_text("pikvm.local:8443");
-        // Presented on a window that is never shown, so the close on success has a host to leave.
+        // Presented on a window, so the close on success has a host to leave.
         let parent = adw::Window::new();
+        ready(&parent);
         d.present(&parent);
-        assert!(!parent.is_visible());
+        settle(&parent);
         let closed = Rc::new(Cell::new(false));
         let flag = closed.clone();
         d.dialog().connect_closed(move |_| flag.set(true));
@@ -390,10 +392,10 @@ pub mod widget_checks {
         let closed = Rc::new(Cell::new(false));
         let flag = closed.clone();
         dialog.connect_closed(move |_| flag.set(true));
-        // Presented on a window that is never shown.
         let parent = adw::Window::new();
+        ready(&parent);
         d.present(&parent);
-        assert!(!parent.is_visible());
+        settle(&parent);
         let weak = Rc::downgrade(&d);
         drop(d);
         assert!(weak.upgrade().is_some());

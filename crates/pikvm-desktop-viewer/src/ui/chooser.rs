@@ -432,6 +432,7 @@ pub mod widget_checks {
 
     use super::*;
     use crate::secrets::MemoryStore;
+    use crate::ui::check_support::{ready, settle};
 
     const OFFICE: &str = "office-pikvm";
 
@@ -480,10 +481,10 @@ pub mod widget_checks {
         (env, opened, secrets)
     }
 
-    /// The PiKVMs window, realized but never shown: GTK only closes a realized window, as every shown one is.
+    /// The PiKVMs window, ready to close as a shown one is (see `check_support::ready`).
     fn window(env: &Rc<ProfilesEnv>) -> Rc<ProfilesWindow> {
         let w = ProfilesWindow::new(env.clone());
-        WidgetExt::realize(&w.window);
+        ready(&w.window);
         w
     }
 
@@ -594,13 +595,14 @@ pub mod widget_checks {
         done(tag, &w);
     }
 
-    /// A stand-in viewer window for `name`: realized (GTK only closes a realized window) but never shown, with a
+    /// A stand-in viewer window for `name`, ready to close as a shown one is (see `check_support::ready`), with a
     /// dialog open, as a viewer's login or trust prompt may be. Closing it writes `host` to the stored profile, as a
     /// viewer's write-back on close would.
     fn fake_viewer(env: &Rc<ProfilesEnv>, name: &str, host: &str) -> adw::ApplicationWindow {
         let fake: adw::ApplicationWindow = glib::Object::new();
-        WidgetExt::realize(&fake);
+        ready(&fake);
         remove_alert(name).present(Some(&fake));
+        settle(&fake);
         env.viewers.add(name, &fake, Rc::new(()));
         let (store, name, host) = (env.store(), name.to_owned(), host.to_owned());
         fake.connect_close_request(move |_| {
@@ -619,7 +621,7 @@ pub mod widget_checks {
     pub fn pikvms_window_edit_closes_the_open_viewer() {
         let tag = "open";
         let (env, opened, _) = env(tag, &[profile(OFFICE)]);
-        let realize = |w: &ProfilesWindow| WidgetExt::realize(&w.window);
+        let realize = |w: &ProfilesWindow| ready(&w.window);
         let w = shown_or_new(&env, realize);
 
         let fake = fake_viewer(&env, OFFICE, "pikvm-3.local");
@@ -645,6 +647,7 @@ pub mod widget_checks {
         // Through the row's action, which runs once the menu is done.
         w.rows.borrow()[0].actions.activate_action("edit", None);
         while glib::MainContext::default().iteration(false) {}
+        settle(&w.window);
         assert!(is_destroyed(&fake));
         assert_eq!(seen.get(), Some((true, true)));
         assert!(!env.viewers.is_open(OFFICE));
@@ -662,6 +665,7 @@ pub mod widget_checks {
         // Save: the viewer opens again with the saved profile, and the PiKVMs window closes.
         let fake = fake_viewer(&env, OFFICE, "pikvm-3.local");
         let d = w.edit(OFFICE).expect("the Edit dialog");
+        settle(&w.window);
         assert!(is_destroyed(&fake));
         d.address.set_text("pikvm-2.local");
         d.submit();
@@ -680,6 +684,7 @@ pub mod widget_checks {
 
         // A viewer that opens again while the dialog is up: saving is refused, as before.
         let d = w.edit(OFFICE).expect("the Edit dialog");
+        settle(&w.window);
         let again = gtk::Window::new();
         env.viewers.add(OFFICE, &again, Rc::new(()));
         d.address.set_text("pikvm-4.local");
@@ -712,6 +717,7 @@ pub mod widget_checks {
         // Edit: a new host clears the pin and forgets the old password; the shortcut stays.
         let d = w.edit_dialog(&office, false);
         d.present(&w.window);
+        settle(&w.window);
         d.address.set_text("pikvm-2.local");
         d.submit();
         let saved = env.store().get(OFFICE).expect("store").expect("the profile");
@@ -724,6 +730,7 @@ pub mod widget_checks {
         // Add: a taken name can't be submitted; a new one is saved, opened, and the window closes.
         let d = w.add_dialog();
         d.present(&w.window);
+        settle(&w.window);
         d.name.set_text(OFFICE);
         assert!(!d.primary.is_sensitive());
         d.name.set_text("lab-pikvm");
@@ -755,6 +762,7 @@ pub mod widget_checks {
         // Edit: a shortcut and a pin saved after the dialog opened survive the save.
         let d = w.edit_dialog(&profile(OFFICE), false);
         d.present(&w.window);
+        settle(&w.window);
         let mut written = profile(OFFICE);
         written.fingerprint = Some("ab".repeat(32));
         written.shortcuts = vec![SavedShortcut { name: "Lock".into(), keys: vec!["MetaLeft".into(), "KeyL".into()] }];
@@ -769,6 +777,7 @@ pub mod widget_checks {
         // Edit of a profile removed meanwhile: nothing is saved, the dialog closes, the rows follow the store.
         let d = w.edit_dialog(&profile("lab-pikvm"), false);
         d.present(&w.window);
+        settle(&w.window);
         let closed = Rc::new(Cell::new(false));
         let flag = closed.clone();
         d.dialog().connect_closed(move |_| flag.set(true));
@@ -799,9 +808,10 @@ pub mod widget_checks {
     pub fn pikvms_window_reused_while_a_dialog_holds_its_close() {
         let tag = "reused";
         let (env, _, _) = env(tag, &[profile(OFFICE)]);
-        let realize = |w: &ProfilesWindow| WidgetExt::realize(&w.window);
+        let realize = |w: &ProfilesWindow| ready(&w.window);
         let w = shown_or_new(&env, realize);
         w.add_dialog().present(&w.window);
+        settle(&w.window);
         w.window.close();
         assert!(!is_destroyed(&w.window));
         assert!(Rc::ptr_eq(&w, &shown_or_new(&env, realize)));
@@ -822,10 +832,13 @@ pub mod widget_checks {
         let (env, _, _) = env(tag, &[profile(OFFICE)]);
         let w = window(&env);
         w.add_dialog().present(&w.window);
+        settle(&w.window);
         remove_alert(OFFICE).present(Some(&w.window));
+        settle(&w.window);
         let plain = adw::Window::new();
-        WidgetExt::realize(&plain);
+        ready(&plain);
         remove_alert(OFFICE).present(Some(&plain));
+        settle(&plain);
         crate::ui::open_viewers::close_windows(&[w.window.clone().upcast(), plain.clone().upcast()]);
         assert!(is_destroyed(&w.window));
         assert!(is_destroyed(&plain));
