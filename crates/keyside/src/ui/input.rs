@@ -24,7 +24,21 @@ pub(crate) fn forward_pointer(bar: BarUse) -> bool {
     !bar.in_use()
 }
 
-/// Pointer input is forwarded: the PiKVM takes it and the bar is not in use.
+/// Whether the mouse moving or scrolling over the picture goes to the remote machine: only while the window is the
+/// active one. GTK on macOS reports the mouse to a window that is on another desktop or under another app's window,
+/// so without this the remote pointer would follow the mouse while the user works elsewhere. Presses and touches
+/// don't need it, since they only reach a window that is really under them, and it would eat the first one on a
+/// window that isn't active yet.
+pub(crate) fn forward_hover(bar: BarUse, active: bool) -> bool {
+    active && forward_pointer(bar)
+}
+
+/// Pointer motion and scrolling are forwarded: the PiKVM takes them, the bar is not in use, the window is active.
+fn hover_forwarded(viewer: &Viewer) -> bool {
+    pointer_enabled(viewer) && forward_hover(viewer.bar_use(), viewer.window().window().is_active())
+}
+
+/// Presses and touches are forwarded: the PiKVM takes them and the bar is not in use.
 fn pointer_forwarded(viewer: &Viewer) -> bool {
     pointer_enabled(viewer) && forward_pointer(viewer.bar_use())
 }
@@ -178,7 +192,7 @@ fn attach_mouse(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<RefCel
         let (viewer, picture) = (viewer.clone(), picture.clone());
         motion.connect_motion(move |_, x, y| {
             viewer.window().pointer_on_picture();
-            if pointer_forwarded(&viewer)
+            if hover_forwarded(&viewer)
                 && let Some(ev) = move_event(&picture, x, y)
             {
                 viewer.send(ev);
@@ -322,7 +336,7 @@ fn attach_scroll(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>) {
     let acc = RefCell::new(ScrollAccumulator::new(5));
     let viewer = viewer.clone();
     scroll.connect_scroll(move |_, dx, dy| {
-        if !pointer_forwarded(&viewer) {
+        if !hover_forwarded(&viewer) {
             return glib::Propagation::Proceed;
         }
         // A non-finite delta would poison the accumulator axis.
@@ -463,5 +477,13 @@ mod tests {
         assert!(forward_pointer(IDLE));
         assert!(!forward_pointer(ON_BAR));
         assert!(!forward_pointer(BarUse { pointer_on_bar: false, menu_open: true }));
+    }
+
+    #[test]
+    fn the_mouse_is_not_followed_while_another_window_is_active() {
+        assert!(forward_hover(IDLE, true));
+        assert!(!forward_hover(IDLE, false));
+        assert!(!forward_hover(ON_BAR, true));
+        assert!(!forward_hover(MENU, false));
     }
 }

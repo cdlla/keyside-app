@@ -117,7 +117,7 @@ A grey bar like the PiKVM web UI's holds the viewer's controls: the profile name
 
 **Full screen:** the bar hides. Rest the pointer on the bar's edge of the screen for a moment to show it; it hides again a second after the pointer leaves. Pin it with the pin button to keep it shown. On a touchscreen, tap the small tab at the bar's edge to show the bar, and tap outside it to hide it.
 
-While the pointer is on the bar or one of its menus or dialogs is open, held keys and buttons are released on the remote machine, and the mouse isn't forwarded.
+While the pointer is on the bar or one of its menus or dialogs is open, held keys and buttons are released on the remote machine, and the mouse isn't forwarded. Mouse movement and scrolling are forwarded only while the viewer is the active window.
 
 **Storage:** the bar position, the pin, saved combinations (`[[profile.shortcut]]`) and macros (`[[profile.macro]]`) are kept per profile in `profiles.toml`, in `keyside` under your user config directory (for example `~/.config/keyside/profiles.toml` on Linux), or in `$KEYSIDE_CONFIG_DIR` if that is set.
 
