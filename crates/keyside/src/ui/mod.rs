@@ -19,5 +19,7 @@ pub mod screenshot;
 pub mod settings;
 pub mod status;
 pub mod text;
+pub mod touch;
 pub mod viewer;
 pub mod window;
+pub mod zoom;

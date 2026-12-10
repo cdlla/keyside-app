@@ -5,6 +5,7 @@ use keyside::ui::bar::widget_checks;
 use keyside::ui::chooser::widget_checks as chooser;
 use keyside::ui::open_viewers::widget_checks as open_viewers;
 use keyside::ui::profile_dialog::widget_checks as profile_dialog;
+use keyside::ui::zoom::widget_checks as zoom;
 
 const CHECKS: &[(&str, fn())] = &[
     ("bar_builds_and_shows_activity", widget_checks::bar_builds_and_shows_activity),
@@ -33,6 +34,10 @@ const CHECKS: &[(&str, fn())] = &[
     (
         "viewer_saves_nothing_once_its_window_closed",
         keyside::ui::viewer::widget_checks::viewer_saves_nothing_once_its_window_closed,
+    ),
+    (
+        "zoom_view_shows_the_picture_where_the_fingers_put_it",
+        zoom::zoom_view_shows_the_picture_where_the_fingers_put_it,
     ),
 ];
 

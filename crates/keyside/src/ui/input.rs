@@ -2,17 +2,21 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Instant;
 
 use adw::prelude::*;
 use gtk::gdk;
 use gtk::glib;
+use gtk::graphene;
 use kvmd_client::hid::event::{InputEvent, MouseButton};
 use kvmd_client::hid::keyboard::{KeyMapper, KeyPlatform};
 use kvmd_client::hid::pointer::{ScrollAccumulator, fit_rect, to_absolute};
 use kvmd_client::hid::tracker::PressedTracker;
 
+use crate::ui::touch::{FingerId, Point, Touch, TouchAction};
 use crate::ui::viewer::{BarUse, Viewer};
 use crate::ui::window::ViewerWindow;
+use crate::ui::zoom::ZoomView;
 
 /// Pointer events are sent unless the PiKVM reports a relative-only mouse.
 pub fn pointer_enabled(viewer: &Viewer) -> bool {
@@ -261,74 +265,139 @@ fn attach_mouse(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<RefCel
     picture.add_controller(click);
 }
 
-fn attach_touch(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<RefCell<PressedTracker>>) {
-    let picture = win.picture();
-    let drag = gtk::GestureDrag::new();
-    drag.set_touch_only(true);
-    // Whether the current touch goes to the remote machine. A touch that hides a tapped-open bar, or begins while
-    // the bar is in use, is kept for its whole drag.
-    let forwarding = Rc::new(Cell::new(false));
+/// The touch input of one viewer: feeds fingers on the picture to [`Touch`] and does what it says.
+struct TouchInput {
+    viewer: Rc<Viewer>,
+    picture: gtk::Picture,
+    view: ZoomView,
+    tracker: Rc<RefCell<PressedTracker>>,
+    touch: RefCell<Touch>,
+    /// The single pending `Touch` deadline.
+    timer: RefCell<Option<glib::SourceId>>,
+}
 
-    {
-        let (viewer, picture, tracker, forwarding) =
-            (viewer.clone(), picture.clone(), tracker.clone(), forwarding.clone());
-        drag.connect_drag_begin(move |_, x, y| {
-            viewer.window().note_touch();
-            if stops_macro(viewer.macro_playing(), true) {
-                viewer.stop_macro();
-                forwarding.set(false);
-                return;
+impl TouchInput {
+    fn event(self: &Rc<Self>, event: &gdk::Event) {
+        let kind = event.event_type();
+        // The end of a touch that was taken away names no finger that can be relied on.
+        if kind == gdk::EventType::TouchCancel {
+            return self.reset();
+        }
+        if !matches!(kind, gdk::EventType::TouchBegin | gdk::EventType::TouchUpdate | gdk::EventType::TouchEnd) {
+            return;
+        }
+        let finger = event.event_sequence().as_ptr() as FingerId;
+        let at = point_in(self.view.widget().upcast_ref(), event);
+        let now = Instant::now();
+        let actions = match (kind, at) {
+            (gdk::EventType::TouchBegin, Some(at)) => {
+                let zoomed = self.view.zoom().zoomed();
+                self.touch.borrow_mut().begin(finger, at, now, zoomed, || self.swallows())
             }
-            let hid_bar = viewer.window().tap_outside_bar();
-            forwarding.set(!hid_bar && pointer_forwarded(&viewer));
-            if !forwarding.get() {
-                return;
-            }
-            if let Some(ev) = move_event(&picture, x, y) {
-                viewer.send(ev);
-            }
-            if let Some(ev) = tracker.borrow_mut().button(MouseButton::Left, true) {
-                viewer.send(ev);
+            (gdk::EventType::TouchUpdate, Some(at)) => self.touch.borrow_mut().update(finger, at, now),
+            (gdk::EventType::TouchEnd, _) => self.touch.borrow_mut().end(finger, now),
+            _ => return,
+        };
+        self.run(actions);
+    }
+
+    /// Whether a touch that begins now is for the viewer and not for the remote machine: it stops a macro, hides a
+    /// tapped-open bar, or the bar is in use.
+    fn swallows(&self) -> bool {
+        self.viewer.window().note_touch();
+        if stops_macro(self.viewer.macro_playing(), true) {
+            self.viewer.stop_macro();
+            return true;
+        }
+        self.viewer.window().tap_outside_bar() || !forward_pointer(self.viewer.bar_use())
+    }
+
+    /// Forgets the fingers and lets go of what they held.
+    fn reset(self: &Rc<Self>) {
+        let actions = self.touch.borrow_mut().reset();
+        self.run(actions);
+    }
+
+    /// Does `actions`, then waits for the next deadline.
+    fn run(self: &Rc<Self>, actions: Vec<TouchAction>) {
+        for action in actions {
+            self.act(action);
+        }
+        if let Some(old) = self.timer.borrow_mut().take() {
+            old.remove();
+        }
+        let Some(deadline) = self.touch.borrow().deadline() else { return };
+        let weak = Rc::downgrade(self);
+        let id = glib::timeout_add_local_once(deadline.saturating_duration_since(Instant::now()), move || {
+            if let Some(this) = weak.upgrade() {
+                // The source is gone once it has fired: forget it without removing it.
+                *this.timer.borrow_mut() = None;
+                let actions = this.touch.borrow_mut().poll(Instant::now());
+                this.run(actions);
             }
         });
+        *self.timer.borrow_mut() = Some(id);
     }
+
+    fn act(&self, action: TouchAction) {
+        match action {
+            TouchAction::View { from, to, factor } => self.view.pinch(from, to, factor),
+            TouchAction::ViewEnd => self.view.settle(),
+            // A release always goes out, whatever has happened since the press: nothing may stick.
+            TouchAction::Release(button) => self.button(button, false),
+            _ if !pointer_forwarded(&self.viewer) => {}
+            TouchAction::MoveTo(at) => {
+                let at = self.view.zoom().to_picture(at);
+                if let Some(ev) = move_event(&self.picture, at.x, at.y) {
+                    self.viewer.send(ev);
+                }
+            }
+            TouchAction::Press(button) => self.button(button, true),
+            TouchAction::Wheel { dx, dy } => self.viewer.send(InputEvent::Wheel { dx, dy }),
+        }
+    }
+
+    fn button(&self, button: MouseButton, pressed: bool) {
+        if let Some(ev) = self.tracker.borrow_mut().button(button, pressed) {
+            self.viewer.send(ev);
+        }
+    }
+}
+
+/// Where in `widget` an event of its window is.
+fn point_in(widget: &gtk::Widget, event: &gdk::Event) -> Option<Point> {
+    let (x, y) = event.position()?;
+    let native = widget.native()?;
+    let (left, top) = native.surface_transform();
+    let p = native.compute_point(widget, &graphene::Point::new((x - left) as f32, (y - top) as f32))?;
+    Some(Point::new(f64::from(p.x()), f64::from(p.y())))
+}
+
+fn attach_touch(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<RefCell<PressedTracker>>) {
+    let view = win.zoom_view().clone();
+    let input = Rc::new(TouchInput {
+        viewer: viewer.clone(),
+        picture: win.picture().clone(),
+        view: view.clone(),
+        tracker: tracker.clone(),
+        touch: RefCell::default(),
+        timer: RefCell::default(),
+    });
+    // On the zoomed view's frame, which stays put while a pinch moves the picture in it.
+    let fingers = gtk::EventControllerLegacy::new();
     {
-        let (viewer, picture, forwarding) = (viewer.clone(), picture.clone(), forwarding.clone());
-        drag.connect_drag_update(move |g, dx, dy| {
-            if !forwarding.get() || !pointer_forwarded(&viewer) {
-                return;
-            }
-            if let Some((sx, sy)) = g.start_point()
-                && let Some(ev) = move_event(&picture, sx + dx, sy + dy)
-            {
-                viewer.send(ev);
-            }
+        let input = input.clone();
+        fingers.connect_event(move |_, event| {
+            input.event(event);
+            glib::Propagation::Proceed
         });
     }
-    {
-        let (viewer, picture, tracker) = (viewer.clone(), picture.clone(), tracker.clone());
-        drag.connect_drag_end(move |g, dx, dy| {
-            if forwarding.replace(false)
-                && pointer_forwarded(&viewer)
-                && let Some((sx, sy)) = g.start_point()
-                && let Some(ev) = move_event(&picture, sx + dx, sy + dy)
-            {
-                viewer.send(ev);
-            }
-            if let Some(ev) = tracker.borrow_mut().button(MouseButton::Left, false) {
-                viewer.send(ev);
-            }
-        });
-    }
-    {
-        let (viewer, tracker) = (viewer.clone(), tracker.clone());
-        drag.connect_cancel(move |_, _| {
-            if let Some(ev) = tracker.borrow_mut().button(MouseButton::Left, false) {
-                viewer.send(ev);
-            }
-        });
-    }
-    picture.add_controller(drag);
+    view.widget().add_controller(fingers);
+    win.window().connect_is_active_notify(move |w| {
+        if !w.is_active() {
+            input.reset();
+        }
+    });
 }
 
 fn attach_scroll(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>) {

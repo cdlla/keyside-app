@@ -96,6 +96,22 @@ Sound works in WebRTC mode only, on devices that serve audio (a PiKVM V4, or a V
 
 The microphone sends your voice to the remote machine. The microphone button on the bar appears only on devices with the USB audio gadget (`otg.devices.audio.enabled: true` in the PiKVM's `/etc/kvmd/override.yaml`; see https://docs.pikvm.org/audio/) and shows while the WebRTC stream is live. It is off at the start of every session, so click it each time. On macOS the first click asks the system for permission; if you deny it, the viewer says how to turn it on in System Settings. The Flatpak uses the PulseAudio socket (PipeWire serves it).
 
+## Touch
+
+On a touchscreen:
+
+| Do this | To |
+|---|---|
+| Tap | Left-click |
+| Tap twice | Double-click |
+| Drag one finger | Drag with the left button held |
+| Hold one finger still for half a second | Right-click |
+| Slide two fingers | Scroll |
+| Pinch two fingers | Zoom your view, up to five times; the remote screen doesn't change |
+| Slide two fingers while zoomed in | Move around the zoomed view (pinch back out to scroll again) |
+
+Three or more fingers are left to your desktop. To type without a hardware keyboard, use Text → Type text… on the [command bar](#command-bar).
+
 ## Command bar
 
 A grey bar like the PiKVM web UI's holds the viewer's controls: the profile name, the stream kind with a status dot, the System, Keys and Text menus, the Power, Drive and GPIO menus (see [Device controls](#device-controls)), full screen and disconnect.

@@ -13,6 +13,7 @@ use crate::ui::bar::{self, CommandBar};
 use crate::ui::bar_reveal::{BarReveal, EDGE_PX};
 use crate::ui::status::DotState;
 use crate::ui::viewer::BarUse;
+use crate::ui::zoom::ZoomView;
 
 /// Spec section 6 copy.
 const RELATIVE_MOUSE_BANNER: &str = "The PiKVM mouse is in relative mode. Switch it to absolute mode in the PiKVM web UI (System menu) to control the pointer.";
@@ -42,6 +43,8 @@ pub(crate) const STREAM_MODES: [StreamMode; 4] =
 pub struct ViewerWindow {
     window: adw::ApplicationWindow,
     picture: gtk::Picture,
+    /// Shows the picture, zoomed in by pinching.
+    view: ZoomView,
     card: gtk::Label,
     banner: adw::Banner,
     stream_banner: adw::Banner,
@@ -426,7 +429,8 @@ impl ViewerWindow {
             .can_target(false)
             .build();
 
-        let overlay = gtk::Overlay::builder().child(&picture).css_classes(["video-area"]).build();
+        let view = ZoomView::new(&picture);
+        let overlay = gtk::Overlay::builder().child(view.widget()).css_classes(["video-area"]).build();
         overlay.add_overlay(&card);
         let tab = gtk::Button::builder()
             .css_classes(["pikvm-bar-tab"])
@@ -582,6 +586,7 @@ impl ViewerWindow {
         Rc::new(ViewerWindow {
             window,
             picture,
+            view,
             card,
             banner,
             stream_banner,
@@ -743,6 +748,10 @@ impl ViewerWindow {
 
     pub fn picture(&self) -> &gtk::Picture {
         &self.picture
+    }
+
+    pub fn zoom_view(&self) -> &ZoomView {
+        &self.view
     }
 
     pub fn window(&self) -> &adw::ApplicationWindow {
