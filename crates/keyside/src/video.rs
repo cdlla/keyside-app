@@ -13,7 +13,7 @@ use kvmd_client::session::{FrameReporter, LegId};
 use kvmd_client::stream::{LocalSupport, StreamKind};
 use tracing::{debug, error, info, warn};
 
-use crate::audio::{AudioIo, PipelineFault, fault_of};
+use crate::audio::{self, AudioIo, MIC_BIN, PipelineFault, fault_of};
 use crate::webrtc::{self, BranchAudio, WebRtcOut};
 
 /// Decoders in order of preference (hardware first).
@@ -239,8 +239,19 @@ impl Shared {
             peer.take_extra()
         });
         let extra = extra.unwrap_or_default();
-        // Stopped source first, and only then unlinked, so no element pushes into an unlinked pad.
+        // A pipeline that is still on its way to PLAYING goes on from a thread of its own. The lock keeps that from
+        // restarting what stops here, before it is out of the pipeline.
         for e in branch.elements.iter().chain(&extra) {
+            e.set_locked_state(true);
+        }
+        // `webrtcbin` stops last, once nothing can be waiting inside it: while it stops, it holds locks that its
+        // neighbours may need to finish what they are doing, and it waits for them to finish. So first the
+        // microphone, which pushes into it, then what it pushes into, from the far end.
+        for mic in extra.iter().filter(|e| e.name() == MIC_BIN) {
+            audio::stop_mic(mic);
+        }
+        // All of it is stopped before any of it is unlinked, so no element pushes into an unlinked pad.
+        for e in extra.iter().chain(branch.elements.iter().rev()) {
             let _ = e.set_state(gst::State::Null);
         }
         if let Some(last) = branch.elements.last() {
@@ -248,6 +259,15 @@ impl Shared {
         }
         let _ = self.pipeline.remove_many(&branch.elements);
         let _ = self.pipeline.remove_many(&extra);
+    }
+
+    /// Stops the whole pipeline. The microphone goes first, as in `remove`: the pipeline would stop `webrtcbin`
+    /// before it.
+    fn stop(&self) -> std::result::Result<gst::StateChangeSuccess, gst::StateChangeError> {
+        if let Some(mic) = self.pipeline.by_name(MIC_BIN) {
+            audio::stop_mic(&mic);
+        }
+        self.pipeline.set_state(gst::State::Null)
     }
 
     /// Leg `leg` ended: when the current branch is that leg's WebRTC branch, it is removed, and with it the sound
@@ -479,7 +499,7 @@ impl VideoPipeline {
     }
 
     pub fn stop(&self) {
-        if let Err(e) = self.shared.pipeline.set_state(gst::State::Null) {
+        if let Err(e) = self.shared.stop() {
             error!("failed to stop pipeline: {e}");
         }
     }
@@ -531,7 +551,7 @@ impl VideoPipeline {
 
 impl Drop for VideoPipeline {
     fn drop(&mut self) {
-        let _ = self.shared.pipeline.set_state(gst::State::Null);
+        let _ = self.shared.stop();
     }
 }
 
@@ -560,7 +580,7 @@ mod branch_audio_tests {
     use fake_kvmd::skip::{Need, skip};
 
     use super::*;
-    use crate::audio::{AUDIO_SINK, MIC_BIN, OUT_BIN, VOLUME, audio_support};
+    use crate::audio::{AUDIO_SINK, OUT_BIN, VOLUME, audio_support};
 
     /// GStreamer with the WebRTC and Opus plugins (and an H.264 decoder); otherwise skips.
     fn ready(test: &str) -> bool {

@@ -47,6 +47,26 @@ struct Rig {
     starts: usize,
     /// `WebRtcOffer` events seen so far.
     offers: usize,
+    /// The last field, so it outlives a hung teardown of the others.
+    _watchdog: Watchdog,
+}
+
+/// Ends the test process when the test that holds it takes over two minutes. A GStreamer teardown that hangs can't be
+/// unwound: a failing test's own cleanup would hang too, and with it the whole run.
+struct Watchdog(#[allow(dead_code)] mpsc::Sender<()>);
+
+impl Watchdog {
+    fn start() -> Watchdog {
+        let test = std::thread::current().name().unwrap_or("a test").to_owned();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            if rx.recv_timeout(Duration::from_secs(120)) == Err(mpsc::RecvTimeoutError::Timeout) {
+                eprintln!("{test} hung");
+                std::process::abort();
+            }
+        });
+        Watchdog(tx)
+    }
 }
 
 impl Rig {
@@ -93,7 +113,7 @@ impl Rig {
             }),
         );
         p.set_frame_reporter(handle.frame_reporter());
-        Rig { rt, fake, p, handle, tx, rx, frames, starts: 0, offers: 0 }
+        Rig { rt, fake, p, handle, tx, rx, frames, starts: 0, offers: 0, _watchdog: Watchdog::start() }
     }
 
     /// Routes signalling as the viewer's main loop does (copied from `tests/webrtc_decode.rs`) until `done`
@@ -194,4 +214,43 @@ fn webrtc_mic_reaches_the_fake() {
     rig.run_until(Duration::from_secs(10), "fewer than 10 mic buffers at the fake", |r| r.fake.mic_buffers() >= 10);
     assert!(rig.offers >= 2, "the mic came with a new leg");
     rig.stop();
+}
+
+/// The microphone feeds `webrtcbin`, so a leg that ends while it sends must stop it first; otherwise each could wait
+/// for the other for good.
+#[test]
+fn a_leg_whose_mic_sends_always_ends() {
+    if !can_run("a_leg_whose_mic_sends_always_ends") {
+        return;
+    }
+    let mut rig = Rig::start_with(JanusOptions { audio: true, mic: true, ..Default::default() });
+    rig.run_until(Duration::from_secs(10), "no offer", |r| r.offers >= 1);
+    for round in 1..=12 {
+        let heard = rig.fake.mic_buffers();
+        rig.handle.set_mic(true);
+        rig.run_until(Duration::from_secs(10), &format!("round {round}: no mic"), |r| {
+            r.fake.mic_buffers() >= heard + 5
+        });
+        // Turning the mic off ends the leg that sends it and starts another.
+        let offers = rig.offers;
+        rig.handle.set_mic(false);
+        rig.run_until(Duration::from_secs(10), &format!("round {round}: the leg hung"), |r| r.offers > offers);
+    }
+    rig.stop();
+}
+
+/// As when the viewer's window closes: the whole pipeline stops while the microphone sends.
+#[test]
+fn stopping_while_the_mic_sends_never_hangs() {
+    if !can_run("stopping_while_the_mic_sends_never_hangs") {
+        return;
+    }
+    for _ in 0..6 {
+        let mut rig = Rig::start_with(JanusOptions { audio: true, mic: true, ..Default::default() });
+        rig.run_until(Duration::from_secs(10), "no offer", |r| r.offers >= 1);
+        rig.handle.set_mic(true);
+        rig.run_until(Duration::from_secs(10), "no mic", |r| r.fake.mic_buffers() >= 10);
+        rig.p.stop();
+        rig.stop();
+    }
 }

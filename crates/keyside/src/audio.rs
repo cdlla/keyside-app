@@ -77,6 +77,7 @@ pub(crate) fn output_bin(io: &AudioIo, muted: bool) -> Result<gst::Bin> {
         // Tests only: nothing to keep in time with. Real sinks keep `sync=true` (no underruns).
         sink.set_property("sync", false);
     }
+    no_preroll(&sink);
     let elements = [make("rtpopusdepay")?, make("opusdec")?, make("audioconvert")?, make("audioresample")?, vol, sink];
     let bin = gst::Bin::with_name(OUT_BIN);
     bin.add_many(&elements)?;
@@ -84,6 +85,23 @@ pub(crate) fn output_bin(io: &AudioIo, muted: bool) -> Result<gst::Bin> {
     let pad = elements[0].static_pad("sink").context("rtpopusdepay has no sink pad")?;
     bin.add_pad(&gst::GhostPad::builder_with_target(&pad)?.name("sink").build())?;
     Ok(bin)
+}
+
+/// Keeps `sink`, added to a playing pipeline, from prerolling. A sink that prerolls takes the whole pipeline, picture
+/// and all, back to PAUSED until it has data, and a leg that ended meanwhile could hang: its threads waited for sinks
+/// that were waiting for the pipeline, which was waiting for the leg's elements. `sink` may be a bin, as `autoaudiosink`
+/// is.
+fn no_preroll(sink: &gst::Element) {
+    fn set(e: &gst::Element) {
+        if e.find_property("async").is_some() {
+            e.set_property("async", false);
+        }
+    }
+    set(sink);
+    if let Some(bin) = sink.downcast_ref::<gst::Bin>() {
+        bin.connect_deep_element_added(|_, _, e| set(e));
+        bin.iterate_recurse().into_iter().flatten().for_each(|e| set(&e));
+    }
 }
 
 /// The microphone bin [`MIC_BIN`]: `<io.mic> ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=1 !
@@ -119,6 +137,15 @@ pub(crate) fn mic_bin(io: &AudioIo, pt: u8) -> Result<gst::Bin> {
     let pad = elements[6].static_pad("src").context("capsfilter has no src pad")?;
     bin.add_pad(&gst::GhostPad::builder_with_target(&pad)?.name("src").build())?;
     Ok(bin)
+}
+
+/// Stops the microphone bin `mic` while the `webrtcbin` it feeds still runs. A buffer on its way through `webrtcbin`
+/// can be held up in there; the flush makes it return, so that the bin can stop.
+pub(crate) fn stop_mic(mic: &gst::Element) {
+    if let Some(src) = mic.static_pad("src") {
+        src.push_event(gst::event::FlushStart::new());
+    }
+    let _ = mic.set_state(gst::State::Null);
 }
 
 #[cfg(test)]
@@ -178,8 +205,21 @@ mod tests {
             let sink = bin.by_name(AUDIO_SINK).expect("a sink element");
             assert_eq!(sink.factory().unwrap().name(), "fakesink");
             assert!(!sink.property::<bool>("sync"), "the test sink doesn't sync");
+            assert!(!sink.property::<bool>("async"), "the sink doesn't preroll");
             assert!(bin.static_pad("sink").is_some(), "a ghost sink pad");
         }
+    }
+
+    /// `autoaudiosink` is a bin that picks its real sink when it starts.
+    #[test]
+    fn no_preroll_reaches_the_sinks_inside_a_bin() {
+        gst::init().unwrap();
+        let sink = || gst::ElementFactory::make("fakesink").build().unwrap();
+        let (bin, early, late) = (gst::Bin::new(), sink(), sink());
+        bin.add(&early).unwrap();
+        no_preroll(bin.upcast_ref());
+        bin.add(&late).unwrap();
+        assert!(!early.property::<bool>("async") && !late.property::<bool>("async"));
     }
 
     #[test]
