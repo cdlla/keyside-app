@@ -1,6 +1,6 @@
 id: io.github.cdlla.keyside
 runtime: org.gnome.Platform
-runtime-version: '49'
+runtime-version: '51'
 sdk: org.gnome.Sdk
 sdk-extensions:
   - org.freedesktop.Sdk.Extension.rust-stable
@@ -16,19 +16,6 @@ finish-args:
 build-options:
   append-path: /usr/lib/sdk/rust-stable/bin
 modules:
-  - name: libnice
-    buildsystem: meson
-    config-opts:
-      - -Dgstreamer=enabled
-      - -Dgupnp=disabled
-      - -Dexamples=disabled
-      - -Dtests=disabled
-      - -Dintrospection=disabled
-    sources:
-      - type: archive
-        url: https://libnice.freedesktop.org/releases/libnice-0.1.22.tar.gz
-        # computed locally 2026-12-09 from the URL above; verify upstream before submission
-        sha256: a5f724cf09eae50c41a7517141d89da4a61ec9eaca32da4a0073faed5417ad7e
   - name: keyside
     buildsystem: simple
     build-options:

@@ -1,14 +1,14 @@
 # Flatpak packaging
 
-Manifest: `io.github.cdlla.keyside.yml`. It builds against the GNOME 49 runtime, with the Rust SDK extension, and builds libnice itself (the runtime lacks `nicesrc` and `nicesink`, which WebRTC needs).
+Manifest: `io.github.cdlla.keyside.yml`. It builds against the GNOME 51 runtime, with the Rust SDK extension. The runtime has every GStreamer plugin the app needs, and brings H.264 decoding: `avdec_h264`, from its `codecs-extra` extension, and the graphics chip's own decoder where its driver supports that.
 
 ## Prerequisites
 
 Install these yourself; nothing here installs them:
 
 - `flatpak` and `flatpak-builder`
-- the GNOME 49 platform and SDK, and the Rust extension:
-  `flatpak install flathub org.gnome.Platform//49 org.gnome.Sdk//49 org.freedesktop.Sdk.Extension.rust-stable//25.08`
+- the GNOME 51 platform and SDK, and the Rust extension:
+  `flatpak install flathub org.gnome.Platform//51 org.gnome.Sdk//51 org.freedesktop.Sdk.Extension.rust-stable//26.08`
 - Python 3 with `aiohttp` and `tomlkit`, for the cargo sources generator
 
 ## Build and run
@@ -32,6 +32,5 @@ The manifest grants `--socket=pulseaudio` for sound and the microphone. PipeWire
 
 ## Notes
 
-- H.264 decoding: the runtime decodes H.264 through the `openh264` extension (downloaded from Cisco at install time) or the `ffmpeg-full` extension. The viewer falls back from `avdec_h264` to `openh264dec`. Which one your runtime provides is not confirmed.
-- Bumping the runtime: change `runtime-version`, then install the `rust-stable` extension branch of the freedesktop SDK release that GNOME version is based on (GNOME 49 uses freedesktop-sdk 25.08, so `//25.08`; the extension is branched by freedesktop SDK release, not GNOME version). Rebuild and check that libnice is still needed.
-- The libnice `sha256` was computed locally; verify it against upstream before submitting to Flathub.
+- Bumping the runtime: change `runtime-version`, then install the `rust-stable` extension branch of the freedesktop SDK release that GNOME version is based on (GNOME 51 uses freedesktop-sdk 26.08, so `//26.08`; the extension is branched by freedesktop SDK release, not GNOME version).
+- `.github/workflows/flatpak.yml` builds a bundle for x86_64 when the packaging changes, and keeps it as the run's artifact.

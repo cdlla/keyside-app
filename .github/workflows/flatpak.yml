@@ -1,0 +1,52 @@
+name: Flatpak
+
+# Builds the Flatpak bundle. Download it from the run's artifacts.
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/flatpak.yml, packaging/flatpak/**, packaging/third*, data/**, Cargo.lock, "**/Cargo.toml"]
+  pull_request:
+    paths: [.github/workflows/flatpak.yml, packaging/flatpak/**]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flatpak-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  x86_64:
+    name: Flatpak (x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container:
+      # Flathub's build image: flatpak-builder and the GNOME 51 runtime and SDK.
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+      - name: List the crate sources
+        run: ./packaging/flatpak/update-cargo-sources.sh
+      - name: Install the Rust SDK extension
+        # Only what the image lacks: updating the runtimes it has fails in a container.
+        run: flatpak install -y --noninteractive --no-related flathub org.freedesktop.Sdk.Extension.rust-stable//26.08
+      - name: Build
+        run: |
+          flatpak-builder --disable-rofiles-fuse --default-branch=stable --repo=repo \
+            build-dir packaging/flatpak/io.github.cdlla.keyside.yml
+          flatpak build-bundle --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo \
+            repo keyside-x86_64.flatpak io.github.cdlla.keyside stable
+      - name: Check that it installs and starts, with the plugins it needs
+        run: |
+          flatpak install -y --noninteractive --no-deps --no-related keyside-x86_64.flatpak
+          flatpak run io.github.cdlla.keyside --list
+          for e in webrtcbin nicesrc dtlssrtpdec rtph264depay h264parse avdec_h264 jpegdec opusdec opusenc pulsesrc; do
+            flatpak run --command=gst-inspect-1.0 io.github.cdlla.keyside --exists "$e" || { echo "missing: $e"; exit 1; }
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: keyside-x86_64
+          path: keyside-x86_64.flatpak
+          if-no-files-found: error
