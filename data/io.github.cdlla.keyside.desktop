@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Keyside
+Comment=Control computers through PiKVM
+Exec=keyside
+Icon=io.github.cdlla.keyside
+Terminal=false
+Categories=Network;RemoteAccess;GTK;
+Keywords=PiKVM;KVM;IP-KVM;remote;desktop;client;viewer;console;
+StartupNotify=true
+SingleMainWindow=false

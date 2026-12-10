@@ -1851,6 +1851,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "keyside"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "apple-native-keyring-store",
+ "async-channel",
+ "block2",
+ "bytes",
+ "clap",
+ "fake-kvmd",
+ "gst-plugin-gtk4",
+ "gstreamer",
+ "gstreamer-app",
+ "gstreamer-sdp",
+ "gstreamer-video",
+ "gstreamer-webrtc",
+ "gtk4",
+ "keyring",
+ "keyring-core",
+ "kvmd-client",
+ "libadwaita",
+ "objc2",
+ "objc2-foundation",
+ "serde",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "kstring"
 version = "2.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2208,38 +2240,6 @@ name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
-
-[[package]]
-name = "pikvm-desktop-viewer"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "apple-native-keyring-store",
- "async-channel",
- "block2",
- "bytes",
- "clap",
- "fake-kvmd",
- "gst-plugin-gtk4",
- "gstreamer",
- "gstreamer-app",
- "gstreamer-sdp",
- "gstreamer-video",
- "gstreamer-webrtc",
- "gtk4",
- "keyring",
- "keyring-core",
- "kvmd-client",
- "libadwaita",
- "objc2",
- "objc2-foundation",
- "serde",
- "tempfile",
- "tokio",
- "toml 0.8.23",
- "tracing",
- "tracing-subscriber",
-]
 
 [[package]]
 name = "pin-project-lite"

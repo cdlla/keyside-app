@@ -194,7 +194,7 @@ cp "$WORK/cairo-$CAIRO_VERSION"/COPYING* "$OUT/"
 {
   echo "# cairo $CAIRO_VERSION script interpreter, built without lzo"
   echo
-  echo "Unmodified upstream source, built without lzo for PiKVM Desktop Viewer's macOS bundle."
+  echo "Unmodified upstream source, built without lzo for Keyside's macOS bundle."
   echo "Homebrew's copy of this library links liblzo2 (GPL-2.0-or-later); this one does not. Without lzo,"
   echo "the interpreter cannot read LZO-compressed data in a cairo script, and"
   echo "cairo_script_interpreter_translate_stream stores data uncompressed. Nothing GTK uses changes."

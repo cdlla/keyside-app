@@ -2,7 +2,7 @@
 
 `make-app.sh` builds a self-contained `<App Name>.app` from Homebrew's GTK 4, libadwaita and
 GStreamer. The result runs on a Mac without Homebrew. The app name and the macOS bundle ID are set in
-one place, `[package.metadata.app]` in `crates/pikvm-desktop-viewer/Cargo.toml`; below, `<App Name>`
+one place, `[package.metadata.app]` in `crates/keyside/Cargo.toml`; below, `<App Name>`
 stands for that name.
 
 ## Prerequisites
@@ -29,7 +29,7 @@ What the script does, in order:
 
 0. Rebuilds cairo's script interpreter without lzo (`cairo-script-nolzo.sh`, see below), when
    Homebrew's copy links `liblzo2`.
-1. `cargo build --release -p pikvm-desktop-viewer`, with `--remap-path-prefix` for the home folder,
+1. `cargo build --release -p keyside`, with `--remap-path-prefix` for the home folder,
    Cargo's home, the Rust toolchain and the repository (to `/home`, `/cargo`, `/rustc` and `/build`).
    The panic messages in the binary carry source paths, which would otherwise hold the home folder and
    so the account name. The flags are added to `CARGO_ENCODED_RUSTFLAGS`, or to `RUSTFLAGS` if that is
@@ -37,7 +37,7 @@ What the script does, in order:
    flags rebuilds everything once.
 2. Creates the bundle folders in Apple's layout: code goes in `Contents/MacOS`,
    `Contents/Frameworks` and `Contents/PlugIns`, and `Contents/Resources` holds no code.
-3. Copies the binary to `Contents/MacOS/pikvm-desktop-viewer`, the bundle's main executable.
+3. Copies the binary to `Contents/MacOS/keyside`, the bundle's main executable.
 4. Copies a fixed list of GStreamer plugins to `Contents/PlugIns/gstreamer/`, and
    `gst-plugin-scanner` to `Contents/MacOS/`:
    `coreelements app typefindfunctions videoparsersbad applemedia jpeg videoconvertscale opengl
@@ -56,7 +56,7 @@ What the script does, in order:
    `gschemas.compiled`.
 8. Builds `Resources/AppIcon.icns` from the app SVG (`rsvg-convert`, `iconutil`); the iconset includes
    the 1024 px `icon_512x512@2x.png` the store needs.
-9. Writes `Info.plist` from `Info.plist.in` (bundle ID `io.github.cdlla.pikvm-desktop-viewer`, version
+9. Writes `Info.plist` from `Info.plist.in` (bundle ID `io.github.cdlla.keyside`, version
    from `Cargo.toml`). The keys that matter for the store:
    - `LSApplicationCategoryType` is `public.app-category.utilities`.
    - `ITSAppUsesNonExemptEncryption` is `false`: the app uses only the operating system's and its
@@ -92,7 +92,7 @@ What the script does, in order:
     not run modified binaries without a signature. An ad-hoc signature carries no identity.
 
 At start, before GTK or GStreamer initialise, the app itself
-(`crates/pikvm-desktop-viewer/src/macos_bundle.rs`) sees that it runs from
+(`crates/keyside/src/macos_bundle.rs`) sees that it runs from
 `<…>.app/Contents/MacOS/` and points GStreamer, GDK-Pixbuf, GIO and XDG at the bundle:
 
 - `GST_PLUGIN_SYSTEM_PATH_1_0` is `Contents/PlugIns/gstreamer`, and `GST_PLUGIN_PATH_1_0` and

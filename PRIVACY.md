@@ -1,6 +1,6 @@
 # Privacy
 
-PiKVM Desktop Viewer is published by Codilla.
+Keyside is published by Codilla.
 
 - **No data collection.** The app collects no data. It has no analytics, no telemetry, no tracking and no
   advertising, and it contains no third-party analytics code.
@@ -16,4 +16,4 @@ PiKVM Desktop Viewer is published by Codilla.
   your PiKVM.
 - **Codilla receives nothing.** No data is sent to Codilla.
 
-Questions: please open an issue at <https://github.com/cdlla/pikvm-desktop-viewer/issues>.
+Questions: please open an issue at <https://github.com/cdlla/keyside-app/issues>.

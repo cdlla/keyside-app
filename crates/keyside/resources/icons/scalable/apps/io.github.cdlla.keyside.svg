@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- Keyside app icon (flat): a monitor with a mouse pointer, and a K key. Original artwork, MIT OR Apache-2.0.
+       Filled shapes only: GTK 4.24 draws SVG strokes too thin. -->
+  <defs>
+    <linearGradient id="bezel" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#eef1f6"/>
+      <stop offset="1" stop-color="#c9d0dc"/>
+    </linearGradient>
+  </defs>
+  <rect x="5" y="11" width="106" height="78" rx="15" fill="#8a95a8"/>
+  <rect x="7" y="13" width="102" height="74" rx="13" fill="url(#bezel)"/>
+  <rect x="14" y="20" width="88" height="60" rx="8" fill="#0d111b"/>
+  <path fill="#7cf5b0" d="M30 30 L53 52 L43.6 52 L48.8 62.9 L42.9 65.6 L37.6 54.4 L30 61 Z M31.04 28.92 L54.04 50.92 A1.5 1.5 0 0 1 51.96 53.08 L28.96 31.08 A1.5 1.5 0 0 1 31.04 28.92 Z M53 53.5 L43.6 53.5 A1.5 1.5 0 0 1 43.6 50.5 L53 50.5 A1.5 1.5 0 0 1 53 53.5 Z M44.95 51.35 L50.15 62.25 A1.5 1.5 0 0 1 47.45 63.55 L42.25 52.65 A1.5 1.5 0 0 1 44.95 51.35 Z M49.42 64.26 L43.52 66.96 A1.5 1.5 0 0 1 42.28 64.24 L48.18 61.54 A1.5 1.5 0 0 1 49.42 64.26 Z M41.54 66.24 L36.24 55.04 A1.5 1.5 0 0 1 38.96 53.76 L44.26 64.96 A1.5 1.5 0 0 1 41.54 66.24 Z M38.58 55.53 L30.98 62.13 A1.5 1.5 0 0 1 29.02 59.87 L36.62 53.27 A1.5 1.5 0 0 1 38.58 55.53 Z M28.5 61 L28.5 30 A1.5 1.5 0 0 1 31.5 30 L31.5 61 A1.5 1.5 0 0 1 28.5 61 Z"/>
+  <rect x="46" y="89" width="20" height="8" fill="#aab3c2"/>
+  <rect x="25" y="96" width="62" height="11" rx="5.5" fill="#8a95a8"/>
+  <rect x="27" y="98" width="58" height="7" rx="3.5" fill="#eef1f6"/>
+  <rect x="67.5" y="61.5" width="58" height="58" rx="15.5" fill="#0d111b"/>
+  <rect x="70.5" y="64.5" width="52" height="52" rx="12.5" fill="#1fa873"/>
+  <rect x="75" y="66" width="43" height="41" rx="10" fill="#7cf5b0"/>
+  <path fill="#0d111b" d="M91.8 76 L91.8 97 A2.8 2.8 0 0 1 86.2 97 L86.2 76 A2.8 2.8 0 0 1 91.8 76 Z M105.86 78.09 L91.66 90.69 A2.8 2.8 0 0 1 87.94 86.51 L102.14 73.91 A2.8 2.8 0 0 1 105.86 78.09 Z M97.1 83.07 L106.7 95.27 A2.8 2.8 0 0 1 102.3 98.73 L92.7 86.53 A2.8 2.8 0 0 1 97.1 83.07 Z"/>
+</svg>

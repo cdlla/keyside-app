@@ -24,7 +24,7 @@ def small_app(tmp):
     app = Path(tmp) / "X.app"
     contents = app / "Contents"
     write(contents / "Info.plist", b"<plist/>")
-    write(contents / "MacOS" / "pikvm-desktop-viewer", b"\xcf\xfa\xed\xfe binary")
+    write(contents / "MacOS" / "keyside", b"\xcf\xfa\xed\xfe binary")
     write(contents / "Frameworks" / "libfoo.dylib", b"\xcf\xfa\xed\xfe library")
     write(contents / "Resources" / "AppIcon.icns", b"icns")
     return app
@@ -46,7 +46,7 @@ class PrivatePathTests(unittest.TestCase):
         self.assertEqual(bundle_checks.private_paths([self.app], [self.HOME]), [])
 
     def test_files_holding_the_home_path_are_named(self):
-        exe = self.app / "Contents" / "MacOS" / "pikvm-desktop-viewer"
+        exe = self.app / "Contents" / "MacOS" / "keyside"
         exe.write_bytes(exe.read_bytes() + b"\0panic at /Users/someone/.cargo/registry/src/x.rs\0")
         write(self.app / "Contents" / "Resources" / "notes.txt", b"built in /Users/someone/src")
         # A longer name that starts with it counts too: the check errs on the safe side.
@@ -54,7 +54,7 @@ class PrivatePathTests(unittest.TestCase):
         self.assertEqual(
             bundle_checks.private_paths([self.app], [self.HOME]),
             [
-                str(Path("X.app/Contents/MacOS/pikvm-desktop-viewer")),
+                str(Path("X.app/Contents/MacOS/keyside")),
                 str(Path("X.app/Contents/Resources/notes.txt")),
                 str(Path("X.app/Contents/Resources/other.txt")),
             ],

@@ -9,7 +9,7 @@
 	<key>CFBundleDisplayName</key>
 	<string>@APP_NAME@</string>
 	<key>CFBundleExecutable</key>
-	<string>pikvm-desktop-viewer</string>
+	<string>keyside</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundlePackageType</key>

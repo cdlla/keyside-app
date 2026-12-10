@@ -1,0 +1,57 @@
+[package]
+name = "keyside"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[package.metadata.app]
+# The name people see: window titles, Info.plist, the .app folder and the App Store listing. Change it here only.
+name = "Keyside"
+# The macOS bundle ID (Apple bundle IDs allow no underscore, so it differs from the GApplication ID).
+macos-bundle-id = "io.github.cdlla.keyside"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
+adw = { package = "libadwaita", version = "0.9", features = ["v1_5"] }
+gst = { package = "gstreamer", version = "0.25" }
+gst-app = { package = "gstreamer-app", version = "0.25" }
+gst-video = { package = "gstreamer-video", version = "0.25" }
+gst-webrtc = { package = "gstreamer-webrtc", version = "0.25" }
+gst-sdp = { package = "gstreamer-sdp", version = "0.25" }
+bytes = "1"
+anyhow = "1"
+tracing = "0.1"
+kvmd-client = { path = "../kvmd-client" }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+clap = { version = "4", features = ["derive"] }
+keyring = "4"
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+async-channel = "2"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gst-plugin-gtk4 = { version = "0.15", features = ["wayland", "dmabuf", "gtk_v4_14"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+keyring-core = "1.1"
+apple-native-keyring-store = { version = "1.0", features = ["protected"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+gst-plugin-gtk4 = { version = "0.15", features = ["gtk_v4_14"] }
+
+[dev-dependencies]
+fake-kvmd = { path = "../fake-kvmd", features = ["webrtc"] }
+tempfile = "3"
+
+[build-dependencies]
+toml = "0.8"
+
+[[test]]
+name = "gtk_widgets"
+path = "tests/gtk_widgets.rs"
+harness = false

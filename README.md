@@ -1,8 +1,8 @@
-<img src="crates/pikvm-desktop-viewer/resources/icons/scalable/apps/io.github.cdlla.pikvm_desktop_viewer.svg" width="96" alt="">
+<img src="crates/keyside/resources/icons/scalable/apps/io.github.cdlla.keyside.svg" width="96" alt="">
 
-# PiKVM Desktop Viewer
+# Keyside
 
-A native desktop viewer for PiKVM devices. It shows the H.264 video stream and sends keyboard and mouse input over the kvmd WebSocket API, without a browser.
+A desktop client for [PiKVM](https://pikvm.org), for Linux and macOS. It shows the remote computer's screen and sends your keyboard and mouse to it over the kvmd API, without a browser.
 
 Free and open source, made by Codilla and Claude. If it saves you time, you can support it on [Buy Me a Coffee](https://buymeacoffee.com/codilla) ☕
 
@@ -20,15 +20,15 @@ The screenshots show a made-up desktop served by the test server; [`docs/screens
 
 **Flatpak.** Until it is on Flathub, build it yourself from `packaging/flatpak/`; see [`packaging/flatpak/README.md`](packaging/flatpak/README.md) for the prerequisites and commands.
 
-**macOS.** There is no downloadable app yet; build from source as below. `packaging/macos/make-app.sh` builds a self-contained, redistributable `PiKVM Desktop Viewer.app` from Homebrew's libraries on an Apple silicon Mac; it runs on a Mac without Homebrew. Homebrew's build of cairo's script interpreter, which GTK links, uses the GPL library `liblzo2`, so the script rebuilds that one library from cairo's source without it, and the bundle holds no GPL code. See [`packaging/macos/README.md`](packaging/macos/README.md) for the licence and Gatekeeper notes. A Mac App Store version is being prepared.
+**macOS.** There is no downloadable app yet; build from source as below. `packaging/macos/make-app.sh` builds a self-contained, redistributable `Keyside.app` from Homebrew's libraries on an Apple silicon Mac; it runs on a Mac without Homebrew. Homebrew's build of cairo's script interpreter, which GTK links, uses the GPL library `liblzo2`, so the script rebuilds that one library from cairo's source without it, and the bundle holds no GPL code. See [`packaging/macos/README.md`](packaging/macos/README.md) for the licence and Gatekeeper notes. A Mac App Store version is being prepared.
 
 **From source.** Install Rust and the packages for your system, then:
 
 ```sh
-cargo build --release -p pikvm-desktop-viewer
+cargo build --release -p keyside
 ```
 
-The binary is `target/release/pikvm-desktop-viewer`. The build needs `glib-compile-resources` (GLib's development tools) to compile the icons into the binary.
+The binary is `target/release/keyside`. The build needs `glib-compile-resources` (GLib's development tools) to compile the icons into the binary.
 
 - Fedora: `sudo dnf install gtk4-devel libadwaita-devel gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-bad-free-devel`
 - Debian and Ubuntu (the packages CI installs):
@@ -57,16 +57,16 @@ The viewer shows the certificate your PiKVM presents and asks you to confirm it 
 From a terminal (replace `HOST` and `USER` with your PiKVM's address and user name):
 
 ```sh
-pikvm-desktop-viewer --add work --host HOST --user USER
+keyside --add work --host HOST --user USER
 ```
 
 This saves the profile and opens it. Open the saved profile later with:
 
 ```sh
-pikvm-desktop-viewer --profile work
+keyside --profile work
 ```
 
-Started with no arguments, the viewer opens your PiKVM if only one is saved; otherwise it shows the PiKVMs window, which also says so if the saved profiles can't be read. `pikvm-desktop-viewer --list` shows the saved profiles.
+Started with no arguments, the viewer opens your PiKVM if only one is saved; otherwise it shows the PiKVMs window, which also says so if the saved profiles can't be read. `keyside --list` shows the saved profiles.
 
 ## macOS keyboard
 
@@ -119,7 +119,7 @@ A grey bar like the PiKVM web UI's holds the viewer's controls: the profile name
 
 While the pointer is on the bar or one of its menus or dialogs is open, held keys and buttons are released on the remote machine, and the mouse isn't forwarded.
 
-**Storage:** the bar position, the pin, saved combinations (`[[profile.shortcut]]`) and macros (`[[profile.macro]]`) are kept per profile in `profiles.toml`, in `pikvm-desktop-viewer` under your user config directory (for example `~/.config/pikvm-desktop-viewer/profiles.toml` on Linux), or in `$PIKVM_DESKTOP_VIEWER_CONFIG_DIR` if that is set.
+**Storage:** the bar position, the pin, saved combinations (`[[profile.shortcut]]`) and macros (`[[profile.macro]]`) are kept per profile in `profiles.toml`, in `keyside` under your user config directory (for example `~/.config/keyside/profiles.toml` on Linux), or in `$KEYSIDE_CONFIG_DIR` if that is set.
 
 ## Device controls
 
@@ -142,6 +142,8 @@ The Power, Drive and GPIO menus come after Text on the bar, in the PiKVM web UI'
 **Uploads:** the image streams from disk, so even a large ISO isn't read into memory. The file name becomes the image name on the PiKVM; the upload is refused before it starts if that name can't be used, an image with that name is already there, the PiKVM hasn't enough free space, the drive is connected, or another upload is running. Progress shows in the Mass storage dialog and on the bar ("Uploading <name>… <n>%"). Cancel in the dialog cancels it, and so does Stop on the bar while the bar shows the upload; the viewer then asks the PiKVM to remove the partial image. Closing the window during an upload asks first: "Keep uploading" or "Cancel upload and close".
 
 Status: early development.
+
+Keyside is an independent project, not affiliated with or endorsed by PiKVM. PiKVM is a trademark of PiKVM LTD.
 
 Contributing: see `CONTRIBUTING.md`.
 

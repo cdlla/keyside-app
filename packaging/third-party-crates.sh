@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Writes the licence notices for the Rust crates linked into the pikvm-desktop-viewer binary.
+# Writes the licence notices for the Rust crates linked into the keyside binary.
 #
 #   packaging/third-party-crates.sh OUT_DIR [TARGET_TRIPLE]
 #
@@ -9,7 +9,7 @@
 # gets LICENSE-MIT-GENERATED (the MIT text with its Cargo.toml authors); any other crate without a
 # licence file is an error (third_party_crates.py). TARGET_TRIPLE defaults to the host's.
 #
-# The crate set is `cargo tree -e normal,no-proc-macro` for pikvm-desktop-viewer on that target, with the
+# The crate set is `cargo tree -e normal,no-proc-macro` for keyside on that target, with the
 # features the binary is built with: build dependencies and proc-macro crates run at build time and
 # are not in the binary. `cargo metadata` gives each crate's licence, repository and source folder
 # (the registry, or Flatpak's vendored sources). It runs offline and needs only cargo and python3. The output is generated at package time; it is not committed.
@@ -28,7 +28,7 @@ META="$(mktemp)"
 TREE="$(mktemp)"
 trap 'rm -f "$META" "$TREE"' EXIT
 cargo metadata --format-version 1 --locked --offline --filter-platform "$TARGET" > "$META"
-cargo tree --locked --offline -p pikvm-desktop-viewer -e normal,no-proc-macro --target "$TARGET" \
+cargo tree --locked --offline -p keyside -e normal,no-proc-macro --target "$TARGET" \
   --prefix none --format '{p}' > "$TREE"
 
 rm -rf "$OUT"

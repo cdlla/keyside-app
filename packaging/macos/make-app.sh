@@ -35,7 +35,7 @@ export BUILD
 
 # The version, the app name and the macOS bundle ID come from Cargo.toml; nothing is built here.
 METADATA="$(cargo metadata --no-deps --format-version 1 | ruby -rjson -e '
-  p = JSON.parse(STDIN.read)["packages"].find { |x| x["name"] == "pikvm-desktop-viewer" } or abort "package not found"
+  p = JSON.parse(STDIN.read)["packages"].find { |x| x["name"] == "keyside" } or abort "package not found"
   app = (p["metadata"] || {})["app"] or abort "no [package.metadata.app] in Cargo.toml"
   puts p["version"], app["name"], app["macos-bundle-id"]')" || die "cannot read the package metadata"
 { IFS= read -r VERSION; IFS= read -r APP_NAME; IFS= read -r BUNDLE_ID; } <<< "$METADATA"
@@ -321,7 +321,7 @@ else
   RUST_FLAGS="$(IFS=$'\x1f'; echo "${words[*]+"${words[*]}"}")"
 fi
 for r in "${REMAPS[@]}"; do RUST_FLAGS="${RUST_FLAGS:+$RUST_FLAGS$'\x1f'}--remap-path-prefix=$r"; done
-CARGO_ENCODED_RUSTFLAGS="$RUST_FLAGS" cargo build --release -p pikvm-desktop-viewer
+CARGO_ENCODED_RUSTFLAGS="$RUST_FLAGS" cargo build --release -p keyside
 
 echo "==> 2. bundle folders (staged in $STAGE)"
 # Apple's layout: code in MacOS, Frameworks and PlugIns; Resources holds no code.
@@ -330,9 +330,9 @@ mkdir -p "$CONTENTS/MacOS" "$FW" "$PLUGINS_DIR" "$LOADERS" "$RES/share" "$RES/li
 
 echo "==> 3. binary"
 # The Rust binary is the main executable; it points GStreamer, GDK-Pixbuf, GIO and XDG at the bundle
-# itself at start (crates/pikvm-desktop-viewer/src/macos_bundle.rs).
-cp target/release/pikvm-desktop-viewer "$CONTENTS/MacOS/pikvm-desktop-viewer"
-chmod 755 "$CONTENTS/MacOS/pikvm-desktop-viewer"
+# itself at start (crates/keyside/src/macos_bundle.rs).
+cp target/release/keyside "$CONTENTS/MacOS/keyside"
+chmod 755 "$CONTENTS/MacOS/keyside"
 
 echo "==> 4. GStreamer plugins and scanner"
 for p in "${PLUGINS[@]}"; do
@@ -346,7 +346,7 @@ check_licence "$SCANNER"
 cp "$(realpath "$SCANNER")" "$CONTENTS/MacOS/gst-plugin-scanner"
 
 echo "==> 5-6. Homebrew dependencies (with licence check)"
-copy_deps "$CONTENTS/MacOS/pikvm-desktop-viewer" "$ROOT/target/release/pikvm-desktop-viewer"
+copy_deps "$CONTENTS/MacOS/keyside" "$ROOT/target/release/keyside"
 for p in "${PLUGINS[@]}"; do
   copy_deps "$PLUGINS_DIR/libgst$p.dylib" "$(realpath "$BREW/lib/gstreamer-1.0/libgst$p.dylib")"
 done

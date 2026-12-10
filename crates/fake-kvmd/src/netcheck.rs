@@ -68,7 +68,7 @@ fn probe_from(ip: Ipv4Addr) -> Option<String> {
     let mut buf = [0u8; 32];
     // A datagram is resent every 200 ms, so one lost packet doesn't make a normal host skip.
     while start.elapsed() < PROBE_TIMEOUT {
-        let _ = send.send_to(b"pikvm-desktop-viewer self-udp probe", to);
+        let _ = send.send_to(b"keyside self-udp probe", to);
         if let Ok((_, src)) = recv.recv_from(&mut buf)
             && src == from
         {

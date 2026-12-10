@@ -1,6 +1,6 @@
 # Flatpak packaging
 
-Manifest: `io.github.cdlla.pikvm_desktop_viewer.yml`. It builds against the GNOME 49 runtime, with the Rust SDK extension, and builds libnice itself (the runtime lacks `nicesrc` and `nicesink`, which WebRTC needs).
+Manifest: `io.github.cdlla.keyside.yml`. It builds against the GNOME 49 runtime, with the Rust SDK extension, and builds libnice itself (the runtime lacks `nicesrc` and `nicesink`, which WebRTC needs).
 
 ## Prerequisites
 
@@ -17,9 +17,9 @@ From the repository root:
 
 ```sh
 ./packaging/flatpak/update-cargo-sources.sh
-flatpak-builder --user --install --force-clean packaging/flatpak/build-dir packaging/flatpak/io.github.cdlla.pikvm_desktop_viewer.yml
-flatpak run io.github.cdlla.pikvm_desktop_viewer --add work --host HOST --user USER
-flatpak run io.github.cdlla.pikvm_desktop_viewer
+flatpak-builder --user --install --force-clean packaging/flatpak/build-dir packaging/flatpak/io.github.cdlla.keyside.yml
+flatpak run io.github.cdlla.keyside --add work --host HOST --user USER
+flatpak run io.github.cdlla.keyside
 ```
 
 `update-cargo-sources.sh` downloads `flatpak-cargo-generator.py` at a pinned commit and writes `cargo-sources.json` from `Cargo.lock`. That file is generated and gitignored; regenerate it whenever `Cargo.lock` changes.

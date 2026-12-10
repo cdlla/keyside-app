@@ -1,0 +1,51 @@
+id: io.github.cdlla.keyside
+runtime: org.gnome.Platform
+runtime-version: '49'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: keyside
+finish-args:
+  - --share=network
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --socket=pulseaudio
+  - --talk-name=org.freedesktop.secrets
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+modules:
+  - name: libnice
+    buildsystem: meson
+    config-opts:
+      - -Dgstreamer=enabled
+      - -Dgupnp=disabled
+      - -Dexamples=disabled
+      - -Dtests=disabled
+      - -Dintrospection=disabled
+    sources:
+      - type: archive
+        url: https://libnice.freedesktop.org/releases/libnice-0.1.22.tar.gz
+        # computed locally 2026-12-09 from the URL above; verify upstream before submission
+        sha256: a5f724cf09eae50c41a7517141d89da4a61ec9eaca32da4a0073faed5417ad7e
+  - name: keyside
+    buildsystem: simple
+    build-options:
+      env:
+        CARGO_HOME: /run/build/keyside/cargo
+    build-commands:
+      - cargo --offline fetch --manifest-path Cargo.toml --verbose
+      - cargo --offline build --release -p keyside
+      - install -Dm755 target/release/keyside /app/bin/keyside
+      - install -Dm644 data/io.github.cdlla.keyside.desktop /app/share/applications/io.github.cdlla.keyside.desktop
+      - install -Dm644 data/io.github.cdlla.keyside.metainfo.xml /app/share/metainfo/io.github.cdlla.keyside.metainfo.xml
+      - install -Dm644 crates/keyside/resources/icons/scalable/apps/io.github.cdlla.keyside.svg /app/share/icons/hicolor/scalable/apps/io.github.cdlla.keyside.svg
+      - install -Dm644 -t /app/share/licenses/io.github.cdlla.keyside LICENSE-MIT LICENSE-APACHE
+      # Licence texts of the Rust crates linked into the binary (MPL-2.0 gst-plugin-gtk4 included).
+      - ./packaging/third-party-crates.sh /app/share/licenses/io.github.cdlla.keyside/rust-crates
+    sources:
+      - type: dir
+        skip: [target, .git, .flatpak-builder, clips, packaging/flatpak/build-dir]
+        path: ../..
+      - cargo-sources.json

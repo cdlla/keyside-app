@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes the licence notices for the Rust crates linked into the pikvm-desktop-viewer binary.
+"""Writes the licence notices for the Rust crates linked into the keyside binary.
 
   third_party_crates.py META_JSON TREE_TXT OUT_DIR TARGET STD_COPYRIGHT
 
@@ -115,8 +115,8 @@ def main(argv: List[str]) -> None:
 
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, "RUST-CRATES.md"), "w") as f:
-        f.write("# Rust crates in pikvm-desktop-viewer\n\n")
-        f.write(f"The pikvm-desktop-viewer binary (built for `{target}`) statically links these {len(crates)} crates from crates.io, ")
+        f.write("# Rust crates in keyside\n\n")
+        f.write(f"The keyside binary (built for `{target}`) statically links these {len(crates)} crates from crates.io, ")
         f.write("and the Rust standard library (MIT OR Apache-2.0, https://github.com/rust-lang/rust")
         if os.path.exists(std_copyright):
             f.write("; its notices are in `rust-std-COPYRIGHT.html`")
