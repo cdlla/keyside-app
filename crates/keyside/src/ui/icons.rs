@@ -27,9 +27,11 @@ pub const MIC: &str = "pikvm-mic-symbolic";
 pub const ADD: &str = "pikvm-add-symbolic";
 pub const MORE: &str = "pikvm-more-symbolic";
 pub const TOUCHPAD: &str = "pikvm-touchpad-symbolic";
+pub const KEYBOARD: &str = "pikvm-keyboard-symbolic";
+pub const KEYBOARD_HIDE: &str = "pikvm-keyboard-hide-symbolic";
 
 /// Every icon above, for the tests.
-pub const ALL: [&str; 19] = [
+pub const ALL: [&str; 21] = [
     SYSTEM,
     KEYS,
     TEXT,
@@ -49,6 +51,8 @@ pub const ALL: [&str; 19] = [
     ADD,
     MORE,
     TOUCHPAD,
+    KEYBOARD,
+    KEYBOARD_HIDE,
 ];
 
 /// The app icon's name (the app ID), bundled under `icons/scalable/apps`.

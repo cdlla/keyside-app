@@ -4,6 +4,7 @@ use fake_kvmd::skip::{Need, skip};
 use keyside::ui::bar::widget_checks;
 use keyside::ui::chooser::widget_checks as chooser;
 use keyside::ui::hidden::widget_checks as hidden;
+use keyside::ui::onscreen::widget_checks as onscreen;
 use keyside::ui::open_viewers::widget_checks as open_viewers;
 use keyside::ui::profile_dialog::widget_checks as profile_dialog;
 use keyside::ui::zoom::widget_checks as zoom;
@@ -12,9 +13,11 @@ const CHECKS: &[(&str, fn())] = &[
     ("a_window_nobody_can_see_is_hidden", hidden::a_window_nobody_can_see_is_hidden),
     ("bar_builds_and_shows_activity", widget_checks::bar_builds_and_shows_activity),
     ("bar_audio_buttons_follow_state", widget_checks::bar_audio_buttons_follow_state),
-    ("bar_touchpad_toggle", widget_checks::bar_touchpad_toggle),
+    ("bar_touch_toggles", widget_checks::bar_touch_toggles),
     ("bar_tracks_all_menu_buttons", widget_checks::bar_tracks_all_menu_buttons),
     ("bundled_icons_resolve", keyside::ui::icons::check_bundled_icons_resolve),
+    ("onscreen_keyboard_lays_out_its_keys", onscreen::onscreen_keyboard_lays_out_its_keys),
+    ("onscreen_keyboard_lights_held_keys", onscreen::onscreen_keyboard_lights_held_keys),
     ("open_viewers_track_windows", open_viewers::open_viewers_track_windows),
     ("pikvms_window_add_edit_and_remove", chooser::pikvms_window_add_edit_and_remove),
     ("pikvms_window_empty_state", chooser::pikvms_window_empty_state),

@@ -1,7 +1,8 @@
 //! Zooming the local view: how far in it is, and the widget that shows the picture that way. The remote machine
 //! never knows.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
@@ -97,6 +98,8 @@ mod imp {
     #[derive(Default)]
     pub struct ZoomLayout {
         pub zoom: Cell<Zoom>,
+        size: Cell<(i32, i32)>,
+        pub resized: RefCell<Option<Rc<dyn Fn()>>>,
     }
 
     #[glib::object_subclass]
@@ -121,6 +124,12 @@ mod imp {
             self.zoom.set(zoom);
             if let Some(child) = widget.first_child() {
                 child.allocate(width, height, -1, zoom.transform());
+            }
+            if self.size.replace((width, height)) != (width, height)
+                && let Some(resized) = self.resized.borrow().clone()
+            {
+                // Not in the middle of laying out.
+                glib::idle_add_local_once(move || resized());
             }
         }
     }
@@ -147,6 +156,11 @@ impl ZoomView {
 
     pub fn widget(&self) -> &adw::Bin {
         &self.bin
+    }
+
+    /// Calls `f` after the view's size has changed.
+    pub fn on_resize(&self, f: impl Fn() + 'static) {
+        self.layout.imp().resized.replace(Some(Rc::new(f)));
     }
 
     pub fn zoom(&self) -> Zoom {
@@ -195,6 +209,11 @@ pub mod widget_checks {
         let picture = gtk::Picture::new();
         picture.set_can_shrink(true);
         let view = ZoomView::new(&picture);
+        let resized = Rc::new(Cell::new(0));
+        {
+            let resized = resized.clone();
+            view.on_resize(move || resized.set(resized.get() + 1));
+        }
         lay_out(&view);
         assert_eq!((picture.width(), picture.height()), (400, 300));
         assert_eq!(shown(&view, &picture, 100.0, 100.0), (100.0, 100.0));
@@ -211,6 +230,9 @@ pub mod widget_checks {
         lay_out(&view);
         assert!(!view.zoom().zoomed());
         assert_eq!(shown(&view, &picture, 100.0, 100.0), (100.0, 100.0));
+
+        while glib::MainContext::default().iteration(false) {}
+        assert_eq!(resized.get(), 1, "told of a new size, not of zooming");
     }
 }
 

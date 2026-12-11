@@ -1,4 +1,5 @@
-//! The viewer window: header bar, command bar, video picture, status card and full-screen handling.
+//! The viewer window: header bar, command bar, video picture, on-screen keyboard, status card and full-screen
+//! handling.
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -11,6 +12,8 @@ use kvmd_client::stream::{LocalSupport, StreamMode};
 use crate::profiles::BarPosition;
 use crate::ui::bar::{self, CommandBar};
 use crate::ui::bar_reveal::{BarReveal, EDGE_PX};
+use crate::ui::icons;
+use crate::ui::onscreen::{self, Keyboard};
 use crate::ui::status::DotState;
 use crate::ui::viewer::BarUse;
 use crate::ui::zoom::ZoomView;
@@ -52,6 +55,8 @@ pub struct ViewerWindow {
     stream_action: gio::SimpleAction,
     play_audio_action: gio::SimpleAction,
     bar_position_action: gio::SimpleAction,
+    /// Whether the on-screen keyboard is shown.
+    keyboard_action: gio::SimpleAction,
     placement: Rc<BarPlacement>,
 }
 
@@ -86,9 +91,13 @@ struct BarPlacement {
     notice: Cell<bool>,
     /// Told whenever the pointer-on-bar or menu-open state may have changed.
     use_changed: RefCell<Vec<BarUseCallback>>,
-    /// The tablet tab: a tap shows the bar. Offered in unpinned full screen while the bar is hidden, when touch is
-    /// in play.
+    /// The tablet tabs. Offered in unpinned full screen while the bar is hidden, when touch is in play.
+    tabs: gtk::Box,
+    /// Shows the bar.
     tab: gtk::Button,
+    /// Shows the on-screen keyboard, while it is hidden.
+    keyboard_tab: gtk::Button,
+    keyboard: Rc<Keyboard>,
     /// The seat has a touchscreen, or a touch has been seen this session.
     touch: Cell<bool>,
 }
@@ -117,7 +126,8 @@ impl BarPlacement {
             (reveal.poll(now), reveal.next_deadline())
         };
         self.bar.widget().set_reveal_child(visible);
-        self.tab.set_visible(self.fullscreen.get() && !visible && self.touch.get());
+        self.tabs.set_visible(self.fullscreen.get() && !visible && self.touch.get());
+        self.keyboard_tab.set_visible(!self.keyboard.widget().is_visible());
         if let Some(old) = self.timer.borrow_mut().take() {
             old.remove();
         }
@@ -146,10 +156,10 @@ impl BarPlacement {
         }
     }
 
-    /// A touch has arrived: the tab and the bar's touchpad toggle are offered from now on.
+    /// A touch has arrived: the tabs and the bar's touch toggles are offered from now on.
     fn touch_seen(self: &Rc<Self>) {
         if !self.touch.replace(true) {
-            self.bar.set_touchpad_visible(true);
+            self.bar.set_touch_visible(true);
             self.apply();
         }
     }
@@ -164,20 +174,22 @@ impl BarPlacement {
         true
     }
 
-    /// Puts the tab at the centre of the bar's edge, shaped for it.
-    fn place_tab(&self, pos: BarPosition) {
+    /// Puts the tabs at the centre of the bar's edge, shaped for it.
+    fn place_tabs(&self, pos: BarPosition) {
         let (halign, valign) = match pos {
             BarPosition::Top => (gtk::Align::Center, gtk::Align::Start),
             BarPosition::Bottom => (gtk::Align::Center, gtk::Align::End),
             BarPosition::Left => (gtk::Align::Start, gtk::Align::Center),
             BarPosition::Right => (gtk::Align::End, gtk::Align::Center),
         };
-        self.tab.set_halign(halign);
-        self.tab.set_valign(valign);
+        let along = if pos.is_vertical() { gtk::Orientation::Vertical } else { gtk::Orientation::Horizontal };
+        self.tabs.set_halign(halign);
+        self.tabs.set_valign(valign);
+        self.tabs.set_orientation(along);
         for side in BarPosition::ALL {
-            self.tab.remove_css_class(side.as_str());
+            self.tabs.remove_css_class(side.as_str());
         }
-        self.tab.add_css_class(pos.as_str());
+        self.tabs.add_css_class(pos.as_str());
     }
 
     /// Moves the bar to where the current position and full-screen state put it.
@@ -242,7 +254,7 @@ impl BarPlacement {
             return;
         }
         self.bar.set_position(pos);
-        self.place_tab(pos);
+        self.place_tabs(pos);
         self.relocate(|_, _| {});
     }
 
@@ -395,7 +407,8 @@ impl ViewerWindow {
         audio: bool,
     ) -> Rc<ViewerWindow> {
         let provider = gtk::CssProvider::new();
-        provider.load_from_string(&format!("{CSS}\n{}\n{}\n{}", bar::CSS, crate::ui::power::CSS, crate::ui::gpio::CSS));
+        let css = [CSS, bar::CSS, onscreen::CSS, crate::ui::power::CSS, crate::ui::gpio::CSS];
+        provider.load_from_string(&css.join("\n"));
         if let Some(display) = gdk::Display::default() {
             gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
         }
@@ -433,18 +446,27 @@ impl ViewerWindow {
         let view = ZoomView::new(&picture);
         let overlay = gtk::Overlay::builder().child(view.widget()).css_classes(["video-area"]).build();
         overlay.add_overlay(&card);
-        let tab = gtk::Button::builder()
-            .css_classes(["pikvm-bar-tab"])
-            .tooltip_text("Show the command bar")
+        let tab = gtk::Button::builder().tooltip_text("Show the command bar").focusable(false).build();
+        let keyboard_tab = gtk::Button::builder()
+            .icon_name(icons::KEYBOARD)
+            .tooltip_text("On-screen keyboard")
+            .action_name("win.keyboard")
             .focusable(false)
-            .visible(false)
             .build();
-        overlay.add_overlay(&tab);
+        let tabs = gtk::Box::builder().spacing(4).css_classes(["pikvm-bar-tabs"]).visible(false).build();
+        tabs.append(&tab);
+        tabs.append(&keyboard_tab);
+        overlay.add_overlay(&tabs);
         let seat_has_touch = gdk::Display::default()
             .and_then(|d| d.default_seat())
             .is_some_and(|seat| seat.capabilities().contains(gdk::SeatCapabilities::TOUCH));
         let content = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         content.append(&overlay);
+        // Under the picture, which keeps the rest of the height: what is typed is never behind the keyboard.
+        let keyboard = Keyboard::new();
+        let content_and_keyboard = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        content_and_keyboard.append(&content);
+        content_and_keyboard.append(keyboard.widget());
 
         let header = adw::HeaderBar::new();
         let window_title = adw::WindowTitle::new(title, "");
@@ -464,7 +486,7 @@ impl ViewerWindow {
         toolbar.add_top_bar(&stream_banner);
         let bottom = gtk::Box::new(gtk::Orientation::Vertical, 0);
         toolbar.add_bottom_bar(&bottom);
-        toolbar.set_content(Some(&content));
+        toolbar.set_content(Some(&content_and_keyboard));
 
         let window = adw::ApplicationWindow::builder()
             .application(app)
@@ -490,11 +512,14 @@ impl ViewerWindow {
             dialogs: Cell::new(0),
             notice: Cell::new(false),
             use_changed: RefCell::default(),
+            tabs,
             tab,
+            keyboard_tab,
+            keyboard,
             touch: Cell::new(seat_has_touch),
         });
-        placement.place_tab(BarPosition::Top);
-        placement.bar.set_touchpad_visible(seat_has_touch);
+        placement.place_tabs(BarPosition::Top);
+        placement.bar.set_touch_visible(seat_has_touch);
         {
             let weak = Rc::downgrade(&placement);
             placement.tab.connect_clicked(move |_| {
@@ -585,6 +610,18 @@ impl ViewerWindow {
         );
         window.add_action(&bar_position_action);
 
+        // Activating it flips it.
+        let keyboard_action = gio::SimpleAction::new_stateful("keyboard", None, &false.to_variant());
+        {
+            let weak = Rc::downgrade(&placement);
+            keyboard_action.connect_state_notify(move |action| {
+                let Some(p) = weak.upgrade() else { return };
+                p.keyboard.widget().set_visible(action.state().and_then(|s| s.get()).unwrap_or(false));
+                p.apply();
+            });
+        }
+        window.add_action(&keyboard_action);
+
         Rc::new(ViewerWindow {
             window,
             picture,
@@ -596,6 +633,7 @@ impl ViewerWindow {
             stream_action,
             play_audio_action,
             bar_position_action,
+            keyboard_action,
             placement,
         })
     }
@@ -685,21 +723,21 @@ impl ViewerWindow {
         });
     }
 
-    /// The pointer is over the picture (it moved or pressed there), so it is not on the bar: the bar is an overlay
-    /// sibling of the picture, not inside it. This heals a pointer-on-bar state left behind by a leave GTK never
-    /// delivered or a re-check that read a stale layout, which would otherwise block pointer input. A no-op when
-    /// the pointer was already off the bar.
-    pub fn pointer_on_picture(&self) {
+    /// The pointer is over the picture or the on-screen keyboard (it moved or pressed there), so it is not on the
+    /// bar: that is a sibling of theirs, not inside them. This heals a pointer-on-bar state left behind by a leave
+    /// GTK never delivered or a re-check that read a stale layout, which would otherwise block pointer input. A
+    /// no-op when the pointer was already off the bar.
+    pub fn pointer_off_bar(&self) {
         self.placement.set_pointer_on_bar(false);
     }
 
-    /// A touch has arrived on the picture, so the tablet tab is offered from now on.
+    /// A touch has arrived, so the tablet tabs are offered from now on.
     pub fn note_touch(&self) {
         self.placement.touch_seen();
     }
 
-    /// A touch on the picture while the bar is shown by a tab tap hides the bar; returns true if it did, and the
-    /// touch is then not forwarded.
+    /// A touch outside the bar while that is shown by a tab tap hides it; returns true if it did. On the picture,
+    /// the touch is then not forwarded.
     pub fn tap_outside_bar(&self) -> bool {
         self.placement.tap_outside()
     }
@@ -750,6 +788,15 @@ impl ViewerWindow {
 
     pub fn picture(&self) -> &gtk::Picture {
         &self.picture
+    }
+
+    pub fn keyboard(&self) -> &Rc<Keyboard> {
+        &self.placement.keyboard
+    }
+
+    /// Shows or hides the on-screen keyboard.
+    pub fn show_keyboard(&self, on: bool) {
+        self.keyboard_action.set_state(&on.to_variant());
     }
 
     pub fn zoom_view(&self) -> &ZoomView {

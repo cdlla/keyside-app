@@ -31,7 +31,7 @@ fn send_keys_item(label: &str, codes: &[&str]) -> gio::MenuItem {
     item
 }
 
-/// The Keys menu for `profile`, in four sections: built-ins, saved shortcuts, saved macros, and the dialogs. Saved
+/// The Keys menu for `profile`, in four sections: built-ins, saved shortcuts, saved macros, and tools. Saved
 /// entries that can't be sent (an unknown key, or a macro over the event limit) are shown disabled.
 pub fn keys_menu(profile: &Profile) -> gio::Menu {
     let builtins = gio::Menu::new();
@@ -76,6 +76,7 @@ pub fn keys_menu(profile: &Profile) -> gio::Menu {
     }
 
     let tools = gio::Menu::new();
+    tools.append(Some("On-screen keyboard"), Some("win.keyboard"));
     tools.append(Some("Send combination…"), Some("win.send-combo"));
     tools.append(Some("Record macro…"), Some("win.record-macro"));
     tools.append(Some("Manage…"), Some("win.manage-keys"));
@@ -175,13 +176,14 @@ mod tests {
     }
 
     #[test]
-    fn last_section_has_dialog_items() {
+    fn last_section_has_tools() {
         let tools = section(&keys_menu(&profile()), 3);
         let items: Vec<_> =
             (0..tools.n_items()).map(|i| (label(&tools, i).unwrap(), action(&tools, i).unwrap())).collect();
         assert_eq!(
             items,
             vec![
+                ("On-screen keyboard".to_owned(), "win.keyboard".to_owned()),
                 ("Send combination…".to_owned(), "win.send-combo".to_owned()),
                 ("Record macro…".to_owned(), "win.record-macro".to_owned()),
                 ("Manage…".to_owned(), "win.manage-keys".to_owned()),

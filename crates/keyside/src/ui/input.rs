@@ -13,6 +13,7 @@ use kvmd_client::hid::keyboard::{KeyMapper, KeyPlatform};
 use kvmd_client::hid::pointer::{Rect, ScrollAccumulator, fit_rect, from_absolute, to_absolute};
 use kvmd_client::hid::tracker::PressedTracker;
 
+use crate::ui::onscreen;
 use crate::ui::touch::{FingerId, Point, Touch, TouchAction};
 use crate::ui::viewer::{BarUse, Viewer};
 use crate::ui::window::ViewerWindow;
@@ -127,6 +128,7 @@ pub fn attach(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>) {
     attach_mouse(viewer, win, &tracker);
     attach_touch(viewer, win, &tracker);
     attach_scroll(viewer, win);
+    onscreen::attach(viewer);
 }
 
 fn attach_keyboard(
@@ -199,7 +201,7 @@ fn attach_mouse(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<RefCel
     {
         let (viewer, picture) = (viewer.clone(), picture.clone());
         motion.connect_motion(move |_, x, y| {
-            viewer.window().pointer_on_picture();
+            viewer.window().pointer_off_bar();
             if hover_forwarded(&viewer)
                 && let Some(ev) = move_event(&picture, x, y)
             {
@@ -221,7 +223,7 @@ fn attach_mouse(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<RefCel
             if is_touch(g) {
                 return;
             }
-            viewer.window().pointer_on_picture();
+            viewer.window().pointer_off_bar();
             if stops_macro(viewer.macro_playing(), true) {
                 viewer.stop_macro();
                 return;
@@ -233,9 +235,12 @@ fn attach_mouse(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<RefCel
             if let Some(ev) = move_event(&picture, x, y) {
                 viewer.send(ev);
             }
-            if let Some(ev) = tracker.borrow_mut().button(button, true) {
-                viewer.send(ev);
+            let events = tracker.borrow_mut().button(button, true);
+            if !events.is_empty() {
                 held.borrow_mut().push(button);
+            }
+            for ev in events {
+                viewer.send(ev);
             }
         });
     }
@@ -246,7 +251,7 @@ fn attach_mouse(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<RefCel
             let mut held = held.borrow_mut();
             let Some(i) = held.iter().position(|b| *b == button) else { return };
             held.remove(i);
-            if let Some(ev) = tracker.borrow_mut().button(button, false) {
+            for ev in tracker.borrow_mut().button(button, false) {
                 viewer.send(ev);
             }
         });
@@ -257,7 +262,7 @@ fn attach_mouse(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<RefCel
         let (viewer, tracker) = (viewer.clone(), tracker.clone());
         move || {
             for button in held.borrow_mut().drain(..).rev() {
-                if let Some(ev) = tracker.borrow_mut().button(button, false) {
+                for ev in tracker.borrow_mut().button(button, false) {
                     viewer.send(ev);
                 }
             }
@@ -310,7 +315,7 @@ impl TouchInput {
     fn swallows(&self) -> bool {
         self.viewer.window().note_touch();
         // GTK tells the bar that a touch on it is the pointer arriving, but not that a later touch is elsewhere.
-        self.viewer.window().pointer_on_picture();
+        self.viewer.window().pointer_off_bar();
         if stops_macro(self.viewer.macro_playing(), true) {
             self.viewer.stop_macro();
             return true;
@@ -396,14 +401,14 @@ impl TouchInput {
     }
 
     fn button(&self, button: MouseButton, pressed: bool) {
-        if let Some(ev) = self.tracker.borrow_mut().button(button, pressed) {
+        for ev in self.tracker.borrow_mut().button(button, pressed) {
             self.viewer.send(ev);
         }
     }
 }
 
 /// Where in `widget` an event of its window is.
-fn point_in(widget: &gtk::Widget, event: &gdk::Event) -> Option<Point> {
+pub(crate) fn point_in(widget: &gtk::Widget, event: &gdk::Event) -> Option<Point> {
     let (x, y) = event.position()?;
     let native = widget.native()?;
     let (left, top) = native.surface_transform();
@@ -431,6 +436,14 @@ fn attach_touch(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<RefCel
         });
     }
     view.widget().add_controller(fingers);
+    {
+        let input = Rc::downgrade(&input);
+        view.on_resize(move || {
+            if let Some(input) = input.upgrade() {
+                input.keep_pointer_in_view();
+            }
+        });
+    }
     let bar = win.bar();
     let on = viewer.profile.borrow().touchpad;
     bar.set_touchpad(on);

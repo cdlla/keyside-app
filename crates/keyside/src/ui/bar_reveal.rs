@@ -153,13 +153,17 @@ impl BarReveal {
         self.hide_at = None;
     }
 
+    /// A tap outside the bar is done with a bar that a handle tap showed.
     pub fn tap_outside(&mut self, _now: Instant) {
-        if self.pinned || self.held_open() {
+        if self.pinned || self.menu || self.dialog {
             return;
         }
-        self.shown = false;
         self.tapped = false;
-        self.hide_at = None;
+        // A notice keeps it up a little longer. The next tap is none of its business.
+        if !self.notice {
+            self.shown = false;
+            self.hide_at = None;
+        }
     }
 
     /// Applies due deadlines and returns visibility.
@@ -322,6 +326,21 @@ mod tests {
         b.dialog_open(false, close);
         assert!(b.poll(close + ms(999)));
         assert!(!b.poll(close + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn a_tap_outside_is_taken_once_while_a_notice_shows() {
+        let t = Instant::now();
+        let mut b = hidden_fullscreen(t);
+        b.tap_handle(t);
+        b.notice(true, t);
+        assert!(b.shown_by_tap());
+        b.tap_outside(t + ms(100));
+        assert!(!b.shown_by_tap(), "the taps after it go to the remote machine");
+        assert!(b.poll(t + Duration::from_secs(4)), "the notice still shows");
+        let end = t + Duration::from_secs(5);
+        b.notice(false, end);
+        assert!(!b.poll(end + HIDE_AFTER));
     }
 
     #[test]

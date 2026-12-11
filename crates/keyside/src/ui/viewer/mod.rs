@@ -388,6 +388,7 @@ impl Viewer {
                 self.win.set_relative_mouse_banner(!hid.mouse_absolute, can_switch);
                 self.device.borrow_mut().hid = Some(hid);
                 self.refresh_device();
+                self.win.keyboard().keys_changed();
             }
             UiMsg::Session(_, SessionEvent::DeviceOnline(online)) => {
                 self.device.borrow_mut().online = online;
@@ -551,6 +552,7 @@ impl Viewer {
         *self.device.borrow_mut() = DeviceSnapshot::default();
         self.refresh_device();
         self.tracker.borrow_mut().clear();
+        self.win.keyboard().keys_changed();
         self.win.set_relative_mouse_banner(false, false);
         let generation = self.generation.get();
         *self.creds.borrow_mut() = Some(creds.clone());
@@ -600,6 +602,9 @@ impl Viewer {
         // release or the mouse moving can still come in after the window was left.
         if matches!(ev, InputEvent::Key { pressed: true, .. } | InputEvent::Button { pressed: true, .. }) {
             self.pause_video(false);
+        }
+        if matches!(ev, InputEvent::Key { .. }) {
+            self.win.keyboard().keys_changed();
         }
         if let Some(s) = self.session.borrow().as_ref() {
             if let InputEvent::MoveAbs { x, y } = ev {

@@ -1,12 +1,12 @@
 # Screenshots
 
-The README and the AppStream metainfo use `viewer.png`, `command-bar.png` and `device-controls.png`; the App Store listing also uses `viewer-dark.png`. `pikvms-empty.png` and `pikvms-add.png` are not used anywhere yet. To regenerate them, run this from the repository root:
+The README and the AppStream metainfo use `viewer.png`, `command-bar.png` and `device-controls.png`, and the README also `onscreen-keyboard.png`; the App Store listing also uses `viewer-dark.png`. `pikvms-empty.png` and `pikvms-add.png` are not used anywhere yet. To regenerate them, run this from the repository root:
 
 ```sh
 cargo run -p keyside --example screenshots
 ```
 
-The command opens a real viewer window for a few seconds and writes `viewer.png`, `viewer-dark.png`, `command-bar.png` and `device-controls.png` at 2× scale (2560×1600). It then shows the PiKVMs window over an empty scratch profile store and writes `pikvms-empty.png` and `pikvms-add.png` (the Add PiKVM dialog, filled in but never submitted) at 1280×1120. It then closes the windows and exits.
+The command opens a real viewer window for a few seconds and writes `viewer.png`, `viewer-dark.png`, `command-bar.png`, `onscreen-keyboard.png` and `device-controls.png` at 2× scale (2560×1600). It then shows the PiKVMs window over an empty scratch profile store and writes `pikvms-empty.png` and `pikvms-add.png` (the Add PiKVM dialog, filled in but never submitted) at 1280×1120. It then closes the windows and exits.
 
 ## How the shots are made
 

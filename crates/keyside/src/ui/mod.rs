@@ -13,6 +13,7 @@ pub mod hidden;
 pub mod icons;
 pub mod input;
 pub mod keys;
+pub mod onscreen;
 pub mod open_viewers;
 pub mod power;
 pub mod profile_dialog;

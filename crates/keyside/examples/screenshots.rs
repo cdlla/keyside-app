@@ -315,6 +315,13 @@ async fn shoot(viewer: &Rc<Viewer>, out: &Path, scale: f64) -> Result<(), String
     keys.popdown();
     sleep(500).await;
 
+    let keyboard = "win.keyboard";
+    window.activate_action(keyboard, None).map_err(|e| format!("showing the on-screen keyboard: {e}"))?;
+    sleep(700).await;
+    save(&capture(&window, None, scale).await?, &out.join("onscreen-keyboard.png"))?;
+    window.activate_action(keyboard, None).map_err(|e| format!("hiding the on-screen keyboard: {e}"))?;
+    sleep(500).await;
+
     window.activate_action("win.mass-storage", None).map_err(|e| format!("opening Mass storage: {e}"))?;
     sleep(1000).await;
     save(&capture(&window, None, scale).await?, &out.join("device-controls.png"))?;

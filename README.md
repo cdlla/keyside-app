@@ -12,6 +12,8 @@ Free and open source, made by Codilla and Claude. If it saves you time, you can 
 
 ![The Keys menu open on the command bar](docs/screenshots/command-bar.png)
 
+![The on-screen keyboard under the remote desktop](docs/screenshots/onscreen-keyboard.png)
+
 ![The Mass storage dialog listing the images on the PiKVM](docs/screenshots/device-controls.png)
 
 The screenshots show a made-up desktop served by the test server; [`docs/screenshots/README.md`](docs/screenshots/README.md) says how to regenerate them.
@@ -126,14 +128,27 @@ On a touchscreen:
 
 The PiKVM doesn't report where the remote pointer is. If something else has moved it, such as another viewer, it jumps back to where this one left it when you next slide your finger.
 
-Three or more fingers are left to your desktop. To type without a hardware keyboard, use Text → Type text… on the [command bar](#command-bar).
+Three or more fingers are left to your desktop.
+
+**On-screen keyboard.** To type without a hardware keyboard, press the keyboard button on the [command bar](#command-bar); in full screen, tap the small keyboard tab at the bar's edge. (On any machine, with a mouse too: Keys → On-screen keyboard.) The picture makes room for it, so you always see what you type. The key in its top right corner hides it.
+
+| Do this | To |
+|---|---|
+| Hold a key | Repeat it |
+| Tap Shift, Ctrl or Alt | Use it with the next key or click; several add up, as in Ctrl, Alt, Del |
+| Tap one of them twice | Lock it, until you tap it again |
+| Hold one with another finger | Use it like on a real keyboard |
+| Tap Win | Open the Start menu. Hold it for half a second to use it with the next key |
+
+The keys are labelled like a US keyboard's. What each one types is up to the remote machine's layout. For longer text, Text → Type text… is quicker.
 
 ## Command bar
 
-A grey bar like the PiKVM web UI's holds the viewer's controls: the profile name, the stream kind with a status dot, the System, Keys and Text menus, the Power, Drive and GPIO menus (see [Device controls](#device-controls)), full screen and disconnect. With a touchscreen there is a [touchpad mode](#touch) button too.
+A grey bar like the PiKVM web UI's holds the viewer's controls: the profile name, the stream kind with a status dot, the System, Keys and Text menus, the Power, Drive and GPIO menus (see [Device controls](#device-controls)), full screen and disconnect. With a touchscreen there are buttons for the [on-screen keyboard and touchpad mode](#touch) too.
 
 - **System:** the stream choice, Device settings…, Reset video stream, Save screenshot…, Bar position, Reconnect, Trust new certificate…, and Quit.
 - **Keys:** built-in combinations (Ctrl+Alt+Del, Ctrl+Alt+Backspace, Alt+Tab, Alt+F4, Super, Print Screen, Ctrl+Alt+F1…F12), your saved combinations and macros, and:
+  - **On-screen keyboard** shows or hides the [keyboard for touchscreens](#touch).
   - **Send combination…** captures one combination from your keyboard and sends it, optionally saving it under a name. This is also how to send a combination your own system would otherwise intercept.
   - **Record macro…** records key presses with their timing (up to 5 minutes or 2,000 events). Choosing a saved macro plays it; the bar shows "Playing <name>… Stop", and any key press or click also stops it.
   - Esc pressed on its own cancels Send combination… and stops recording in Record macro… (you can still save what was recorded), so a lone Esc can't be sent or recorded this way. Esc pressed while another key is held is captured like any other key.
@@ -147,7 +162,7 @@ A grey bar like the PiKVM web UI's holds the viewer's controls: the profile name
 
 **Bar position:** top (default), bottom, left or right, from System → Bar position. On the left and right the menus show as icons.
 
-**Full screen:** the bar hides. Rest the pointer on the bar's edge of the screen for a moment to show it; it hides again a second after the pointer leaves. Pin it with the pin button to keep it shown. On a touchscreen, tap the small tab at the bar's edge to show the bar, and tap outside it to hide it.
+**Full screen:** the bar hides. Rest the pointer on the bar's edge of the screen for a moment to show it; it hides again a second after the pointer leaves. Pin it with the pin button to keep it shown. On a touchscreen, tap the small plain tab at the bar's edge to show the bar, and tap outside it to hide it.
 
 While the pointer is on the bar or one of its menus or dialogs is open, held keys and buttons are released on the remote machine, and the mouse isn't forwarded. Mouse movement and scrolling are forwarded only while the viewer is the active window.
 

@@ -41,6 +41,7 @@ pub struct Keymaps {
 pub struct HidPatch {
     pub online: Option<bool>,
     pub keyboard_online: Option<bool>,
+    pub caps_lock: Option<bool>,
     pub mouse_online: Option<bool>,
     pub mouse_absolute: Option<bool>,
     pub busy: Option<bool>,
@@ -83,6 +84,8 @@ pub struct StreamerPatch {
 pub struct HidState {
     pub online: bool,
     pub keyboard_online: bool,
+    /// The remote machine's Caps Lock is on.
+    pub caps_lock: bool,
     pub mouse_online: bool,
     pub mouse_absolute: bool,
     pub busy: bool,
@@ -100,6 +103,9 @@ impl HidState {
         }
         if let Some(v) = p.keyboard_online {
             self.keyboard_online = v;
+        }
+        if let Some(v) = p.caps_lock {
+            self.caps_lock = v;
         }
         if let Some(v) = p.mouse_online {
             self.mouse_online = v;
@@ -142,6 +148,7 @@ pub fn parse_kvmd_text(text: &str) -> Result<KvmdEvent, ProtoError> {
         "hid" => KvmdEvent::Hid(HidPatch {
             online: opt_bool(event, "/online"),
             keyboard_online: opt_bool(event, "/keyboard/online"),
+            caps_lock: opt_bool(event, "/keyboard/leds/caps"),
             mouse_online: opt_bool(event, "/mouse/online"),
             mouse_absolute: opt_bool(event, "/mouse/absolute"),
             busy: opt_bool(event, "/busy"),
@@ -239,6 +246,7 @@ mod tests {
                    KvmdEvent::Hid(HidPatch {
                        online: Some(true),
                        keyboard_online: Some(true),
+                       caps_lock: Some(false),
                        mouse_online: Some(true),
                        mouse_absolute: Some(true),
                        busy: Some(false),
@@ -344,6 +352,8 @@ mod tests {
         let mut s = HidState::default();
         s.apply(&p);
         s.apply(&hid(r#"{"connected":true}"#));
+        s.apply(&hid(r#"{"keyboard":{"leds":{"caps":true}}}"#));
+        assert!(s.caps_lock);
         assert_eq!(s.connected, Some(true));
         assert_eq!(s.mouse_outputs.active, "usb");
         assert_eq!(s.jiggler.interval, 60);

@@ -63,15 +63,16 @@ pub const CSS: &str = "\
 .pikvm-bar .dot.live { background-color: @pikvm_dot_live; }
 .pikvm-bar .dot.starting { background-color: @pikvm_dot_starting; }
 .pikvm-bar .dot.failed { background-color: @pikvm_dot_failed; }
-/* The tablet tab at the centre of the bar's edge (full screen, bar hidden): a tap shows the bar. */
-button.pikvm-bar-tab {
-  background: alpha(@pikvm_navbar_fg, 0.6); box-shadow: none; border: none; padding: 0; margin: 0;
-  min-width: 48px; min-height: 16px; border-radius: 0 0 8px 8px;
+/* The tablet tabs at the centre of the bar's edge (full screen, bar hidden): a tap on one shows the bar, on the
+   other the on-screen keyboard. */
+.pikvm-bar-tabs button {
+  background: alpha(@pikvm_navbar_fg, 0.6); color: @pikvm_navbar_bg; box-shadow: none; border: none; padding: 0;
+  margin: 0; min-width: 48px; min-height: 16px; border-radius: 0 0 8px 8px; -gtk-icon-size: 12px;
 }
-button.pikvm-bar-tab.bottom { border-radius: 8px 8px 0 0; }
-button.pikvm-bar-tab.left, button.pikvm-bar-tab.right { min-width: 16px; min-height: 48px; }
-button.pikvm-bar-tab.left { border-radius: 0 8px 8px 0; }
-button.pikvm-bar-tab.right { border-radius: 8px 0 0 8px; }
+.pikvm-bar-tabs.bottom button { border-radius: 8px 8px 0 0; }
+.pikvm-bar-tabs.left button, .pikvm-bar-tabs.right button { min-width: 16px; min-height: 48px; }
+.pikvm-bar-tabs.left button { border-radius: 0 8px 8px 0; }
+.pikvm-bar-tabs.right button { border-radius: 8px 0 0 8px; }
 ";
 
 type BoolCallbacks = Rc<RefCell<Vec<Box<dyn Fn(bool)>>>>;
@@ -108,7 +109,9 @@ pub struct CommandBar {
     speaker: gtk::ToggleButton,
     /// Sends the microphone; `set_audio_buttons` alone decides how it shows.
     mic: gtk::ToggleButton,
-    /// Touchpad mode, offered once touch is in play (`set_touchpad_visible`).
+    /// Shows the on-screen keyboard, offered once touch is in play (`set_touch_visible`).
+    keyboard: gtk::ToggleButton,
+    /// Touchpad mode, offered like the keyboard.
     touchpad: gtk::ToggleButton,
     fullscreen: gtk::Button,
     profile_name: String,
@@ -265,7 +268,15 @@ impl CommandBar {
             .visible(false)
             .build();
         set_icon(&touchpad, icons::TOUCHPAD);
+        let keyboard = gtk::ToggleButton::builder()
+            .tooltip_text("On-screen keyboard")
+            .css_classes(["bar-item"])
+            .action_name("win.keyboard")
+            .visible(false)
+            .build();
+        set_icon(&keyboard, icons::KEYBOARD);
         let end = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        end.append(&keyboard);
         end.append(&touchpad);
         end.append(&speaker);
         end.append(&mic);
@@ -301,6 +312,7 @@ impl CommandBar {
             stop_button,
             speaker,
             mic,
+            keyboard,
             touchpad,
             fullscreen,
             profile_name: profile_name.to_owned(),
@@ -530,8 +542,9 @@ impl CommandBar {
         self.pin_toggled.borrow_mut().push(Box::new(f));
     }
 
-    /// The touchpad toggle is only offered where there is touch.
-    pub fn set_touchpad_visible(&self, on: bool) {
+    /// The on-screen keyboard and touchpad toggles are only offered where there is touch.
+    pub fn set_touch_visible(&self, on: bool) {
+        self.keyboard.set_visible(on);
         self.touchpad.set_visible(on);
     }
 
@@ -670,11 +683,11 @@ pub mod widget_checks {
         assert!(!bar.pin.is_visible());
     }
 
-    pub fn bar_touchpad_toggle() {
+    pub fn bar_touch_toggles() {
         let bar = CommandBar::new("work", &gio::Menu::new());
-        assert!(!bar.touchpad.is_visible(), "hidden until there is touch");
-        bar.set_touchpad_visible(true);
-        assert!(bar.touchpad.is_visible());
+        assert!(!bar.touchpad.is_visible() && !bar.keyboard.is_visible(), "hidden until there is touch");
+        bar.set_touch_visible(true);
+        assert!(bar.touchpad.is_visible() && bar.keyboard.is_visible());
         bar.set_touchpad(true);
         let got: Rc<RefCell<Vec<bool>>> = Rc::default();
         {
