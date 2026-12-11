@@ -4,6 +4,7 @@ pub const APP_NAME: &str = env!("KEYSIDE_APP_NAME");
 pub const MACOS_BUNDLE_ID: &str = env!("KEYSIDE_MACOS_BUNDLE_ID");
 
 pub mod audio;
+mod backlog;
 pub mod cli;
 pub mod env;
 pub mod macos_bundle;

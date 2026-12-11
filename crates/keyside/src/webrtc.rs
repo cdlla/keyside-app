@@ -1,5 +1,5 @@
 //! The WebRTC branch's front end (`webrtcbin`, bundle-policy max-bundle, feeding `rtph264depay ! h264parse !
-//! <decoder>`) and the signalling glue between it and the session.
+//! queue ! <decoder>`) and the signalling glue between it and the session.
 //!
 //! `webrtcbin` signals fire on GStreamer threads; their handlers only call the [`WebRtcOut`] closures.
 
@@ -12,6 +12,7 @@ use kvmd_client::session::{LegId, SessionEvent, SessionHandle};
 use tracing::{debug, warn};
 
 use crate::audio::{self, AudioIo, PipelineFault};
+use crate::backlog;
 use crate::sdp_audio::{OfferAudio, offer_audio};
 use crate::video::VideoPipeline;
 
@@ -129,7 +130,7 @@ pub(crate) struct Peer {
     extra: Mutex<Vec<gst::Element>>,
 }
 
-/// The branch's elements, source first: `webrtcbin`, then `rtph264depay ! h264parse ! decoder` linked
+/// The branch's elements, source first: `webrtcbin`, then `rtph264depay ! h264parse ! queue ! decoder` linked
 /// together. `webrtcbin`'s pads are handled as they appear (see [`Peer::on_pad`]): H.264 goes to the
 /// depayloader, Opus to a playback bin, anything else to a fakesink.
 pub(crate) fn build(decoder: &str, audio: BranchAudio) -> Result<(Arc<Peer>, Vec<gst::Element>)> {
@@ -140,6 +141,7 @@ pub(crate) fn build(decoder: &str, audio: BranchAudio) -> Result<(Arc<Peer>, Vec
         .map_err(missing)?;
     let depay = gst::ElementFactory::make("rtph264depay").build().map_err(missing)?;
     let parse = gst::ElementFactory::make("h264parse").build()?;
+    let queue = backlog::recent_h264()?;
     let decoder = gst::ElementFactory::make(decoder).build()?;
     let depay_sink = depay.static_pad("sink").ok_or_else(|| anyhow!("rtph264depay has no sink pad"))?;
     let peer = Arc::new(Peer {
@@ -160,7 +162,7 @@ pub(crate) fn build(decoder: &str, audio: BranchAudio) -> Result<(Arc<Peer>, Vec
             None => debug!("ignoring WebRTC pad {}: the branch is out of the pipeline", pad.name()),
         }
     });
-    Ok((peer, vec![webrtcbin, depay, parse, decoder]))
+    Ok((peer, vec![webrtcbin, depay, parse, queue, decoder]))
 }
 
 /// What a `webrtcbin` source pad carries, from its caps.

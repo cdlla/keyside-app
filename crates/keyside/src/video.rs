@@ -1,6 +1,7 @@
 //! GStreamer video output: one sink for the pipeline's whole life, with swappable front-end branches
-//! (Direct H.264: appsrc -> h264parse -> decoder; Legacy MJPEG: appsrc -> jpegdec -> videoconvert;
-//! WebRTC H.264: webrtcbin -> rtph264depay -> h264parse -> decoder, see `crate::webrtc`).
+//! (Direct H.264: appsrc -> h264parse -> queue -> decoder; Legacy MJPEG: appsrc -> queue -> jpegdec ->
+//! videoconvert; WebRTC H.264: webrtcbin -> rtph264depay -> h264parse -> queue -> decoder, see `crate::webrtc`).
+//! The queues skip old frames, see `crate::backlog`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
@@ -14,6 +15,7 @@ use kvmd_client::stream::{LocalSupport, StreamKind};
 use tracing::{debug, error, info, warn};
 
 use crate::audio::{self, AudioIo, MIC_BIN, PipelineFault, fault_of};
+use crate::backlog;
 use crate::webrtc::{self, BranchAudio, WebRtcOut};
 
 /// Decoders in order of preference (hardware first).
@@ -171,12 +173,14 @@ impl Shared {
                 ),
                 vec![
                     gst::ElementFactory::make("h264parse").build()?,
+                    backlog::recent_h264()?,
                     gst::ElementFactory::make(&self.decoder).build()?,
                 ],
             ),
             StreamKind::Mjpeg => (
                 Some(gst::Caps::builder("image/jpeg").build()),
                 vec![
+                    backlog::newest_jpeg()?,
                     gst::ElementFactory::make("jpegdec")
                         .build()
                         .map_err(|_| anyhow!("needs GStreamer JPEG plugins"))?,

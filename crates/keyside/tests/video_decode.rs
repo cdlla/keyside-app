@@ -58,13 +58,15 @@ fn decode(decoder: &str, clips: &[&str]) -> (usize, Sizes) {
     assert_eq!(p.decoder_name(), decoder);
     let pusher = p.frame_pusher();
     p.play().unwrap();
-    // Explicit 30 fps timestamps: the live appsrc would otherwise stamp the burst with arrival times.
+    // Explicit 30 fps timestamps: the live appsrc would otherwise stamp the frames with arrival times.
     let mut n = 0u64;
     for clip in clips {
         let data = std::fs::read(fake_kvmd::testdata(clip)).unwrap();
         for au in split_access_units(&data) {
             pusher.push_at(au.key, au.data, Duration::from_millis(n * 33));
             n += 1;
+            // Not in one go: what is too far behind is skipped.
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
     p.end_of_stream();
@@ -218,6 +220,96 @@ fn reporter_sees_buffers_tagged_with_their_own_leg() {
     assert!(seen.lock().unwrap().iter().all(|l| *l == LegId::for_test(1)));
     push_clip(&pusher, "clip-240p.h264");
     wait_for("leg 2 reports", || seen.lock().unwrap().contains(&LegId::for_test(2)));
+    p.stop();
+}
+
+/// The frames a [`slow`] screen showed, as raw pixels.
+type Shown = Arc<Mutex<Vec<Vec<u8>>>>;
+
+/// A playing pipeline whose screen takes `each` per frame, as when the system slows down an app nobody sees.
+fn slow(each: Duration) -> (VideoPipeline, Shown) {
+    let sink = gst_app::AppSink::builder().caps(&gst::Caps::builder("video/x-raw").build()).sync(false).build();
+    let shown = Shown::default();
+    let st = shown.clone();
+    sink.set_callbacks(
+        gst_app::AppSinkCallbacks::builder()
+            .new_sample(move |s| {
+                let sample = s.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                let pixels = sample.buffer().unwrap().map_readable().unwrap().to_vec();
+                std::thread::sleep(each);
+                st.lock().unwrap().push(pixels);
+                Ok(gst::FlowSuccess::Ok)
+            })
+            .build(),
+    );
+    let p = VideoPipeline::new_with_sink(None, sink.upcast()).unwrap();
+    p.play().unwrap();
+    (p, shown)
+}
+
+/// Waits until no frame has been shown for half a second; returns how many were shown in all.
+fn settle(shown: &Shown) -> usize {
+    let mut last = (shown.lock().unwrap().len(), std::time::Instant::now());
+    while last.1.elapsed() < Duration::from_millis(500) {
+        std::thread::sleep(Duration::from_millis(10));
+        let n = shown.lock().unwrap().len();
+        if n != last.0 {
+            last = (n, std::time::Instant::now());
+        }
+    }
+    last.0
+}
+
+fn jpeg(i: usize) -> bytes::Bytes {
+    std::fs::read(fake_kvmd::testdata(&format!("mjpeg/frame-{i:02}.jpg"))).unwrap().into()
+}
+
+#[test]
+fn a_slow_screen_skips_to_the_newest_jpeg() {
+    init().unwrap();
+    // What the last frame looks like.
+    let (p, shown) = slow(Duration::ZERO);
+    p.set_branch(StreamKind::Mjpeg, LegId::for_test(1)).unwrap();
+    p.frame_pusher().push_jpeg(jpeg(9));
+    wait_for("a frame", || !shown.lock().unwrap().is_empty());
+    let newest = shown.lock().unwrap()[0].clone();
+    p.stop();
+
+    let (p, shown) = slow(Duration::from_millis(50));
+    p.set_branch(StreamKind::Mjpeg, LegId::for_test(1)).unwrap();
+    let pusher = p.frame_pusher();
+    for i in 0..200 {
+        pusher.push_jpeg(jpeg(i % 9));
+    }
+    pusher.push_jpeg(jpeg(9));
+    let n = settle(&shown);
+    assert!(n <= 20, "{n} of 201 frames were shown: the old ones should have been skipped");
+    assert!(shown.lock().unwrap().last() == Some(&newest), "the newest frame isn't the one left on the screen");
+    p.stop();
+}
+
+#[test]
+fn a_slow_screen_skips_to_a_newer_h264_keyframe() {
+    init().unwrap();
+    let (p, shown) = slow(Duration::from_millis(20));
+    p.set_branch(StreamKind::Direct, LegId::for_test(1)).unwrap();
+    let pusher = p.frame_pusher();
+    let clip = split_access_units(&std::fs::read(fake_kvmd::testdata("clip-240p.h264")).unwrap());
+    assert!(clip[0].key);
+    for _ in 0..10 {
+        for au in &clip {
+            pusher.push(au.key, au.data.clone());
+        }
+    }
+    let n = settle(&shown);
+    assert!(n > 0 && n <= 120, "{n} of {} frames were shown: the old ones should have been skipped", 10 * clip.len());
+    // What comes next is shown again, from its keyframe on.
+    for au in &clip[..20] {
+        pusher.push(au.key, au.data.clone());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let more = settle(&shown) - n;
+    assert!(more >= 15, "{more} of 20 frames were shown afterwards");
     p.stop();
 }
 
