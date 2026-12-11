@@ -11,12 +11,13 @@
       screen and sends your keyboard and mouse to it, without a browser.
     </p>
     <p>
-      It offers three stream modes and a set of device controls:
+      It works with a keyboard and mouse or on a touchscreen, and offers:
     </p>
     <ul>
       <li>Direct H.264, WebRTC and MJPEG streams</li>
       <li>Sound from the remote machine and a microphone to it (WebRTC, on devices that support it)</li>
       <li>A command bar with key combinations, macros and paste-as-typing</li>
+      <li>Touch gestures, a touchpad mode and an on-screen keyboard</li>
       <li>Power, mass-storage and GPIO controls</li>
       <li>Pinned certificates, with passwords kept in the system keyring</li>
     </ul>
@@ -66,14 +67,18 @@
       <image type="source" width="2560" height="1600">https://raw.githubusercontent.com/cdlla/keyside-app/main/docs/screenshots/command-bar.png</image>
     </screenshot>
     <screenshot>
+      <caption>The on-screen keyboard, for touchscreens</caption>
+      <image type="source" width="2560" height="1600">https://raw.githubusercontent.com/cdlla/keyside-app/main/docs/screenshots/onscreen-keyboard.png</image>
+    </screenshot>
+    <screenshot>
       <caption>The Mass storage dialog: the PiKVM's virtual drive and its images</caption>
       <image type="source" width="2560" height="1600">https://raw.githubusercontent.com/cdlla/keyside-app/main/docs/screenshots/device-controls.png</image>
     </screenshot>
   </screenshots>
   <releases>
-    <release version="0.1.0" date="2026-12-09">
+    <release version="0.1.0" date="2026-12-11">
       <description>
-        <p>First public preview.</p>
+        <p>The first release.</p>
       </description>
     </release>
   </releases>

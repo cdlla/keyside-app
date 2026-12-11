@@ -1,6 +1,6 @@
 # Screenshots
 
-The README and the AppStream metainfo use `viewer.png`, `command-bar.png` and `device-controls.png`, and the README also `onscreen-keyboard.png`; the App Store listing also uses `viewer-dark.png`. `pikvms-empty.png` and `pikvms-add.png` are not used anywhere yet. To regenerate them, run this from the repository root:
+The README and the AppStream metainfo use `viewer.png`, `command-bar.png`, `onscreen-keyboard.png` and `device-controls.png`; the App Store listing also uses `viewer-dark.png`. `pikvms-empty.png` and `pikvms-add.png` are not used anywhere yet. To regenerate them, run this from the repository root:
 
 ```sh
 cargo run -p keyside --example screenshots

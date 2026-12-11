@@ -20,7 +20,16 @@ The screenshots show a made-up desktop served by the test server; [`docs/screens
 
 ## Install
 
-**Flatpak.** Until it is on Flathub, build it yourself from `packaging/flatpak/`; see [`packaging/flatpak/README.md`](packaging/flatpak/README.md) for the prerequisites and commands.
+**Linux.** Keyside is a Flatpak, for 64-bit Intel and AMD computers and tablets. Paste this into a terminal:
+
+```sh
+flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+flatpak install --user -y flathub org.gnome.Platform//51
+curl -fLO https://github.com/cdlla/keyside-app/releases/latest/download/keyside-x86_64.flatpak
+flatpak install --user -y --reinstall ./keyside-x86_64.flatpak
+```
+
+It is then among your apps as Keyside, or start it with `flatpak run io.github.cdlla.keyside`. To update it, run the last two commands again: your saved PiKVMs and settings stay. [`CHANGELOG.md`](CHANGELOG.md) says what is new. (The second command takes the GNOME runtime from Flathub, since Fedora's own can't play H.264.) To build the Flatpak yourself, see [`packaging/flatpak/README.md`](packaging/flatpak/README.md).
 
 **macOS.** There is no downloadable app yet; build from source as below. `packaging/macos/make-app.sh` builds a self-contained, redistributable `Keyside.app` from Homebrew's libraries on an Apple silicon Mac; it runs on a Mac without Homebrew. Homebrew's build of cairo's script interpreter, which GTK links, uses the GPL library `liblzo2`, so the script rebuilds that one library from cairo's source without it, and the bundle holds no GPL code. See [`packaging/macos/README.md`](packaging/macos/README.md) for the licence and Gatekeeper notes. A Mac App Store version is being prepared.
 
@@ -188,7 +197,7 @@ The Power, Drive and GPIO menus come after Text on the bar, in the PiKVM web UI'
 
 **Uploads:** the image streams from disk, so even a large ISO isn't read into memory. The file name becomes the image name on the PiKVM; the upload is refused before it starts if that name can't be used, an image with that name is already there, the PiKVM hasn't enough free space, the drive is connected, or another upload is running. Progress shows in the Mass storage dialog and on the bar ("Uploading <name>… <n>%"). Cancel in the dialog cancels it, and so does Stop on the bar while the bar shows the upload; the viewer then asks the PiKVM to remove the partial image. Closing the window during an upload asks first: "Keep uploading" or "Cancel upload and close".
 
-Status: early development.
+Keyside is young. If something doesn't work, please [open an issue](https://github.com/cdlla/keyside-app/issues).
 
 Keyside is an independent project, not affiliated with or endorsed by PiKVM. PiKVM is a trademark of PiKVM LTD.
 

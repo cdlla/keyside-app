@@ -61,6 +61,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: keyside-x86_64
@@ -70,9 +71,9 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           sha256sum keyside-x86_64.flatpak > keyside-x86_64.flatpak.sha256
+          packaging/release-notes.sh "${TAG#v}" > notes.md
           # A tag with a suffix, such as v0.1.0-test.1, is a pre-release.
           pre=(); case "$TAG" in *-*) pre=(--prerelease) ;; esac
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag "${pre[@]}" \
-            --title "Keyside ${TAG#v}" \
-            --notes "Flatpak for 64-bit Intel and AMD Linux. It needs the GNOME 51 runtime from Flathub." \
+            --title "Keyside ${TAG#v}" --notes-file notes.md \
             keyside-x86_64.flatpak keyside-x86_64.flatpak.sha256

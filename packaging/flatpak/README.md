@@ -34,3 +34,4 @@ The manifest grants `--socket=pulseaudio` for sound and the microphone. PipeWire
 
 - Bumping the runtime: change `runtime-version`, then install the `rust-stable` extension branch of the freedesktop SDK release that GNOME version is based on (GNOME 51 uses freedesktop-sdk 26.08, so `//26.08`; the extension is branched by freedesktop SDK release, not GNOME version).
 - `.github/workflows/flatpak.yml` builds a bundle for x86_64 when the app or its packaging changes, and keeps it as the run's artifact.
+- A `v*` tag also publishes the bundle as a GitHub release. Its notes are that version's section of `CHANGELOG.md`, which must be there. A tag with a suffix, such as `v0.2.0-test.1`, makes a pre-release, which needs none.
