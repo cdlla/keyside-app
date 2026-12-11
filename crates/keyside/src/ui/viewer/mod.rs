@@ -23,6 +23,7 @@ use crate::profiles::{Profile, ProfileStore};
 use crate::secrets::SecretStore;
 use crate::ui::device::DeviceSnapshot;
 use crate::ui::drive::DriveDialog;
+use crate::ui::hidden;
 use crate::ui::keys::Playback;
 use crate::ui::open_viewers::is_destroyed;
 use crate::ui::settings::SettingsDialog;
@@ -132,6 +133,8 @@ pub struct Viewer {
     notice_timer: RefCell<Option<glib::SourceId>>,
     /// This app's upload, while it runs. Taken at once by `cancel_upload`.
     upload: RefCell<Option<RunningUpload>>,
+    /// Whether the video is paused, because nobody can see the window.
+    video_paused: Cell<bool>,
     /// The id of the latest upload.
     last_upload: Cell<u64>,
     /// Whether the "Cancel the upload?" question is open, so closing again doesn't ask twice.
@@ -214,6 +217,7 @@ impl Viewer {
             activity: RefCell::default(),
             notice_timer: RefCell::new(None),
             upload: RefCell::new(None),
+            video_paused: Cell::new(false),
             last_upload: Cell::new(0),
             close_prompt_open: Cell::new(false),
             tx,
@@ -271,6 +275,13 @@ impl Viewer {
                     DeviceCall::HidSetParams(HidParams { mouse_output: Some("usb".into()), ..HidParams::default() });
                 let failed = report(call.describe());
                 v.device_call(call, failed);
+            }
+        });
+
+        let weak = Rc::downgrade(&viewer);
+        hidden::watch(viewer.win.window(), move |hidden| {
+            if let Some(v) = weak.upgrade() {
+                v.pause_video(hidden);
             }
         });
 
@@ -563,6 +574,7 @@ impl Viewer {
         );
         // The pipeline's branches report frames, each tagged with the leg it was built for.
         pipeline.set_frame_reporter(handle.frame_reporter());
+        handle.set_paused(self.video_paused.get());
         *self.session.borrow_mut() = Some(handle);
     }
 
@@ -584,11 +596,28 @@ impl Viewer {
     }
 
     pub fn send(&self, ev: InputEvent) {
+        // Whoever presses something wants to see the remote machine, whatever the system says about the window. A
+        // release or the mouse moving can still come in after the window was left.
+        if matches!(ev, InputEvent::Key { pressed: true, .. } | InputEvent::Button { pressed: true, .. }) {
+            self.pause_video(false);
+        }
         if let Some(s) = self.session.borrow().as_ref() {
             if let InputEvent::MoveAbs { x, y } = ev {
                 self.pointer.set((x, y));
             }
             s.send(ev);
+        }
+    }
+
+    /// Pauses the video while nobody can see the window, and resumes it. At once, since macOS may all but stop an app
+    /// whose window is hidden. Without a pause the PiKVM would go on sending, and all of it would have to be worked
+    /// through before the picture is up to date again.
+    fn pause_video(&self, on: bool) {
+        if self.video_paused.replace(on) == on {
+            return;
+        }
+        if let Some(s) = self.session.borrow().as_ref() {
+            s.set_paused(on);
         }
     }
 

@@ -65,7 +65,8 @@ pub fn local_support() -> LocalSupport {
     LocalSupport { webrtc: has("webrtcbin") && has("nicesrc") && has("rtph264depay"), mjpeg: has("jpegdec") }
 }
 
-type BufferProbe = Arc<RwLock<Option<Arc<dyn Fn(LegId) + Send + Sync>>>>;
+/// A callback of the pipeline's owner that is told a leg, if it has been set.
+type LegProbe = Arc<RwLock<Option<Arc<dyn Fn(LegId) + Send + Sync>>>>;
 /// The callback set with `VideoPipeline::on_error`, if any.
 type FaultSlot = Arc<RwLock<Option<webrtc::Faults>>>;
 
@@ -86,7 +87,9 @@ struct Shared {
     /// The one sink, kept for the pipeline's whole life; branches come and go in front of it.
     sink: gst::Element,
     decoder: String,
-    probe: BufferProbe,
+    probe: LegProbe,
+    /// Told when a branch waits for a keyframe.
+    behind: LegProbe,
     current: Mutex<Option<Branch>>,
     /// The kind whose branch last failed to build. Its frames are dropped instead of rebuilding the branch for
     /// every frame, until the next leg's `set_branch`.
@@ -100,6 +103,12 @@ struct Shared {
     muted: Arc<AtomicBool>,
     /// Where bus errors and the branches' own sound and microphone faults go.
     faults: FaultSlot,
+}
+
+fn tell(probe: &LegProbe, leg: LegId) {
+    if let Some(f) = probe.read().unwrap_or_else(PoisonError::into_inner).as_ref() {
+        f(leg);
+    }
 }
 
 /// The reason to report for an offer of `leg` when the latest WebRTC branch failed to build for exactly that
@@ -163,6 +172,12 @@ impl Shared {
 
     fn build(&self, kind: StreamKind, leg: Option<LegId>) -> Result<Branch> {
         let mut peer = None;
+        let behind = self.behind.clone();
+        let ask = move || {
+            if let Some(leg) = leg {
+                tell(&behind, leg);
+            }
+        };
         let (caps, middle): (Option<gst::Caps>, Vec<gst::Element>) = match kind {
             StreamKind::Direct => (
                 Some(
@@ -173,7 +188,7 @@ impl Shared {
                 ),
                 vec![
                     gst::ElementFactory::make("h264parse").build()?,
-                    backlog::recent_h264()?,
+                    backlog::recent_h264(ask)?,
                     gst::ElementFactory::make(&self.decoder).build()?,
                 ],
             ),
@@ -188,7 +203,7 @@ impl Shared {
                 ],
             ),
             StreamKind::WebRtc => {
-                let (p, elements) = webrtc::build(&self.decoder, self.branch_audio())?;
+                let (p, elements) = webrtc::build(&self.decoder, self.branch_audio(), ask)?;
                 peer = Some(p);
                 (None, elements)
             }
@@ -216,9 +231,7 @@ impl Shared {
             };
             let probe = self.probe.clone();
             pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-                if let Some(f) = probe.read().unwrap_or_else(PoisonError::into_inner).as_ref() {
-                    f(leg);
-                }
+                tell(&probe, leg);
                 gst::PadProbeReturn::Ok
             });
         }
@@ -433,6 +446,7 @@ impl VideoPipeline {
             sink,
             decoder,
             probe: Arc::default(),
+            behind: Arc::default(),
             current: Mutex::new(None),
             failed: Mutex::new(None),
             failed_webrtc: Mutex::new(None),
@@ -492,9 +506,18 @@ impl VideoPipeline {
         *self.shared.probe.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(f));
     }
 
-    /// Reports every decoded frame to the session, tagged with the leg of the branch it came from.
+    /// Calls `f(leg)` when the branch set for `leg` fell behind and needs a keyframe to go on (from a streaming
+    /// thread), and again every second or so until it gets one. Replaces the previous probe.
+    pub fn set_behind_probe(&self, f: impl Fn(LegId) + Send + Sync + 'static) {
+        *self.shared.behind.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(f));
+    }
+
+    /// Reports every decoded frame to the session, tagged with the leg of the branch it came from, and when a
+    /// branch needs a keyframe.
     pub fn set_frame_reporter(&self, reporter: FrameReporter) {
-        self.set_buffer_probe(move |leg| reporter.seen(leg));
+        let r = reporter.clone();
+        self.set_buffer_probe(move |leg| r.seen(leg));
+        self.set_behind_probe(move |leg| reporter.behind(leg));
     }
 
     pub fn play(&self) -> Result<()> {

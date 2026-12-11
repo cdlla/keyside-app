@@ -1339,3 +1339,123 @@ async fn a_double_reset_restarts_once() {
     let posts = f.device_requests().iter().filter(|r| r.1 == "/api/streamer/reset").count();
     assert_eq!(posts, 2);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_viewer_that_fell_behind_gets_a_keyframe() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let (_h, rec, sink) = spawn(cfg(&ep, &pin, admin()));
+    rec.wait_for(active(StreamKind::Direct), secs(5)).await;
+    let leg = legs(&rec, StreamKind::Direct)[0];
+    let before = f.keyframe_requests();
+    sink.behind_leg(LegId::for_test(u64::MAX));
+    tokio::time::sleep(ms(200)).await;
+    assert_eq!(f.keyframe_requests(), before, "another leg's report counts for nothing");
+    sink.behind_leg(leg);
+    // Well before the nudge that a silent stream gets.
+    wait_until(|| f.keyframe_requests() == before + 1, ms(300)).await;
+    assert_eq!(rec.count(failed), 0);
+}
+
+fn connecting(e: &SessionEvent) -> bool {
+    *e == SessionEvent::Status(SessionStatus::Connecting)
+}
+
+fn any_starting(e: &SessionEvent) -> bool {
+    matches!(e, SessionEvent::StreamStarting { .. })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_session_stops_the_stream_and_keeps_input() {
+    for (mode, kind) in [(StreamMode::Direct, StreamKind::Direct), (StreamMode::Mjpeg, StreamKind::Mjpeg)] {
+        let (f, ep, pin) = common::start(Default::default()).await;
+        let (h, rec, _sink) = spawn(with_mode(&ep, &pin, mode));
+        rec.wait_for(active(kind), secs(5)).await;
+        rec.wait_for(live, secs(5)).await;
+        assert_eq!(f.media_clients() + f.mjpeg_clients(), 1);
+        h.set_paused(true);
+        wait_until(|| f.media_clients() + f.mjpeg_clients() == 0, secs(2)).await;
+        // Past every stream timeout: nothing may start, fail or be reported.
+        tokio::time::sleep(ms(900)).await;
+        assert_eq!(rec.count(any_starting), 1, "{kind:?}");
+        h.send(InputEvent::Key { code: "KeyA", pressed: true });
+        wait_until(|| !f.input_messages().is_empty(), secs(2)).await;
+        h.set_paused(false);
+        rec.wait_for_count(active(kind), 2, secs(2)).await;
+        assert_eq!(f.media_clients() + f.mjpeg_clients(), 1);
+        // The picture never counts as gone meanwhile, so nothing covers it.
+        assert_eq!((rec.count(connecting), rec.count(live), rec.count(failed)), (1, 1, 0), "{kind:?}");
+        assert_eq!(f.ws_queries().len(), 1, "one input connection throughout");
+        assert_eq!(f.login_attempts(), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_session_stays_paused_across_a_reconnect() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let (h, rec, _sink) = spawn(cfg(&ep, &pin, admin()));
+    rec.wait_for(live, secs(5)).await;
+    h.set_paused(true);
+    wait_until(|| f.media_clients() == 0, secs(2)).await;
+    f.drop_connections();
+    rec.wait_for(|e| matches!(e, SessionEvent::Status(SessionStatus::Reconnecting { .. })), secs(5)).await;
+    rec.wait_for_count(live, 2, secs(5)).await;
+    tokio::time::sleep(ms(700)).await;
+    assert_eq!((f.media_clients(), rec.count(any_starting)), (0, 1));
+    h.set_paused(false);
+    rec.wait_for_count(active(StreamKind::Direct), 2, secs(2)).await;
+    assert_eq!(rec.count(failed), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pausing_before_the_connection_is_up_counts() {
+    let opts = FakeOptions { ws_delay: ms(200), ..Default::default() };
+    let (f, ep, pin) = common::start(opts).await;
+    let (h, rec, _sink) = spawn(cfg(&ep, &pin, admin()));
+    h.set_paused(true);
+    rec.wait_for(|e| matches!(e, SessionEvent::DeviceOnline(true)), secs(5)).await;
+    tokio::time::sleep(ms(300)).await;
+    assert_eq!(f.media_clients(), 0);
+    h.set_paused(false);
+    rec.wait_for(active(StreamKind::Direct), secs(2)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_chosen_while_paused_starts_later() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let (h, rec, _sink) = spawn(cfg(&ep, &pin, admin()));
+    rec.wait_for(active(StreamKind::Direct), secs(5)).await;
+    h.set_paused(true);
+    h.set_stream(StreamMode::Mjpeg);
+    tokio::time::sleep(ms(300)).await;
+    assert_eq!((f.media_clients(), f.mjpeg_clients()), (0, 0));
+    h.set_paused(false);
+    rec.wait_for(active(StreamKind::Mjpeg), secs(2)).await;
+    assert_eq!(rec.count(starting(StreamKind::Direct)), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_stream_after_a_pause_still_shows() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let (h, rec, _sink) = spawn(with_mode(&ep, &pin, StreamMode::Direct));
+    rec.wait_for(live, secs(5)).await;
+    h.set_paused(true);
+    wait_until(|| f.media_clients() == 0, secs(2)).await;
+    f.set_paused(true);
+    h.set_paused(false);
+    // No frame comes (500 ms in `fast()`): that is a failure, and the status says the picture is gone.
+    rec.wait_for(failed, secs(2)).await;
+    rec.wait_for_count(connecting, 2, secs(2)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn webrtc_goes_on_while_paused() {
+    let (f, ep, pin) = common::start(Default::default()).await;
+    let (h, rec, _sink) = spawn(unanswered(with_mode(&ep, &pin, StreamMode::WebRtc)));
+    webrtc_leg(&rec, 1).await;
+    h.set_paused(true);
+    tokio::time::sleep(ms(300)).await;
+    h.set_paused(false);
+    tokio::time::sleep(ms(300)).await;
+    // It may be playing sound.
+    assert_eq!((f.janus_sessions(), rec.count(any_starting)), (1, 1));
+}

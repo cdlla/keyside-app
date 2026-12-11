@@ -83,6 +83,8 @@ The viewer can get the picture four ways. Pick one with `--stream <auto|direct|w
 
 If a fixed choice fails twice, the window offers a "Use Auto" button.
 
+On macOS, while the window can't be seen (it is minimised, on another desktop or behind other windows), the Direct H.264 and MJPEG streams pause, so the PiKVM has nothing to send. The connection stays up, and the picture is back as soon as the window is. WebRTC goes on, since it may be playing sound.
+
 The viewer links the GStreamer WebRTC and SDP libraries (`libgstwebrtc-1.0` from gst-plugins-bad, `libgstsdp-1.0` from gst-plugins-base), so they are needed to build and run it in every mode; Homebrew's `gstreamer` includes them, on Fedora they come with `gstreamer1-plugins-bad-free-devel` and `gstreamer1-plugins-base-devel`. Beyond those, Direct H.264 needs only the core GStreamer set; the other modes need these plugins:
 
 - macOS: `brew install libnice-gstreamer` (WebRTC).

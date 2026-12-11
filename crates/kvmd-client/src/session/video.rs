@@ -27,12 +27,14 @@ const WEBRTC_STOP: Duration = Duration::from_secs(2);
 struct FrameFlag {
     /// Id of the leg of the latest unconsumed report; 0 when there is none (leg ids start at 1).
     seen: AtomicU64,
+    /// The same for the reports of `FrameReporter::behind`.
+    behind: AtomicU64,
     notify: Notify,
 }
 
-/// Tells the session that a video frame reached the viewer's video sink. This is the only liveness
-/// signal of every leg. Cheap enough to call for every buffer: calls between two session wake-ups
-/// collapse into one.
+/// Tells the session that a video frame reached the viewer's video sink, which is the only liveness
+/// signal of every leg, and when the viewer needs a keyframe. Cheap enough to call for every buffer: calls
+/// between two session wake-ups collapse into one.
 #[derive(Clone)]
 pub struct FrameReporter(Arc<FrameFlag>);
 
@@ -45,6 +47,23 @@ impl FrameReporter {
             flag.notify.notify_one();
         }
     }
+
+    /// The viewer fell behind on `leg` and shows nothing until a keyframe comes, so the session asks for one.
+    /// Ignored for a leg that is no longer current.
+    pub fn behind(&self, leg: LegId) {
+        let flag = &self.0;
+        if flag.behind.swap(leg.0, Ordering::AcqRel) != leg.0 {
+            flag.notify.notify_one();
+        }
+    }
+}
+
+/// What a `FrameReporter` reported.
+pub(super) enum Report {
+    /// A frame of this leg was shown.
+    Shown(LegId),
+    /// The viewer waits for a keyframe of this leg.
+    Behind(LegId),
 }
 
 /// The session's side of the frame flag.
@@ -56,12 +75,16 @@ impl Frames {
         FrameReporter(self.0.clone())
     }
 
-    /// Resolves with the leg of a frame reported since the last call.
-    pub async fn wait(&self) -> LegId {
+    /// Resolves with something reported since the last call.
+    pub async fn wait(&self) -> Report {
         loop {
+            let id = self.0.behind.swap(0, Ordering::AcqRel);
+            if id != 0 {
+                return Report::Behind(LegId(id));
+            }
             let id = self.0.seen.swap(0, Ordering::AcqRel);
             if id != 0 {
-                return LegId(id);
+                return Report::Shown(LegId(id));
             }
             self.0.notify.notified().await;
         }
@@ -124,6 +147,8 @@ struct Leg {
     /// WebRTC: when to ask for a keyframe again while waiting for the first frame.
     next_key: Option<Instant>,
     live: bool,
+    /// Started by the end of a pause, so the picture before it is still on the screen.
+    resumed: bool,
     last_frame: Instant,
     nudged: bool,
 }
@@ -209,6 +234,7 @@ impl Leg {
             offered,
             next_key: None,
             live: false,
+            resumed: false,
             last_frame: now,
             nudged: false,
         }
@@ -274,6 +300,10 @@ pub(super) struct Video {
     retry: Option<(Instant, StreamKind)>,
     /// Consecutive failed attempts, for the back-off.
     failures: u32,
+    /// Nobody can see the picture: no leg runs but WebRTC, which may be playing sound.
+    paused: bool,
+    /// The kind to start when the pause ends.
+    parked: Option<StreamKind>,
     /// Send the microphone on the WebRTC leg. Only `set_mic` sets it; every leg start except `restart` clears it.
     mic: bool,
     sink: SharedSink,
@@ -290,6 +320,8 @@ impl Video {
             leg: None,
             retry: None,
             failures: 0,
+            paused: false,
+            parked: None,
             mic: false,
             sink,
             emit,
@@ -303,6 +335,32 @@ impl Video {
         self.policy.set_mode(mode);
         self.failures = 0;
         self.mic = false;
+    }
+
+    /// Pauses or resumes while no connection runs; it applies to the next one.
+    pub fn note_paused(&mut self, on: bool) {
+        self.paused = on;
+    }
+
+    /// Pauses: stops the running leg, and lets none start but WebRTC. Or resumes: starts the leg that was stopped
+    /// or held back. A pause is not a failure, and the picture before it counts as live (see `live`).
+    pub async fn set_paused(&mut self, on: bool, env: &LegEnv) {
+        if self.paused == on {
+            return;
+        }
+        self.paused = on;
+        tracing::info!("video {}", if on { "paused" } else { "resumed" });
+        if on {
+            if let Some(kind) = self.leg.as_ref().map(|l| l.kind).filter(|k| *k != StreamKind::WebRtc) {
+                self.stop().await;
+                self.parked = Some(kind);
+            }
+        } else if let Some(kind) = self.parked.take() {
+            self.start(kind, env);
+            if let Some(leg) = &mut self.leg {
+                leg.resumed = true;
+            }
+        }
     }
 
     /// A new connection starts: failures of the previous one don't count (Auto keeps its sticky kind).
@@ -328,13 +386,14 @@ impl Video {
     /// Stops the running leg for a streamer reset and starts the same kind again after `delay`, through the
     /// retry slot (so `on_timer` starts it, with the mic off and the sound setting of that moment). Invariants:
     /// - the kind is read before `stop()`, which clears a pending retry: the running leg's kind, else the pending
-    ///   retry's kind;
+    ///   retry's kind, else the kind a pause holds back;
     /// - not a failure: the failure count and the policy's are zeroed, no `StreamFailed` is emitted, and Auto
     ///   keeps its kind;
     /// - the sink's `end_leg` is called exactly once for the stopped leg, through `stop()`;
-    /// - with no leg running and no retry pending it does nothing.
+    /// - with none of these it does nothing.
     pub async fn restart_after(&mut self, delay: Duration) {
-        let Some(kind) = self.leg.as_ref().map(|l| l.kind).or(self.retry.map(|(_, k)| k)) else { return };
+        let running = self.leg.as_ref().map(|l| l.kind);
+        let Some(kind) = running.or(self.retry.map(|(_, k)| k)).or(self.parked) else { return };
         self.stop().await;
         self.failures = 0;
         self.policy.reset_failures();
@@ -372,8 +431,9 @@ impl Video {
         self.offer_wake.clone()
     }
 
+    /// Whether there is a picture: the leg delivers frames, or it is paused, or it starts again after a pause.
     pub fn live(&self) -> bool {
-        self.leg.as_ref().is_some_and(|l| l.live)
+        self.parked.is_some() || self.leg.as_ref().is_some_and(|l| l.live || l.resumed)
     }
 
     /// Starts the leg the policy picks for a fresh connection (or after a mode change).
@@ -402,18 +462,24 @@ impl Video {
         self.start_with_mic(kind, env);
     }
 
-    /// Starts a leg that keeps the current mic flag.
+    /// Starts a leg that keeps the current mic flag, or holds it back until a pause ends.
     fn start_with_mic(&mut self, kind: StreamKind, env: &LegEnv) {
+        if self.paused && kind != StreamKind::WebRtc {
+            self.parked = Some(kind);
+            return;
+        }
         let id = LegId::next();
         self.sink.begin_leg(kind, id);
         (self.emit)(SessionEvent::StreamStarting { kind, leg: id, mic: self.mic });
         self.leg = Some(Leg::spawn(id, kind, env, self.mic, &self.sink, &self.emit, &self.offer_wake));
     }
 
-    /// Stops the running leg and cancels a pending retry. The sink is told the leg ended (`end_leg`), so what
-    /// it holds for the leg goes now, not when a next leg starts (there may be none: a reconnect, a retry wait).
+    /// Stops the running leg and cancels a pending retry or one held back by a pause. The sink is told the leg ended
+    /// (`end_leg`), so what it holds for the leg goes now, not when a next leg starts (there may be none: a
+    /// reconnect, a retry wait).
     pub async fn stop(&mut self) {
         self.retry = None;
+        self.parked = None;
         if let Some(leg) = self.leg.take() {
             self.sink.end_leg(leg.id);
             leg.stop().await;
@@ -431,13 +497,13 @@ impl Video {
         (kind, r.unwrap_or_else(|e| Err(Error::Unreachable(e.to_string()))))
     }
 
-    /// A frame of leg `id` was reported. Returns true when this made the current leg live.
-    pub fn on_frame(&mut self, id: LegId) -> bool {
-        let Some(leg) = self.leg.as_mut().filter(|l| l.id == id) else { return false };
+    /// A frame of leg `id` was reported.
+    pub fn on_frame(&mut self, id: LegId) {
+        let Some(leg) = self.leg.as_mut().filter(|l| l.id == id) else { return };
         leg.last_frame = Instant::now();
         leg.nudged = false;
         if leg.live {
-            return false;
+            return;
         }
         leg.live = true;
         leg.next_key = None;
@@ -446,7 +512,13 @@ impl Video {
         self.failures = 0;
         tracing::info!("stream {}", kind.label());
         (self.emit)(SessionEvent::StreamActive(kind));
-        true
+    }
+
+    /// The viewer waits for a keyframe of leg `id`.
+    pub fn on_behind(&self, id: LegId) {
+        if let Some(leg) = self.leg.as_ref().filter(|l| l.id == id) {
+            leg.keyframe();
+        }
     }
 
     /// The video source came back: a leg still waiting for its first frame gets a fresh start timeout.

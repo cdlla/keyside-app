@@ -152,6 +152,7 @@ struct Shared {
     jpegs: Vec<Vec<u8>>,
     mjpeg_content_length: bool,
     mjpeg_clients: AtomicUsize,
+    media_clients: AtomicUsize,
     state_tx: tokio::sync::broadcast::Sender<String>,
     janus: JanusState,
     /// When set, no video frames are sent on any stream.
@@ -453,7 +454,10 @@ async fn ws_media(State(sh): State<Arc<Shared>>, headers: HeaderMap, ws: WebSock
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let mut drop_rx = sh.drop_tx.subscribe();
+    sh.media_clients.fetch_add(1, Ordering::SeqCst);
+    let guard = MediaGuard(sh.clone());
     ws.on_upgrade(move |mut socket: WebSocket| async move {
+        let _guard = guard;
         let announce = if sh.offer_h264 {
             r#"{"event_type":"media","event":{"video":{"h264":{"profile_level_id":"42E01F"},"jpeg":{}}}}"#
         } else {
@@ -548,6 +552,14 @@ fn load_jpegs() -> anyhow::Result<Vec<Vec<u8>>> {
     paths.sort();
     anyhow::ensure!(!paths.is_empty(), "no testdata/mjpeg/*.jpg");
     Ok(paths.iter().map(std::fs::read).collect::<Result<_, _>>()?)
+}
+
+struct MediaGuard(Arc<Shared>);
+
+impl Drop for MediaGuard {
+    fn drop(&mut self) {
+        self.0.media_clients.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 struct MjpegGuard(Arc<Shared>);
@@ -671,6 +683,7 @@ impl FakeKvmd {
             },
             mjpeg_content_length: opts.mjpeg_content_length,
             mjpeg_clients: AtomicUsize::new(0),
+            media_clients: AtomicUsize::new(0),
             state_tx: tokio::sync::broadcast::channel(16).0,
             janus: JanusState {
                 opts: opts.janus.clone(),
@@ -738,6 +751,11 @@ impl FakeKvmd {
     /// Raw query string of every `/api/ws` connection so far.
     pub fn ws_queries(&self) -> Vec<String> {
         self.shared.ws_queries.lock().unwrap().clone()
+    }
+
+    /// Number of connected `/api/media/ws` clients.
+    pub fn media_clients(&self) -> usize {
+        self.shared.media_clients.load(Ordering::SeqCst)
     }
 
     /// Number of `/streamer/stream` responses currently open.

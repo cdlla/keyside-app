@@ -9,6 +9,7 @@ pub mod device;
 pub mod dialogs;
 pub mod drive;
 pub mod gpio;
+pub mod hidden;
 pub mod icons;
 pub mod input;
 pub mod keys;

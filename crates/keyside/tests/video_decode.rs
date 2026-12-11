@@ -314,6 +314,38 @@ fn a_slow_screen_skips_to_a_newer_h264_keyframe() {
 }
 
 #[test]
+fn a_slow_screen_asks_for_the_keyframe_it_waits_for() {
+    init().unwrap();
+    let (p, shown) = slow(Duration::from_millis(20));
+    let asked: Arc<Mutex<Vec<LegId>>> = Arc::default();
+    let a = asked.clone();
+    p.set_behind_probe(move |leg| a.lock().unwrap().push(leg));
+    let leg = LegId::for_test(7);
+    p.set_branch(StreamKind::Direct, leg).unwrap();
+    let pusher = p.frame_pusher();
+    let clip = split_access_units(&std::fs::read(fake_kvmd::testdata("clip-240p.h264")).unwrap());
+    let delta = clip.iter().find(|au| !au.key).unwrap();
+    pusher.push(true, clip[0].data.clone());
+    wait_for("a frame", || !shown.lock().unwrap().is_empty());
+    assert!(asked.lock().unwrap().is_empty(), "nothing to ask for yet");
+    // Much more than may wait, and then silence, as on a still screen.
+    for _ in 0..200 {
+        pusher.push(false, delta.data.clone());
+    }
+    settle(&shown);
+    assert_eq!(*asked.lock().unwrap(), [leg], "asked once, when there was nothing left to show");
+    // The keyframe it asked for.
+    let before = shown.lock().unwrap().len();
+    pusher.push(true, clip[0].data.clone());
+    wait_for("the keyframe", || shown.lock().unwrap().len() > before);
+    // Nothing more to ask for.
+    pusher.push(false, delta.data.clone());
+    settle(&shown);
+    assert_eq!(asked.lock().unwrap().len(), 1);
+    p.stop();
+}
+
+#[test]
 fn local_support_reports_jpegdec() {
     init().unwrap();
     assert_eq!(local_support().mjpeg, gst::ElementFactory::find("jpegdec").is_some());

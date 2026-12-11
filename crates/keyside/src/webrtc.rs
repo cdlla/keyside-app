@@ -132,8 +132,12 @@ pub(crate) struct Peer {
 
 /// The branch's elements, source first: `webrtcbin`, then `rtph264depay ! h264parse ! queue ! decoder` linked
 /// together. `webrtcbin`'s pads are handled as they appear (see [`Peer::on_pad`]): H.264 goes to the
-/// depayloader, Opus to a playback bin, anything else to a fakesink.
-pub(crate) fn build(decoder: &str, audio: BranchAudio) -> Result<(Arc<Peer>, Vec<gst::Element>)> {
+/// depayloader, Opus to a playback bin, anything else to a fakesink. `ask` asks the device for a keyframe.
+pub(crate) fn build(
+    decoder: &str,
+    audio: BranchAudio,
+    ask: impl Fn() + Send + Sync + 'static,
+) -> Result<(Arc<Peer>, Vec<gst::Element>)> {
     let missing = |_| anyhow!("needs GStreamer WebRTC plugins (libnice)");
     let webrtcbin = gst::ElementFactory::make("webrtcbin")
         .property_from_str("bundle-policy", "max-bundle")
@@ -141,7 +145,7 @@ pub(crate) fn build(decoder: &str, audio: BranchAudio) -> Result<(Arc<Peer>, Vec
         .map_err(missing)?;
     let depay = gst::ElementFactory::make("rtph264depay").build().map_err(missing)?;
     let parse = gst::ElementFactory::make("h264parse").build()?;
-    let queue = backlog::recent_h264()?;
+    let queue = backlog::recent_h264(ask)?;
     let decoder = gst::ElementFactory::make(decoder).build()?;
     let depay_sink = depay.static_pad("sink").ok_or_else(|| anyhow!("rtph264depay has no sink pad"))?;
     let peer = Arc::new(Peer {
@@ -583,7 +587,7 @@ pub(crate) mod tests {
         let faults = Arc::new(Mutex::new(Vec::new()));
         let seen = faults.clone();
         let audio = BranchAudio { io, muted: Arc::default(), faults: Arc::new(move |f| seen.lock().unwrap().push(f)) };
-        let (peer, elements) = build(&decoder, audio).unwrap();
+        let (peer, elements) = build(&decoder, audio, || ()).unwrap();
         let pipeline = gst::Pipeline::new();
         pipeline.add_many(&elements).unwrap();
         pipeline.set_state(gst::State::Playing).unwrap();

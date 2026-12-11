@@ -90,6 +90,13 @@ impl ReportingSink {
         }
     }
 
+    /// Reports that the viewer fell behind on `leg`, current or not.
+    pub fn behind_leg(&self, leg: LegId) {
+        if let Some(r) = &self.0.lock().unwrap().0 {
+            r.behind(leg);
+        }
+    }
+
     /// Reports a frame of `leg`, current or not.
     pub fn seen_leg(&self, leg: LegId) {
         if let Some(r) = &self.0.lock().unwrap().0 {

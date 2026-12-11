@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
 
 pub use self::video::FrameReporter;
-use self::video::{Frames, LegEnv, SharedSink, Video};
+use self::video::{Frames, LegEnv, Report, SharedSink, Video};
 use crate::Error;
 use crate::auth::{AuthToken, Credentials, login};
 use crate::device::{self, DeviceCall, UploadProgress, UploadRequest, query_escape, reply_error};
@@ -193,6 +193,7 @@ impl Drop for UploadCancel {
 enum Cmd {
     Keyframe,
     SetStream(StreamMode),
+    SetPaused(bool),
     WebRtc(LegId, WebRtcCtl),
     WebRtcFailed(LegId, String),
     SetAudio(bool),
@@ -214,6 +215,7 @@ fn fail(cmd: Cmd, e: Error) {
         Cmd::ResetStreamer(done) => done(Err(e)),
         Cmd::Keyframe
         | Cmd::SetStream(_)
+        | Cmd::SetPaused(_)
         | Cmd::WebRtc(..)
         | Cmd::WebRtcFailed(..)
         | Cmd::SetAudio(_)
@@ -221,13 +223,14 @@ fn fail(cmd: Cmd, e: Error) {
     }
 }
 
-/// Applies a command received while no connection runs: only a stream change and the sound setting (`audio`, the
-/// session's `SessionConfig::audio`) matter then. Keyframe, WebRTC and mic commands are dropped on purpose: they
-/// belong to a leg that no longer exists, and the next connection starts with the mic off. Prints, device calls,
-/// streamer resets, snapshots and uploads fail at once.
+/// Applies a command received while no connection runs: only a stream change, a pause and the sound setting
+/// (`audio`, the session's `SessionConfig::audio`) matter then. Keyframe, WebRTC and mic commands are dropped on
+/// purpose: they belong to a leg that no longer exists, and the next connection starts with the mic off. Prints,
+/// device calls, streamer resets, snapshots and uploads fail at once.
 fn absorb(video: &mut Video, audio: &mut bool, cmd: Cmd) {
     match cmd {
         Cmd::SetStream(mode) => video.set_mode(mode),
+        Cmd::SetPaused(on) => video.note_paused(on),
         Cmd::SetAudio(on) => {
             tracing::info!("sound {}", if on { "on" } else { "off" });
             *audio = on;
@@ -283,6 +286,14 @@ impl SessionHandle {
 
     pub fn request_keyframe(&self) {
         let _ = self.cmds.send(Cmd::Keyframe);
+    }
+
+    /// Pauses the video while nobody can see it, until `set_paused(false)`: the Direct or MJPEG leg stops, so the
+    /// device has nothing to send and old frames can't pile up, and a fresh one starts afterwards. A WebRTC leg goes
+    /// on, since it may be playing sound. Kept across reconnects. The status stays `Live`, and input is not
+    /// interrupted.
+    pub fn set_paused(&self, on: bool) {
+        let _ = self.cmds.send(Cmd::SetPaused(on));
     }
 
     /// Switches the stream: stops the current leg and starts one for `mode`. Input is not interrupted.
@@ -726,6 +737,7 @@ impl Supervisor {
                 Some(cmd) = self.cmds.recv() => match cmd {
                     Cmd::Keyframe => video.keyframe(),
                     Cmd::SetStream(mode) => video.set_stream(mode, &env).await,
+                    Cmd::SetPaused(on) => video.set_paused(on, &env).await,
                     Cmd::WebRtc(leg, msg) => video.webrtc(leg, msg),
                     // Same value: no restart, so no blink.
                     Cmd::SetAudio(on) if on == env.audio => tracing::debug!("sound unchanged"),
@@ -772,11 +784,10 @@ impl Supervisor {
                         video.webrtc_failed(leg, reason, alive, &env).await;
                     }
                 },
-                leg = frames.wait() => {
-                    if video.on_frame(leg) {
-                        live_since.get_or_insert_with(Instant::now);
-                    }
-                }
+                report = frames.wait() => match report {
+                    Report::Shown(leg) => video.on_frame(leg),
+                    Report::Behind(leg) => video.on_behind(leg),
+                },
                 () = offer_wake.notified() => {}
                 () = sleep_until(video.deadline(st.no_signal)) => {
                     // Pongs already queued count: the timer may fire while they wait in the channel.
@@ -799,6 +810,9 @@ impl Supervisor {
                     }
                 },
                 Some(ev) = kvmd_rx.recv() => st.apply(ev, video, emit),
+            }
+            if video.live() {
+                live_since.get_or_insert_with(Instant::now);
             }
             let want = if st.no_signal {
                 Some(SessionStatus::NoSignal)
