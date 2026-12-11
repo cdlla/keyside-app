@@ -16,6 +16,8 @@ use kvmd_client::hid::event::MouseButton;
 
 /// How far one finger moves before it drags.
 pub const SLOP: f64 = 10.0;
+/// How long a moving finger waits for a second one before it drags: fingers don't land at the same time.
+pub const SETTLE: Duration = Duration::from_millis(80);
 /// How long a still finger is held for a right click.
 pub const HOLD: Duration = Duration::from_millis(500);
 /// A tap this soon after the last one, and within [`DOUBLE_TAP_PX`] of it, lands on the same spot: fingers are less
@@ -98,10 +100,12 @@ impl Finger {
 enum Gesture {
     /// No finger is down.
     Idle,
-    /// One finger is down and may still become a tap, a drag or a hold. `anchor` is where it would click.
+    /// One finger is down and may still become a tap, a drag or a hold. `anchor` is where a tap would click. Once it
+    /// has `moved`, it drags as soon as a second finger is no longer to be expected.
     Pending {
         anchor: Point,
         since: Instant,
+        moved: bool,
     },
     /// This finger drags with the left button held.
     Drag {
@@ -158,7 +162,7 @@ impl Touch {
         self.fingers.push(Finger { id, start: at, at, seen: now });
         match (self.fingers.len(), self.gesture) {
             (1, _) if swallow() => self.gesture = Gesture::Done,
-            (1, _) => self.gesture = Gesture::Pending { anchor: self.anchor(at, now), since: now },
+            (1, _) => self.gesture = Gesture::Pending { anchor: self.anchor(at, now), since: now, moved: false },
             (2, Gesture::Pending { .. }) => {
                 self.last_tap = None;
                 for f in &mut self.fingers {
@@ -182,14 +186,9 @@ impl Touch {
         finger.seen = now;
         let travel = finger.travel();
         match self.gesture {
-            Gesture::Pending { anchor, .. } if travel >= SLOP => {
-                self.last_tap = None;
-                self.gesture = Gesture::Drag { finger: id };
-                out.extend([
-                    TouchAction::MoveTo(anchor),
-                    TouchAction::Press(MouseButton::Left),
-                    TouchAction::MoveTo(at),
-                ]);
+            Gesture::Pending { anchor, since, .. } if travel >= SLOP => {
+                self.gesture = Gesture::Pending { anchor, since, moved: true };
+                out.extend(self.poll(now));
             }
             Gesture::Drag { finger } if finger == id => out.push(TouchAction::MoveTo(at)),
             Gesture::Pair { zoomed } => out.extend(self.decide(zoomed)),
@@ -205,8 +204,10 @@ impl Touch {
     pub fn end(&mut self, id: FingerId, now: Instant) -> Vec<TouchAction> {
         let mut out = self.poll(now);
         let Some(i) = self.fingers.iter().position(|f| f.id == id) else { return out };
-        self.fingers.remove(i);
+        let finger = self.fingers.remove(i);
         match self.gesture {
+            // A flick, over before it became a drag.
+            Gesture::Pending { moved: true, .. } => out.extend(self.drag(finger)),
             Gesture::Pending { anchor, .. } => {
                 self.last_tap = Some((anchor, now));
                 out.extend([
@@ -232,29 +233,38 @@ impl Touch {
         self.give_up()
     }
 
-    /// Does what is due at `now`: the right click of a hold.
+    /// Does what is due at `now`: starts a drag, or clicks right for a hold.
     #[must_use]
     pub fn poll(&mut self, now: Instant) -> Vec<TouchAction> {
+        let (Some(deadline), Some(&finger)) = (self.deadline(), self.fingers.first()) else { return Vec::new() };
         match self.gesture {
-            Gesture::Pending { anchor, since } if now >= since + HOLD => {
+            _ if now < deadline => Vec::new(),
+            Gesture::Pending { moved: true, .. } => self.drag(finger).into(),
+            _ => {
                 self.last_tap = None;
                 self.gesture = Gesture::Done;
                 vec![
-                    TouchAction::MoveTo(anchor),
+                    TouchAction::MoveTo(finger.start),
                     TouchAction::Press(MouseButton::Right),
                     TouchAction::Release(MouseButton::Right),
                 ]
             }
-            _ => Vec::new(),
         }
     }
 
     /// When to call [`Touch::poll`] next.
     pub fn deadline(&self) -> Option<Instant> {
         match self.gesture {
-            Gesture::Pending { since, .. } => Some(since + HOLD),
+            Gesture::Pending { since, moved, .. } => Some(since + if moved { SETTLE } else { HOLD }),
             _ => None,
         }
+    }
+
+    /// Takes hold of what is where `finger` came down.
+    fn drag(&mut self, finger: Finger) -> [TouchAction; 3] {
+        self.last_tap = None;
+        self.gesture = Gesture::Drag { finger: finger.id };
+        [TouchAction::MoveTo(finger.start), TouchAction::Press(MouseButton::Left), TouchAction::MoveTo(finger.at)]
     }
 
     /// Forgets the fingers whose end was never reported, given that finger `id` comes down now.
@@ -393,6 +403,7 @@ mod tests {
     fn a_drag_starts_where_the_finger_came_down() {
         let mut r = Rig::new();
         assert_eq!(r.down(1, 50.0, 60.0), []);
+        assert_eq!(r.wait(100), []);
         assert_eq!(r.to(1, 62.0, 60.0), [MoveTo(Point::new(50.0, 60.0)), Press(Left), MoveTo(Point::new(62.0, 60.0))]);
         assert_eq!(r.to(1, 90.0, 60.0), [MoveTo(Point::new(90.0, 60.0))]);
         assert_eq!(r.wait(2000), [], "resting during a drag is no hold");
@@ -431,6 +442,63 @@ mod tests {
         assert_eq!(r.tap(200.0, 60.0), click(Left, 200.0, 60.0), "elsewhere is a new tap");
         r.wait(600);
         assert_eq!(r.tap(205.0, 60.0), click(Left, 205.0, 60.0), "later is a new tap");
+    }
+
+    #[test]
+    fn a_drag_or_hold_soon_after_a_tap_starts_under_the_finger() {
+        let mut r = Rig::new();
+        r.tap(50.0, 60.0);
+        r.wait(150);
+        let _ = r.down(1, 75.0, 60.0);
+        r.wait(100);
+        assert_eq!(r.to(1, 95.0, 60.0)[0], MoveTo(Point::new(75.0, 60.0)));
+        r.up(1);
+        r.tap(50.0, 60.0);
+        r.wait(150);
+        let _ = r.down(1, 75.0, 60.0);
+        assert_eq!(r.wait(500), click(Right, 75.0, 60.0));
+    }
+
+    #[test]
+    fn fingers_landing_apart_while_moving_never_drag() {
+        // Three fingers of a swipe come down 25 ms apart, the first ones already on their way.
+        let mut r = Rig::new();
+        let mut out = r.down(1, 100.0, 300.0);
+        out.extend(r.to(1, 100.0, 288.0));
+        out.extend(r.to(1, 100.0, 276.0));
+        out.extend(r.down(2, 200.0, 280.0));
+        out.extend(r.to(1, 100.0, 264.0));
+        out.extend(r.to(2, 200.0, 270.0));
+        out.extend(r.down(3, 300.0, 270.0));
+        for id in 1..=3 {
+            out.extend(r.to(id, 100.0, 10.0));
+            out.extend(r.up(id));
+        }
+        assert!(!out.iter().any(|a| matches!(a, Press(_) | Release(_) | Wheel { .. })), "{out:?}");
+    }
+
+    #[test]
+    fn a_drag_waits_for_a_second_finger_but_not_for_long() {
+        let mut r = Rig::new();
+        let _ = r.down(1, 50.0, 60.0);
+        assert_eq!(r.to(1, 70.0, 60.0), []);
+        assert_eq!(r.touch.deadline(), Some(r.now - Duration::from_millis(10) + SETTLE));
+        assert_eq!(
+            r.wait(SETTLE.as_millis() as u64),
+            [MoveTo(Point::new(50.0, 60.0)), Press(Left), MoveTo(Point::new(70.0, 60.0))]
+        );
+        assert_eq!(r.up(1), [Release(Left)]);
+    }
+
+    #[test]
+    fn a_quick_flick_of_one_finger_is_a_drag() {
+        let mut r = Rig::new();
+        let _ = r.down(1, 50.0, 60.0);
+        let _ = r.to(1, 150.0, 60.0);
+        assert_eq!(
+            r.up(1),
+            [MoveTo(Point::new(50.0, 60.0)), Press(Left), MoveTo(Point::new(150.0, 60.0)), Release(Left)]
+        );
     }
 
     #[test]
@@ -529,6 +597,7 @@ mod tests {
     fn a_drag_survives_a_second_finger_but_not_a_third() {
         let mut r = Rig::new();
         let _ = r.down(1, 100.0, 300.0);
+        r.wait(100);
         let _ = r.to(1, 150.0, 300.0);
         assert_eq!(r.down(2, 400.0, 300.0), []);
         assert_eq!(r.to(2, 500.0, 300.0), []);
@@ -546,6 +615,7 @@ mod tests {
         assert_eq!(r.touch.reset(), []);
         assert_eq!(r.up(1), [], "the lift that follows is no tap");
         let _ = r.down(1, 100.0, 300.0);
+        r.wait(100);
         let _ = r.to(1, 150.0, 300.0);
         assert_eq!(r.touch.reset(), [Release(Left)]);
         assert_eq!(r.to(1, 170.0, 300.0), []);
@@ -555,6 +625,7 @@ mod tests {
     fn a_finger_whose_lift_was_lost_comes_back() {
         let mut r = Rig::new();
         let _ = r.down(1, 100.0, 300.0);
+        r.wait(100);
         let _ = r.to(1, 150.0, 300.0);
         // GNOME took the fingers over and said nothing. The next finger gets the same id.
         assert_eq!(r.down(1, 20.0, 20.0), [Release(Left)]);

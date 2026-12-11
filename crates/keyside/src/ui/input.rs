@@ -305,6 +305,8 @@ impl TouchInput {
     /// tapped-open bar, or the bar is in use.
     fn swallows(&self) -> bool {
         self.viewer.window().note_touch();
+        // GTK tells the bar that a touch on it is the pointer arriving, but not that a later touch is elsewhere.
+        self.viewer.window().pointer_on_picture();
         if stops_macro(self.viewer.macro_playing(), true) {
             self.viewer.stop_macro();
             return true;
