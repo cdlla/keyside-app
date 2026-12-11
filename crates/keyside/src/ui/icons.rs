@@ -26,9 +26,10 @@ pub const SPEAKER_MUTED: &str = "pikvm-speaker-muted-symbolic";
 pub const MIC: &str = "pikvm-mic-symbolic";
 pub const ADD: &str = "pikvm-add-symbolic";
 pub const MORE: &str = "pikvm-more-symbolic";
+pub const TOUCHPAD: &str = "pikvm-touchpad-symbolic";
 
 /// Every icon above, for the tests.
-pub const ALL: [&str; 18] = [
+pub const ALL: [&str; 19] = [
     SYSTEM,
     KEYS,
     TEXT,
@@ -47,6 +48,7 @@ pub const ALL: [&str; 18] = [
     MIC,
     ADD,
     MORE,
+    TOUCHPAD,
 ];
 
 /// The app icon's name (the app ID), bundled under `icons/scalable/apps`.

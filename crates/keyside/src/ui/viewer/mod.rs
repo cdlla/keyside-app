@@ -118,6 +118,9 @@ pub struct Viewer {
     pub(crate) drive_dialog: RefCell<Weak<DriveDialog>>,
     /// Held keys and buttons; shared with the input controllers.
     pub(crate) tracker: Rc<RefCell<PressedTracker>>,
+    /// Where the remote pointer was last sent, in kvmd's absolute range; the middle of the screen before that. The
+    /// PiKVM can't tell where it is, so another client may have moved it since.
+    pointer: Cell<(i16, i16)>,
     bar_use: Cell<BarUse>,
     /// The macro playing, if any.
     playback: RefCell<Playback>,
@@ -204,6 +207,7 @@ impl Viewer {
             settings_dialog: RefCell::new(Weak::new()),
             drive_dialog: RefCell::new(Weak::new()),
             tracker: Rc::new(RefCell::new(PressedTracker::new())),
+            pointer: Cell::new((0, 0)),
             bar_use: Cell::new(BarUse::default()),
             playback: RefCell::default(),
             macro_timer: RefCell::new(None),
@@ -581,6 +585,9 @@ impl Viewer {
 
     pub fn send(&self, ev: InputEvent) {
         if let Some(s) = self.session.borrow().as_ref() {
+            if let InputEvent::MoveAbs { x, y } = ev {
+                self.pointer.set((x, y));
+            }
             s.send(ev);
         }
     }
@@ -610,6 +617,11 @@ impl Viewer {
         if BarUse::entering_use(self.bar_use.replace(u), u) {
             self.release_held();
         }
+    }
+
+    /// Where the remote pointer was last sent, in kvmd's absolute range.
+    pub(crate) fn pointer(&self) -> (i16, i16) {
+        self.pointer.get()
     }
 
     pub fn bar_use(&self) -> BarUse {
@@ -671,6 +683,7 @@ pub mod widget_checks {
             shortcuts: vec![],
             macros: vec![],
             play_audio: false,
+            touchpad: false,
             paste_keymap: None,
         }
     }

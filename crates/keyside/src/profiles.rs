@@ -88,6 +88,9 @@ pub struct Profile {
     /// Play the device's sound over WebRTC (System → Play sound). Off unless the user turns it on.
     #[serde(default)]
     pub play_audio: bool,
+    /// Use a touchscreen as a touchpad for the remote pointer.
+    #[serde(default)]
+    pub touchpad: bool,
     /// kvmd keymap for Paste and Type text; `None` = the PiKVM's default.
     #[serde(default)]
     pub paste_keymap: Option<String>,
@@ -328,6 +331,7 @@ mod tests {
             shortcuts: vec![],
             macros: vec![],
             play_audio: false,
+            touchpad: false,
             paste_keymap: None,
         }
     }
@@ -420,6 +424,19 @@ mod tests {
         let mut q = p("work");
         q.play_audio = true;
         // A saved shortcut is a TOML table after the plain keys: the flag must still save and load with it.
+        q.shortcuts = vec![SavedShortcut { name: "Copy".into(), keys: vec!["ControlLeft".into(), "KeyC".into()] }];
+        s.upsert(&q).unwrap();
+        assert_eq!(s.get("work").unwrap(), Some(q));
+    }
+
+    #[test]
+    fn touchpad_defaults_off_and_round_trips() {
+        let f: ProfilesFile = toml::from_str("[[profile]]\nname = \"a\"\nhost = \"h\"\nuser = \"u\"\n").unwrap();
+        assert!(!f.profiles[0].touchpad);
+        let d = tempfile::tempdir().unwrap();
+        let s = ProfileStore::new(d.path().join("p.toml"));
+        let mut q = p("work");
+        q.touchpad = true;
         q.shortcuts = vec![SavedShortcut { name: "Copy".into(), keys: vec!["ControlLeft".into(), "KeyC".into()] }];
         s.upsert(&q).unwrap();
         assert_eq!(s.get("work").unwrap(), Some(q));

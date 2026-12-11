@@ -146,9 +146,10 @@ impl BarPlacement {
         }
     }
 
-    /// A touch has arrived: the tab is offered from now on.
+    /// A touch has arrived: the tab and the bar's touchpad toggle are offered from now on.
     fn touch_seen(self: &Rc<Self>) {
         if !self.touch.replace(true) {
+            self.bar.set_touchpad_visible(true);
             self.apply();
         }
     }
@@ -493,6 +494,7 @@ impl ViewerWindow {
             touch: Cell::new(seat_has_touch),
         });
         placement.place_tab(BarPosition::Top);
+        placement.bar.set_touchpad_visible(seat_has_touch);
         {
             let weak = Rc::downgrade(&placement);
             placement.tab.connect_clicked(move |_| {

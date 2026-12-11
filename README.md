@@ -110,11 +110,25 @@ On a touchscreen:
 | Pinch two fingers | Zoom your view, up to five times; the remote screen doesn't change |
 | Slide two fingers while zoomed in | Move around the zoomed view (pinch back out to scroll again) |
 
+**Touchpad mode.** For small targets, press the touchpad button on the [command bar](#command-bar). The whole screen then works like a laptop's touchpad: your finger moves the remote pointer from wherever it is, and a tap clicks there. Press the button again to go back. The choice is saved per profile.
+
+| Do this | To |
+|---|---|
+| Slide one finger | Move the pointer: slowly for precision, fast to cross the screen |
+| Tap | Left-click where the pointer is |
+| Tap twice | Double-click |
+| Tap, then slide straight away | Drag |
+| Tap with two fingers | Right-click |
+| Slide two fingers | Scroll |
+| Pinch two fingers | Zoom your view, which then follows the pointer |
+
+The PiKVM doesn't report where the remote pointer is. If something else has moved it, such as another viewer, it jumps back to where this one left it when you next slide your finger.
+
 Three or more fingers are left to your desktop. To type without a hardware keyboard, use Text → Type text… on the [command bar](#command-bar).
 
 ## Command bar
 
-A grey bar like the PiKVM web UI's holds the viewer's controls: the profile name, the stream kind with a status dot, the System, Keys and Text menus, the Power, Drive and GPIO menus (see [Device controls](#device-controls)), full screen and disconnect.
+A grey bar like the PiKVM web UI's holds the viewer's controls: the profile name, the stream kind with a status dot, the System, Keys and Text menus, the Power, Drive and GPIO menus (see [Device controls](#device-controls)), full screen and disconnect. With a touchscreen there is a [touchpad mode](#touch) button too.
 
 - **System:** the stream choice, Device settings…, Reset video stream, Save screenshot…, Bar position, Reconnect, Trust new certificate…, and Quit.
 - **Keys:** built-in combinations (Ctrl+Alt+Del, Ctrl+Alt+Backspace, Alt+Tab, Alt+F4, Super, Print Screen, Ctrl+Alt+F1…F12), your saved combinations and macros, and:
@@ -135,7 +149,7 @@ A grey bar like the PiKVM web UI's holds the viewer's controls: the profile name
 
 While the pointer is on the bar or one of its menus or dialogs is open, held keys and buttons are released on the remote machine, and the mouse isn't forwarded. Mouse movement and scrolling are forwarded only while the viewer is the active window.
 
-**Storage:** the bar position, the pin, saved combinations (`[[profile.shortcut]]`) and macros (`[[profile.macro]]`) are kept per profile in `profiles.toml`, in `keyside` under your user config directory (for example `~/.config/keyside/profiles.toml` on Linux), or in `$KEYSIDE_CONFIG_DIR` if that is set.
+**Storage:** the bar position, the pin, touchpad mode, saved combinations (`[[profile.shortcut]]`) and macros (`[[profile.macro]]`) are kept per profile in `profiles.toml`, in `keyside` under your user config directory (for example `~/.config/keyside/profiles.toml` on Linux), or in `$KEYSIDE_CONFIG_DIR` if that is set.
 
 ## Device controls
 

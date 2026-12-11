@@ -11,6 +11,8 @@ use crate::ui::touch::Point;
 
 /// The furthest the view zooms in.
 pub const MAX_SCALE: f64 = 5.0;
+/// How much of the view's size [`Zoom::showing`] keeps between a point and the view's edges.
+const SHOWING_MARGIN: f64 = 0.15;
 /// Ending a pinch below this goes back to the whole picture.
 pub const SNAP_SCALE: f64 = 1.1;
 
@@ -31,6 +33,11 @@ impl Zoom {
         self.scale > 1.0
     }
 
+    /// How many times as large as the whole picture's the view's details are.
+    pub fn scale(self) -> f64 {
+        self.scale
+    }
+
     /// What is under `from` goes under `to`, `factor` times as large, in a `w`×`h` view that the picture always
     /// fills.
     #[must_use]
@@ -45,6 +52,17 @@ impl Zoom {
     pub fn within(self, w: f64, h: f64) -> Zoom {
         let axis = |offset: f64, size: f64| offset.clamp(size * (1.0 - self.scale), 0.0);
         Zoom { scale: self.scale, x: axis(self.x, w), y: axis(self.y, h) }
+    }
+
+    /// Moved just enough for the point `p` of the unzoomed picture to show, well inside a `w`×`h` view unless the
+    /// picture ends there.
+    #[must_use]
+    pub fn showing(self, p: Point, w: f64, h: f64) -> Zoom {
+        let axis = |offset: f64, at: f64, size: f64| {
+            let margin = size * SHOWING_MARGIN;
+            offset.clamp(margin - at * self.scale, size - margin - at * self.scale)
+        };
+        Zoom { scale: self.scale, x: axis(self.x, p.x, w), y: axis(self.y, p.y, h) }.within(w, h)
     }
 
     /// At the end of a pinch: all the way out if it is nearly there.
@@ -141,6 +159,11 @@ impl ZoomView {
         self.set(self.zoom().pinched(from, to, factor, w, h));
     }
 
+    /// See [`Zoom::showing`].
+    pub fn show(&self, p: Point) {
+        self.set(self.zoom().showing(p, f64::from(self.bin.width()), f64::from(self.bin.height())));
+    }
+
     /// See [`Zoom::settled`].
     pub fn settle(&self) {
         self.set(self.zoom().settled());
@@ -234,6 +257,17 @@ mod tests {
         assert_eq!(z.settled(), Zoom::OUT);
         let z = Zoom::OUT.pinched(p(0.0, 0.0), p(0.0, 0.0), 1.5, W, H);
         assert_eq!(z.settled(), z);
+    }
+
+    #[test]
+    fn the_view_follows_a_point_only_as_far_as_it_must() {
+        let z = Zoom::OUT.pinched(p(0.0, 0.0), p(0.0, 0.0), 2.0, W, H);
+        assert_eq!(z.showing(p(100.0, 75.0), W, H), z, "in the middle of the view already");
+        let followed = z.showing(p(180.0, 75.0), W, H);
+        assert_eq!(followed.to_picture(p(W * 0.85, 150.0)), p(180.0, 75.0), "brought in from the right");
+        assert_eq!(z.showing(p(W, H), W, H).to_picture(p(W, H)), p(W, H), "up to the picture's corner");
+        assert_eq!(z.showing(p(0.0, 0.0), W, H), z);
+        assert_eq!(Zoom::OUT.showing(p(W, 0.0), W, H), Zoom::OUT, "the whole picture never moves");
     }
 
     #[test]

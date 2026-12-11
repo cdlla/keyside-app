@@ -7,6 +7,13 @@
 //! - Two fingers: scroll the remote machine, or pinch to zoom the local view. Once zoomed in, they move the view.
 //! - Three or more fingers belong to the system (GNOME's gestures): whatever was going on ends.
 //!
+//! In touchpad mode the fingers move the remote pointer instead of pointing at things:
+//!
+//! - One finger: moving it moves the pointer, a tap clicks left where the pointer is, and moving right after a tap
+//!   drags.
+//! - Two fingers: a tap clicks right, and they scroll or pinch as above. Zoomed in they still scroll, since the view
+//!   follows the pointer.
+//!
 //! A touch must never get stuck, and GTK doesn't always report the end of one (GNOME can take the fingers over).
 //! So a finger that comes down again under the same id, or wasn't heard from for [`STALE`], counts as lifted.
 
@@ -34,6 +41,20 @@ pub const PAIR_ALONE: f64 = 30.0;
 pub const SCROLL_STEP: f64 = 30.0;
 /// A finger not heard from for this long is taken for lifted when another one comes down.
 pub const STALE: Duration = Duration::from_secs(3);
+/// Touchpad: how far a finger moves before it moves the pointer. Until then it may still become a tap.
+pub const PAD_SLOP: f64 = 6.0;
+/// Touchpad: the longest tap.
+pub const TAP: Duration = Duration::from_millis(300);
+/// Touchpad: how long a tap holds the button down for a finger coming down again to drag with.
+pub const TAP_DRAG: Duration = Duration::from_millis(200);
+/// Touchpad: the pointer moves this many times as far as a finger moving at this speed (pixels per millisecond) or
+/// slower: short of the finger, for small targets.
+pub const PAD_SLOW: (f64, f64) = (0.6, 0.1);
+/// Touchpad: the same for this speed or faster: further than the finger, to cross the screen.
+pub const PAD_FAST: (f64, f64) = (2.0, 1.0);
+/// Touchpad: the shortest time between two reports of a finger. They can be handled in one go after a delay, which
+/// doesn't make the finger faster.
+const PAD_REPORT: Duration = Duration::from_millis(8);
 /// The smallest finger distance a pinch is measured from.
 const MIN_SPREAD: f64 = 20.0;
 
@@ -65,6 +86,11 @@ impl Point {
 pub enum TouchAction {
     /// Move the remote pointer to this point of the view.
     MoveTo(Point),
+    /// Move the remote pointer this far from where it is.
+    MoveBy {
+        dx: f64,
+        dy: f64,
+    },
     Press(MouseButton),
     Release(MouseButton),
     /// Turn the remote wheel, in whole notches with kvmd's signs (`dy` -1 scrolls down).
@@ -98,7 +124,7 @@ impl Finger {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Gesture {
-    /// No finger is down.
+    /// No finger is down, and nothing is held.
     Idle,
     /// One finger is down and may still become a tap, a drag or a hold. `anchor` is where a tap would click. Once it
     /// has `moved`, it drags as soon as a second finger is no longer to be expected.
@@ -114,6 +140,7 @@ enum Gesture {
     /// Two fingers are down and haven't moved enough to tell what they do.
     Pair {
         zoomed: bool,
+        since: Instant,
     },
     Scroll {
         horizontal: bool,
@@ -124,12 +151,28 @@ enum Gesture {
         last: Point,
         spread: f64,
     },
+    /// Touchpad: no finger is down, and the last tap still holds the left button down.
+    Tapped {
+        until: Instant,
+    },
+    /// Touchpad: one finger is down and hasn't moved. `held`: the last tap still holds the left button down.
+    Rest {
+        since: Instant,
+        held: bool,
+    },
+    /// Touchpad: this finger moves the pointer, dragging if the left button is `held`. `speed` is the finger's.
+    Track {
+        finger: FingerId,
+        speed: f64,
+        held: bool,
+    },
     /// Nothing more until every finger has lifted.
     Done,
 }
 
 #[derive(Debug)]
 pub struct Touch {
+    touchpad: bool,
     fingers: Vec<Finger>,
     gesture: Gesture,
     /// Where and when the last tap clicked.
@@ -144,7 +187,18 @@ impl Default for Touch {
 
 impl Touch {
     pub fn new() -> Touch {
-        Touch { fingers: Vec::new(), gesture: Gesture::Idle, last_tap: None }
+        Touch { touchpad: false, fingers: Vec::new(), gesture: Gesture::Idle, last_tap: None }
+    }
+
+    /// Switches touchpad mode on or off, ending whatever was going on.
+    #[must_use]
+    pub fn set_touchpad(&mut self, on: bool) -> Vec<TouchAction> {
+        self.touchpad = on;
+        self.reset()
+    }
+
+    pub fn touchpad(&self) -> bool {
+        self.touchpad
     }
 
     /// A finger came down. `zoomed`: the local view is zoomed in. `swallow` is asked about the first finger only:
@@ -161,17 +215,23 @@ impl Touch {
         let mut out = self.drop_lost(id, now);
         self.fingers.push(Finger { id, start: at, at, seen: now });
         match (self.fingers.len(), self.gesture) {
-            (1, _) if swallow() => self.gesture = Gesture::Done,
+            (1, _) if swallow() => out.extend(self.give_up()),
+            (1, Gesture::Tapped { until }) if now < until => self.gesture = Gesture::Rest { since: now, held: true },
+            (1, _) if self.touchpad => {
+                out.extend(self.give_up());
+                self.gesture = Gesture::Rest { since: now, held: false };
+            }
             (1, _) => self.gesture = Gesture::Pending { anchor: self.anchor(at, now), since: now, moved: false },
-            (2, Gesture::Pending { .. }) => {
+            (2, Gesture::Pending { .. } | Gesture::Rest { .. } | Gesture::Track { held: false, .. }) => {
+                out.extend(self.give_up());
                 self.last_tap = None;
                 for f in &mut self.fingers {
                     f.start = f.at;
                 }
-                self.gesture = Gesture::Pair { zoomed };
+                self.gesture = Gesture::Pair { zoomed: zoomed && !self.touchpad, since: now };
             }
             // A stray second finger doesn't end a drag.
-            (2, Gesture::Drag { .. }) => {}
+            (2, Gesture::Drag { .. } | Gesture::Track { .. }) => {}
             _ => out.extend(self.give_up()),
         }
         out
@@ -182,6 +242,7 @@ impl Touch {
     pub fn update(&mut self, id: FingerId, at: Point, now: Instant) -> Vec<TouchAction> {
         let mut out = self.poll(now);
         let Some(finger) = self.fingers.iter_mut().find(|f| f.id == id) else { return out };
+        let (from, lasted) = (finger.at, now.saturating_duration_since(finger.seen));
         finger.at = at;
         finger.seen = now;
         let travel = finger.travel();
@@ -191,7 +252,16 @@ impl Touch {
                 out.extend(self.poll(now));
             }
             Gesture::Drag { finger } if finger == id => out.push(TouchAction::MoveTo(at)),
-            Gesture::Pair { zoomed } => out.extend(self.decide(zoomed)),
+            Gesture::Rest { held, .. } if travel >= PAD_SLOP => {
+                self.gesture = Gesture::Track { finger: id, speed: 0.0, held };
+                // From the edge of the slop, so that the pointer doesn't jump.
+                let start = finger.start;
+                let part = PAD_SLOP / travel;
+                let edge = Point::new(start.x + (at.x - start.x) * part, start.y + (at.y - start.y) * part);
+                out.extend(self.track(edge, at, lasted));
+            }
+            Gesture::Track { finger, .. } if finger == id => out.extend(self.track(from, at, lasted)),
+            Gesture::Pair { zoomed, .. } => out.extend(self.decide(zoomed)),
             Gesture::Scroll { .. } => out.extend(self.scroll()),
             Gesture::View { .. } => out.extend(self.view()),
             _ => {}
@@ -216,8 +286,20 @@ impl Touch {
                     TouchAction::Release(MouseButton::Left),
                 ]);
             }
+            Gesture::Rest { since, .. } => {
+                // This ends the click of a tap before this one, so that the two make a double click.
+                out.extend(self.give_up());
+                if now.saturating_duration_since(since) < TAP {
+                    out.push(TouchAction::Press(MouseButton::Left));
+                    self.gesture = Gesture::Tapped { until: now + TAP_DRAG };
+                }
+                return out;
+            }
+            Gesture::Pair { since, .. } if self.touchpad && now.saturating_duration_since(since) < TAP => {
+                out.extend([TouchAction::Press(MouseButton::Right), TouchAction::Release(MouseButton::Right)]);
+            }
             // The stray second finger of a drag.
-            Gesture::Drag { finger } if finger != id => return out,
+            Gesture::Drag { finger } | Gesture::Track { finger, .. } if finger != id => return out,
             _ => {}
         }
         out.extend(self.give_up());
@@ -233,14 +315,15 @@ impl Touch {
         self.give_up()
     }
 
-    /// Does what is due at `now`: starts a drag, or clicks right for a hold.
+    /// Does what is due at `now`: starts a drag, clicks right for a hold, or lets go of a tap.
     #[must_use]
     pub fn poll(&mut self, now: Instant) -> Vec<TouchAction> {
-        let (Some(deadline), Some(&finger)) = (self.deadline(), self.fingers.first()) else { return Vec::new() };
-        match self.gesture {
-            _ if now < deadline => Vec::new(),
-            Gesture::Pending { moved: true, .. } => self.drag(finger).into(),
-            _ => {
+        if self.deadline().is_none_or(|deadline| now < deadline) {
+            return Vec::new();
+        }
+        match (self.gesture, self.fingers.first()) {
+            (Gesture::Pending { moved: true, .. }, Some(&finger)) => self.drag(finger).into(),
+            (Gesture::Pending { .. }, Some(&finger)) => {
                 self.last_tap = None;
                 self.gesture = Gesture::Done;
                 vec![
@@ -249,6 +332,7 @@ impl Touch {
                     TouchAction::Release(MouseButton::Right),
                 ]
             }
+            _ => self.give_up(),
         }
     }
 
@@ -256,6 +340,7 @@ impl Touch {
     pub fn deadline(&self) -> Option<Instant> {
         match self.gesture {
             Gesture::Pending { since, moved, .. } => Some(since + if moved { SETTLE } else { HOLD }),
+            Gesture::Tapped { until } => Some(until),
             _ => None,
         }
     }
@@ -265,6 +350,17 @@ impl Touch {
         self.last_tap = None;
         self.gesture = Gesture::Drag { finger: finger.id };
         [TouchAction::MoveTo(finger.start), TouchAction::Press(MouseButton::Left), TouchAction::MoveTo(finger.at)]
+    }
+
+    /// Moves the pointer for a finger that went `from` one point `to` another in `lasted`.
+    fn track(&mut self, from: Point, to: Point, lasted: Duration) -> Option<TouchAction> {
+        let Gesture::Track { speed, .. } = &mut self.gesture else { return None };
+        let now = from.distance(to) / (lasted.max(PAD_REPORT).as_secs_f64() * 1000.0);
+        // Evened out, so that the pointer doesn't jerk.
+        *speed = (*speed + now) / 2.0;
+        let ((slow, from_speed), (fast, to_speed)) = (PAD_SLOW, PAD_FAST);
+        let gain = slow + (fast - slow) * ((*speed - from_speed) / (to_speed - from_speed)).clamp(0.0, 1.0);
+        (from != to).then_some(TouchAction::MoveBy { dx: (to.x - from.x) * gain, dy: (to.y - from.y) * gain })
     }
 
     /// Forgets the fingers whose end was never reported, given that finger `id` comes down now.
@@ -288,7 +384,10 @@ impl Touch {
     /// Ends the gesture. The fingers still down do nothing more.
     fn give_up(&mut self) -> Vec<TouchAction> {
         let out = match self.gesture {
-            Gesture::Drag { .. } => vec![TouchAction::Release(MouseButton::Left)],
+            Gesture::Drag { .. }
+            | Gesture::Tapped { .. }
+            | Gesture::Rest { held: true, .. }
+            | Gesture::Track { held: true, .. } => vec![TouchAction::Release(MouseButton::Left)],
             Gesture::View { .. } => vec![TouchAction::ViewEnd],
             _ => Vec::new(),
         };
@@ -313,7 +412,7 @@ impl Touch {
         let horizontal = (to.x - from.x).abs() > (to.y - from.y).abs();
         self.gesture = Gesture::Scroll { horizontal, last: to, travel: 0.0 };
         // The remote machine scrolls what is under its pointer.
-        vec![TouchAction::MoveTo(from)]
+        if self.touchpad { Vec::new() } else { vec![TouchAction::MoveTo(from)] }
     }
 
     fn scroll(&mut self) -> Option<TouchAction> {
@@ -343,7 +442,7 @@ impl Touch {
 
 #[cfg(test)]
 mod tests {
-    use super::TouchAction::{MoveTo, Press, Release, View, ViewEnd, Wheel};
+    use super::TouchAction::{MoveBy, MoveTo, Press, Release, View, ViewEnd, Wheel};
     use super::*;
     use MouseButton::{Left, Right};
 
@@ -655,6 +754,228 @@ mod tests {
         assert_eq!(r.tap(10.0, 10.0), click(Left, 10.0, 10.0));
     }
 
+    fn touchpad() -> Rig {
+        let mut r = Rig::new();
+        assert_eq!(r.touch.set_touchpad(true), []);
+        r
+    }
+
+    /// How far `out` moves the pointer in all.
+    fn moved(out: &[TouchAction]) -> (f64, f64) {
+        out.iter().fold((0.0, 0.0), |(x, y), a| match a {
+            MoveBy { dx, dy } => (x + dx, y + dy),
+            _ => (x, y),
+        })
+    }
+
+    #[test]
+    fn touchpad_tap_clicks_without_moving_the_pointer() {
+        let mut r = touchpad();
+        assert_eq!(r.down(1, 50.0, 60.0), []);
+        assert_eq!(r.to(1, 54.0, 60.0), [], "a small wobble is still a tap");
+        assert_eq!(r.up(1), [Press(Left)]);
+        assert_eq!(r.touch.deadline(), Some(r.now + TAP_DRAG));
+        assert_eq!(r.wait(TAP_DRAG.as_millis() as u64), [Release(Left)]);
+        assert_eq!(r.touch.deadline(), None);
+        assert_eq!(r.wait(5000), []);
+    }
+
+    #[test]
+    fn touchpad_finger_moves_the_pointer_and_never_clicks() {
+        let mut r = touchpad();
+        let mut out = r.down(1, 50.0, 60.0);
+        for x in 51..=150 {
+            out.extend(r.to(1, f64::from(x), 60.0));
+        }
+        out.extend(r.up(1));
+        out.extend(r.wait(2000));
+        assert!(out.iter().all(|a| matches!(a, MoveBy { .. })), "{out:?}");
+        let (dx, dy) = moved(&out);
+        // 100 px a pixel at a time, less the slop, at the slow gain.
+        assert!((dx - 94.0 * PAD_SLOW.0).abs() < 1.0 && dy == 0.0, "{dx} {dy}");
+    }
+
+    #[test]
+    fn touchpad_moves_further_for_a_fast_finger() {
+        let mut r = touchpad();
+        let mut out = r.down(1, 50.0, 60.0);
+        for x in 1..=20 {
+            out.extend(r.to(1, 50.0, 60.0 + f64::from(x) * 20.0));
+        }
+        let (dx, dy) = moved(&out);
+        assert!(dx == 0.0 && dy > 394.0 && dy <= 394.0 * PAD_FAST.0, "{dx} {dy}");
+        assert_eq!(out.last(), Some(&MoveBy { dx: 0.0, dy: 20.0 * PAD_FAST.0 }));
+    }
+
+    #[test]
+    fn touchpad_finger_put_down_elsewhere_does_not_move_the_pointer() {
+        let mut r = touchpad();
+        let _ = r.down(1, 50.0, 60.0);
+        let _ = r.to(1, 80.0, 60.0);
+        assert_eq!(r.up(1), []);
+        assert_eq!(r.down(1, 300.0, 300.0), []);
+        let out = r.to(1, 300.0, 310.0);
+        let (dx, dy) = moved(&out);
+        assert!(dx == 0.0 && dy > 0.0 && dy < 10.0, "only past the slop: {out:?}");
+    }
+
+    #[test]
+    fn touchpad_reports_handled_in_one_go_are_no_fast_finger() {
+        let mut r = touchpad();
+        let _ = r.down(1, 50.0, 60.0);
+        let _ = r.to(1, 58.0, 60.0);
+        for x in 1..=5 {
+            let out = r.touch.update(1, Point::new(58.0 + 0.5 * f64::from(x), 60.0), r.now);
+            assert!(moved(&out).0 < 0.5, "{out:?}");
+        }
+    }
+
+    #[test]
+    fn touchpad_rest_is_no_click() {
+        let mut r = touchpad();
+        let _ = r.down(1, 50.0, 60.0);
+        assert_eq!(r.touch.deadline(), None);
+        assert_eq!(r.wait(2000), [], "no right click while the finger rests");
+        assert_eq!(r.up(1), [], "and no click when it lifts");
+    }
+
+    #[test]
+    fn touchpad_tap_then_move_drags() {
+        let mut r = touchpad();
+        assert_eq!(r.tap(50.0, 60.0), [Press(Left)]);
+        assert_eq!(r.wait(100), []);
+        assert_eq!(r.down(1, 200.0, 200.0), [], "the button stays down");
+        let out = r.to(1, 230.0, 200.0);
+        assert!(matches!(out[..], [MoveBy { .. }]), "{out:?}");
+        assert_eq!(r.wait(5000), [], "for as long as it takes");
+        assert_eq!(r.up(1), [Release(Left)]);
+        assert_eq!(r.wait(1000), []);
+    }
+
+    #[test]
+    fn touchpad_two_taps_double_click() {
+        let mut r = touchpad();
+        assert_eq!(r.tap(50.0, 60.0), [Press(Left)]);
+        assert_eq!(r.wait(100), []);
+        assert_eq!(r.tap(90.0, 90.0), [Release(Left), Press(Left)]);
+        assert_eq!(r.wait(200), [Release(Left)]);
+        // Slower: the first click is over by then.
+        assert_eq!(r.tap(50.0, 60.0), [Press(Left)]);
+        assert_eq!(r.wait(250), [Release(Left)]);
+        assert_eq!(r.tap(50.0, 60.0), [Press(Left)]);
+    }
+
+    #[test]
+    fn touchpad_finger_coming_back_too_late_does_not_drag() {
+        let mut r = touchpad();
+        assert_eq!(r.tap(50.0, 60.0), [Press(Left)]);
+        // The timer is late.
+        r.now += TAP_DRAG;
+        assert_eq!(r.down(1, 50.0, 60.0), [Release(Left)]);
+        let out = r.to(1, 90.0, 60.0);
+        assert!(matches!(out[..], [MoveBy { .. }]), "{out:?}");
+        assert_eq!(r.up(1), []);
+    }
+
+    #[test]
+    fn touchpad_two_finger_tap_clicks_right() {
+        let mut r = touchpad();
+        assert_eq!(r.down(1, 100.0, 300.0), []);
+        assert_eq!(r.down(2, 200.0, 300.0), []);
+        assert_eq!(r.up(2), [Press(Right), Release(Right)]);
+        assert_eq!(r.to(1, 150.0, 300.0), [], "the finger left behind does nothing");
+        assert_eq!(r.up(1), []);
+        // Not if they rest, or if they scroll.
+        let _ = r.down(1, 100.0, 300.0);
+        let _ = r.down(2, 200.0, 300.0);
+        r.wait(400);
+        assert_eq!(r.up(1), []);
+        assert_eq!(r.up(2), []);
+    }
+
+    #[test]
+    fn touchpad_two_fingers_scroll_where_the_pointer_is_even_zoomed() {
+        for zoomed in [false, true] {
+            let mut r = touchpad();
+            r.zoomed = zoomed;
+            // The first finger was already moving the pointer.
+            let _ = r.down(1, 100.0, 300.0);
+            let _ = r.to(1, 100.0, 310.0);
+            let mut out = r.down(2, 200.0, 310.0);
+            for y in (200..310).rev() {
+                out.extend(r.to(1, 100.0, f64::from(y)));
+                out.extend(r.to(2, 200.0, f64::from(y)));
+            }
+            out.extend(r.up(1));
+            out.extend(r.up(2));
+            assert_eq!(out, [Wheel { dx: 0, dy: -1 }; 3], "zoomed: {zoomed}");
+        }
+    }
+
+    #[test]
+    fn touchpad_fingers_moving_apart_zoom() {
+        let mut r = touchpad();
+        let _ = r.down(1, 100.0, 300.0);
+        let _ = r.down(2, 200.0, 300.0);
+        let _ = r.to(1, 80.0, 300.0);
+        let _ = r.to(2, 220.0, 300.0);
+        let out = r.to(2, 260.0, 300.0);
+        assert!(matches!(out[..], [View { factor, .. }] if factor > 1.0), "{out:?}");
+        assert_eq!(r.up(1), [ViewEnd]);
+    }
+
+    #[test]
+    fn touchpad_three_finger_swipe_does_nothing() {
+        let mut r = touchpad();
+        let mut out = r.down(1, 100.0, 300.0);
+        out.extend(r.down(2, 200.0, 300.0));
+        out.extend(r.down(3, 300.0, 300.0));
+        for id in 1..=3 {
+            out.extend(r.to(id, 100.0, 10.0));
+        }
+        for id in 1..=3 {
+            out.extend(r.up(id));
+        }
+        assert_eq!(out, []);
+        assert_eq!(r.tap(10.0, 10.0), [Press(Left)]);
+    }
+
+    #[test]
+    fn touchpad_taken_away_lets_go_of_a_tap_and_of_a_drag() {
+        let mut r = touchpad();
+        let _ = r.tap(50.0, 60.0);
+        assert_eq!(r.touch.reset(), [Release(Left)]);
+        assert_eq!(r.wait(1000), []);
+        let _ = r.tap(50.0, 60.0);
+        let _ = r.down(1, 50.0, 60.0);
+        let _ = r.to(1, 90.0, 60.0);
+        assert_eq!(r.touch.reset(), [Release(Left)]);
+        assert_eq!(r.up(1), []);
+    }
+
+    #[test]
+    fn touchpad_tap_before_a_swallowed_touch_is_let_go() {
+        let mut r = touchpad();
+        let _ = r.tap(50.0, 60.0);
+        assert_eq!(r.touch.begin(1, Point::new(5.0, 5.0), r.now, false, || true), [Release(Left)]);
+        assert_eq!(r.to(1, 100.0, 5.0), []);
+        assert_eq!(r.up(1), []);
+    }
+
+    #[test]
+    fn switching_touchpad_mode_ends_what_was_going_on() {
+        let mut r = touchpad();
+        let _ = r.tap(50.0, 60.0);
+        assert_eq!(r.touch.set_touchpad(false), [Release(Left)]);
+        assert_eq!(r.tap(50.0, 60.0), click(Left, 50.0, 60.0));
+        let _ = r.down(1, 50.0, 60.0);
+        r.wait(100);
+        let _ = r.to(1, 90.0, 60.0);
+        assert_eq!(r.touch.set_touchpad(true), [Release(Left)]);
+        assert_eq!(r.to(1, 95.0, 60.0), []);
+        assert_eq!(r.up(1), []);
+    }
+
     /// Whatever the fingers do, and whichever events get lost: presses and releases pair up, at most one button is
     /// held, only during a drag, and the next touch always works.
     #[test]
@@ -668,6 +989,7 @@ mod tests {
         };
         for round in 0..3000 {
             let mut r = Rig::new();
+            let _ = r.touch.set_touchpad(round % 2 == 1);
             let mut held: Option<MouseButton> = None;
             let mut check = |out: Vec<TouchAction>| {
                 for a in out {
@@ -675,6 +997,8 @@ mod tests {
                         Press(b) => assert_eq!(held.replace(b), None, "round {round}: pressed while held"),
                         Release(b) => assert_eq!(held.take(), Some(b), "round {round}: released what wasn't held"),
                         View { factor, .. } => assert!(factor.is_finite() && factor > 0.0),
+                        MoveBy { dx, dy } => assert!(dx.is_finite() && dy.is_finite()),
+                        MoveTo(_) => assert!(round % 2 == 0, "round {round}: a touchpad never points"),
                         _ => {}
                     }
                 }
@@ -701,7 +1025,12 @@ mod tests {
                 check(vec![Release(Left)]);
             }
             last.retain(|a| *a != ViewEnd);
-            assert_eq!(last, click(Left, 333.0, 222.0), "round {round}");
+            if r.touch.touchpad() {
+                assert_eq!(last, [Press(Left)], "round {round}");
+                last.extend(r.wait(TAP_DRAG.as_millis() as u64));
+            } else {
+                assert_eq!(last, click(Left, 333.0, 222.0), "round {round}");
+            }
             check(last);
             assert_eq!(held, None, "round {round}");
         }

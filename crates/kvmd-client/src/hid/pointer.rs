@@ -26,6 +26,12 @@ pub fn to_absolute(px: f64, py: f64, video: Rect) -> (i16, i16) {
     (axis(px, video.x, video.w), axis(py, video.y, video.h))
 }
 
+/// The viewer point that [`to_absolute`] maps onto (`x`, `y`).
+pub fn from_absolute(x: i16, y: i16, video: Rect) -> (f64, f64) {
+    let back = |v: i16, origin: f64, size: f64| origin + (f64::from(v) + 32768.0) * (size - 1.0) / 65535.0;
+    (back(x, video.x, video.w), back(y, video.y, video.h))
+}
+
 fn axis(p: f64, origin: f64, size: f64) -> i16 {
     // JavaScript-style rounding: floor(v + 0.5), so exact halves round towards +infinity.
     let v = ((p - origin) * 65535.0 / (size - 1.0) - 32768.0 + 0.5).floor();
@@ -91,6 +97,15 @@ mod tests {
     fn to_absolute_clamps_outside_points() {
         assert_eq!(to_absolute(-10.0, 0.0, R), (-32768, -32768));
         assert_eq!(to_absolute(5000.0, 5000.0, R), (32767, 32767));
+    }
+    #[test]
+    fn from_absolute_is_the_way_back() {
+        assert_eq!(from_absolute(-32768, -32768, R), (0.0, 50.0));
+        assert_eq!(from_absolute(32767, 32767, R), (1599.0, 949.0));
+        for v in (i16::MIN..=i16::MAX).step_by(7) {
+            let (x, y) = from_absolute(v, v, R);
+            assert_eq!(to_absolute(x, y, R), (v, v));
+        }
     }
     #[test]
     fn scroll_steps() {

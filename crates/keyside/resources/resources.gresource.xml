@@ -19,6 +19,7 @@
     <file>icons/scalable/actions/pikvm-mic-symbolic.svg</file>
     <file>icons/scalable/actions/pikvm-add-symbolic.svg</file>
     <file>icons/scalable/actions/pikvm-more-symbolic.svg</file>
+    <file>icons/scalable/actions/pikvm-touchpad-symbolic.svg</file>
     <file>icons/scalable/apps/io.github.cdlla.keyside.svg</file>
   </gresource>
 </gresources>

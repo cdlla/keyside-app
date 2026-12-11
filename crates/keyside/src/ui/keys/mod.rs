@@ -155,6 +155,7 @@ pub(super) mod test_support {
             shortcuts: vec![],
             macros: vec![],
             play_audio: false,
+            touchpad: false,
             paste_keymap: None,
         }
     }

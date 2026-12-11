@@ -195,6 +195,7 @@ async fn fake_target(image: &Path) -> Result<Target, String> {
         bar_pinned: false,
         bar_position: Default::default(),
         play_audio: false,
+        touchpad: false,
         paste_keymap: None,
         shortcuts: Vec::new(),
         macros: Vec::new(),

@@ -169,6 +169,7 @@ pub fn new_profile(form: &ValidForm) -> Profile {
         shortcuts: vec![],
         macros: vec![],
         play_audio: false,
+        touchpad: false,
         paste_keymap: None,
     }
 }
@@ -285,6 +286,7 @@ mod tests {
             bar_pinned: true,
             bar_position: BarPosition::Left,
             play_audio: true,
+            touchpad: true,
             paste_keymap: Some("de".into()),
             shortcuts: vec![SavedShortcut { name: "Copy".into(), keys: vec!["ControlLeft".into(), "KeyC".into()] }],
             macros: vec![SavedMacro {
@@ -440,6 +442,7 @@ mod tests {
                 bar_pinned: false,
                 bar_position: BarPosition::Top,
                 play_audio: false,
+                touchpad: false,
                 paste_keymap: None,
                 shortcuts: vec![],
                 macros: vec![],

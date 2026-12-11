@@ -10,7 +10,7 @@ use gtk::glib;
 use gtk::graphene;
 use kvmd_client::hid::event::{InputEvent, MouseButton};
 use kvmd_client::hid::keyboard::{KeyMapper, KeyPlatform};
-use kvmd_client::hid::pointer::{ScrollAccumulator, fit_rect, to_absolute};
+use kvmd_client::hid::pointer::{Rect, ScrollAccumulator, fit_rect, from_absolute, to_absolute};
 use kvmd_client::hid::tracker::PressedTracker;
 
 use crate::ui::touch::{FingerId, Point, Touch, TouchAction};
@@ -101,16 +101,20 @@ pub(crate) fn route_key(
     (events, if to_widgets { glib::Propagation::Proceed } else { glib::Propagation::Stop })
 }
 
-/// Maps a widget-local point on the picture to an absolute move, using the current geometry.
-fn move_event(picture: &gtk::Picture, x: f64, y: f64) -> Option<InputEvent> {
+/// Where in the picture widget the video is now.
+fn video_rect(picture: &gtk::Picture) -> Option<Rect> {
     let paintable = picture.paintable()?;
-    let rect = fit_rect(
+    fit_rect(
         f64::from(picture.width()),
         f64::from(picture.height()),
         u32::try_from(paintable.intrinsic_width()).ok()?,
         u32::try_from(paintable.intrinsic_height()).ok()?,
-    )?;
-    let (x, y) = to_absolute(x, y, rect);
+    )
+}
+
+/// Maps a widget-local point on the picture to an absolute move, using the current geometry.
+fn move_event(picture: &gtk::Picture, x: f64, y: f64) -> Option<InputEvent> {
+    let (x, y) = to_absolute(x, y, video_rect(picture)?);
     Some(InputEvent::MoveAbs { x, y })
 }
 
@@ -343,7 +347,10 @@ impl TouchInput {
 
     fn act(&self, action: TouchAction) {
         match action {
-            TouchAction::View { from, to, factor } => self.view.pinch(from, to, factor),
+            TouchAction::View { from, to, factor } => {
+                self.view.pinch(from, to, factor);
+                self.keep_pointer_in_view();
+            }
             TouchAction::ViewEnd => self.view.settle(),
             // A release always goes out, whatever has happened since the press: nothing may stick.
             TouchAction::Release(button) => self.button(button, false),
@@ -354,8 +361,37 @@ impl TouchInput {
                     self.viewer.send(ev);
                 }
             }
+            TouchAction::MoveBy { dx, dy } => {
+                let Some(video) = video_rect(&self.picture) else { return };
+                let (x, y) = self.viewer.pointer();
+                let (x, y) = from_absolute(x, y, video);
+                let scale = self.view.zoom().scale();
+                if let Some(ev) = move_event(&self.picture, x + dx / scale, y + dy / scale) {
+                    self.viewer.send(ev);
+                }
+                self.keep_pointer_in_view();
+            }
             TouchAction::Press(button) => self.button(button, true),
             TouchAction::Wheel { dx, dy } => self.viewer.send(InputEvent::Wheel { dx, dy }),
+        }
+    }
+
+    /// Switches touchpad mode on or off.
+    fn set_touchpad(self: &Rc<Self>, on: bool) {
+        let actions = self.touch.borrow_mut().set_touchpad(on);
+        self.run(actions);
+        self.keep_pointer_in_view();
+    }
+
+    /// In touchpad mode the zoomed view always shows the remote pointer, so that a tap never clicks on something
+    /// that isn't in view.
+    fn keep_pointer_in_view(&self) {
+        if self.touch.borrow().touchpad()
+            && let Some(video) = video_rect(&self.picture)
+        {
+            let (x, y) = self.viewer.pointer();
+            let (x, y) = from_absolute(x, y, video);
+            self.view.show(Point::new(x, y));
         }
     }
 
@@ -395,6 +431,17 @@ fn attach_touch(viewer: &Rc<Viewer>, win: &Rc<ViewerWindow>, tracker: &Rc<RefCel
         });
     }
     view.widget().add_controller(fingers);
+    let bar = win.bar();
+    let on = viewer.profile.borrow().touchpad;
+    bar.set_touchpad(on);
+    input.set_touchpad(on);
+    {
+        let input = input.clone();
+        bar.on_touchpad_toggled(move |on| {
+            input.viewer.edit_profile(|p| p.touchpad = on);
+            input.set_touchpad(on);
+        });
+    }
     win.window().connect_is_active_notify(move |w| {
         if !w.is_active() {
             input.reset();

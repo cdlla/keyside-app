@@ -108,6 +108,8 @@ pub struct CommandBar {
     speaker: gtk::ToggleButton,
     /// Sends the microphone; `set_audio_buttons` alone decides how it shows.
     mic: gtk::ToggleButton,
+    /// Touchpad mode, offered once touch is in play (`set_touchpad_visible`).
+    touchpad: gtk::ToggleButton,
     fullscreen: gtk::Button,
     profile_name: String,
     position: Cell<BarPosition>,
@@ -257,7 +259,14 @@ impl CommandBar {
         set_icon(&speaker, icons::SPEAKER);
         let mic = gtk::ToggleButton::builder().css_classes(["bar-item"]).visible(false).build();
         set_icon(&mic, icons::MIC);
+        let touchpad = gtk::ToggleButton::builder()
+            .tooltip_text("Use the screen as a touchpad")
+            .css_classes(["bar-item"])
+            .visible(false)
+            .build();
+        set_icon(&touchpad, icons::TOUCHPAD);
         let end = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        end.append(&touchpad);
         end.append(&speaker);
         end.append(&mic);
         end.append(&separators[1]);
@@ -292,6 +301,7 @@ impl CommandBar {
             stop_button,
             speaker,
             mic,
+            touchpad,
             fullscreen,
             profile_name: profile_name.to_owned(),
             position: Cell::new(BarPosition::Top),
@@ -520,6 +530,21 @@ impl CommandBar {
         self.pin_toggled.borrow_mut().push(Box::new(f));
     }
 
+    /// The touchpad toggle is only offered where there is touch.
+    pub fn set_touchpad_visible(&self, on: bool) {
+        self.touchpad.set_visible(on);
+    }
+
+    /// Sets the touchpad toggle.
+    pub fn set_touchpad(&self, on: bool) {
+        self.touchpad.set_active(on);
+    }
+
+    /// Calls `f` when the touchpad toggle changes.
+    pub fn on_touchpad_toggled(&self, f: impl Fn(bool) + 'static) {
+        self.touchpad.connect_toggled(move |b| f(b.is_active()));
+    }
+
     /// Shows, greys out or hides the speaker and microphone toggles, and sets them without reporting it through
     /// `on_mute_toggled` / `on_mic_toggled`. The only place that sets how they show.
     pub fn set_audio_buttons(&self, b: &AudioButtons) {
@@ -643,6 +668,22 @@ pub mod widget_checks {
         assert!(bar.pin.is_visible());
         bar.set_pin_visible(false);
         assert!(!bar.pin.is_visible());
+    }
+
+    pub fn bar_touchpad_toggle() {
+        let bar = CommandBar::new("work", &gio::Menu::new());
+        assert!(!bar.touchpad.is_visible(), "hidden until there is touch");
+        bar.set_touchpad_visible(true);
+        assert!(bar.touchpad.is_visible());
+        bar.set_touchpad(true);
+        let got: Rc<RefCell<Vec<bool>>> = Rc::default();
+        {
+            let got = got.clone();
+            bar.on_touchpad_toggled(move |on| got.borrow_mut().push(on));
+        }
+        bar.touchpad.set_active(false);
+        bar.touchpad.set_active(true);
+        assert_eq!(*got.borrow(), [false, true]);
     }
 
     pub fn bar_audio_buttons_follow_state() {

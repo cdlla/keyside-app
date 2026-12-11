@@ -10,6 +10,7 @@ use keyside::ui::zoom::widget_checks as zoom;
 const CHECKS: &[(&str, fn())] = &[
     ("bar_builds_and_shows_activity", widget_checks::bar_builds_and_shows_activity),
     ("bar_audio_buttons_follow_state", widget_checks::bar_audio_buttons_follow_state),
+    ("bar_touchpad_toggle", widget_checks::bar_touchpad_toggle),
     ("bar_tracks_all_menu_buttons", widget_checks::bar_tracks_all_menu_buttons),
     ("bundled_icons_resolve", keyside::ui::icons::check_bundled_icons_resolve),
     ("open_viewers_track_windows", open_viewers::open_viewers_track_windows),
